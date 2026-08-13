@@ -1,0 +1,67 @@
+{
+    "name": "@modem/cli",
+    "version": "0.1.0-next.0",
+    "description": "Agent-friendly command-line client for the Modem public API",
+    "keywords": [
+        "api",
+        "cli",
+        "crm",
+        "developer-tools",
+        "modem"
+    ],
+    "homepage": "https://modem.dev",
+    "bugs": {
+        "url": "https://github.com/modem-dev/cli/issues"
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/modem-dev/cli.git"
+    },
+    "bin": {
+        "modem": "./dist/modem.js"
+    },
+    "files": [
+        "dist",
+        "openapi",
+        "skills"
+    ],
+    "type": "module",
+    "publishConfig": {
+        "access": "public",
+        "tag": "next"
+    },
+    "scripts": {
+        "build:package": "node scripts/build-package.mjs",
+        "prepack": "node scripts/build-package.mjs",
+        "release:next": "pnpm publish --tag next --access public",
+        "test": "vitest --run",
+        "typecheck": "tsc --noEmit",
+        "verify:pack": "node scripts/verify-pack.mjs"
+    },
+    "dependencies": {
+        "ajv": "8.18.0",
+        "ajv-formats": "3.0.1",
+        "commander": "14.0.0",
+        "zod": "4.4.3"
+    },
+    "devDependencies": {
+        "@total-typescript/ts-reset": "^0.6.1",
+        "@types/node": "24.12.0",
+        "esbuild": "0.28.1",
+        "typescript": "7.0.2",
+        "vitest": "4.1.10"
+    },
+    "engines": {
+        "node": ">=24",
+        "pnpm": "11.9.0"
+    },
+    "packageManager": "pnpm@11.9.0",
+    "modem": {
+        "commandSpecVersion": "1"
+    },
+    "pi": {
+        "skills": [
+            "./skills"
+        ]
+    }
+}

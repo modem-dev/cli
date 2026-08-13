@@ -1,0 +1,101 @@
+# @modem/cli
+
+Agent-friendly command-line access to the [Modem](https://modem.dev) public API.
+
+> This package is in a prerelease pilot. Install the `next` tag until a stable release is published.
+
+## Requirements
+
+- Node.js 24 or newer
+- A Modem organization with permission to create API keys
+
+## Install
+
+```bash
+npm install --global @modem/cli@next
+```
+
+Confirm the installed version:
+
+```bash
+modem --version
+```
+
+## Authenticate
+
+```bash
+modem auth login
+```
+
+Login opens `https://app.modem.dev/org/settings/api-keys?create=cli`. Sign in if needed; the existing create-key dialog opens with the name `Modem CLI`, where you choose an expiry, create the key, and copy it once. Return to the terminal and paste the key into the masked prompt. The CLI verifies it with `GET /v1/whoami` before replacing any existing credential. Pass `--no-open` to print that URL instead of opening a browser; it still prompts for the pasted key.
+
+The only credential source is `~/.modem/credentials.json`, containing exactly `{ "api_key": "modem_..." }`. The directory is mode `0700` and the file is mode `0600`; this CLI does not use an OS keychain.
+
+Interactive login is intentionally unavailable to agents and CI. Automation must securely provision that exact file under `HOME`, then verify it before work begins:
+
+```bash
+modem whoami --json
+```
+
+## Use the API
+
+Discover the generated resource commands:
+
+```bash
+modem commands topics
+modem describe topics list
+```
+
+Run resource commands with JSON input:
+
+```bash
+modem topics list --input '{"search":"billing","priorities":["high"]}'
+modem topics update <topic-id> --input '{"priority":"high"}'
+```
+
+Send a lower-level authenticated request when a generated command is not suitable:
+
+```bash
+modem api GET /topics --query limit=10
+```
+
+Use `--json` or `--format pretty` when output must be machine-readable. Run `modem --help` for the complete command list.
+
+## Install the bundled agent skill
+
+The package includes a Modem CLI skill for agents that discover filesystem-installed skills:
+
+```bash
+modem skill install --scope user --link
+modem skill status --json
+```
+
+Use `--host claude`, `--host codex`, `--host cursor`, or `--host gemini` when targeting a host other than the default `.agents` directory.
+
+## Log out and revoke
+
+```bash
+modem auth logout
+```
+
+Logout removes the local credential file only. Revoke the server-side key from the dashboard API-keys page the command prints.
+
+## Publishing
+
+```bash
+pnpm run verify:pack   # packs the tarball and runs the packed CLI end to end
+pnpm run release:next
+```
+
+The package uses concrete registry versions, so either pnpm or npm can publish it without package-manager-specific protocol rewriting.
+
+## Updating the OpenAPI command catalog
+
+The committed `openapi/openapi.json` file is the CLI's public source of truth. To refresh it, obtain a reviewed public
+OpenAPI export from the API maintainers, preserve its generated formatting, and inspect every description for private
+implementation or rollout details before committing it:
+
+```bash
+# Replace openapi/openapi.json with the reviewed public export, then validate it:
+pnpm test
+```

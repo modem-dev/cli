@@ -1,0 +1,320 @@
+import { spawn } from 'node:child_process';
+import { chmod, lstat, mkdir, readFile, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { styleText } from 'node:util';
+import { InvalidArgumentError, type Command } from 'commander';
+import { z } from 'zod';
+import { createCliFailurePayload, CliExit } from './cli-errors.ts';
+import type { CliCommandResult, CliIo, CliRunCommandOptions } from './cli-io.ts';
+import type { CliHttpResponse } from './http-contracts.ts';
+
+const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl']);
+
+/** Terminal control characters handled while reading a masked secret in raw mode. */
+const CANCEL = '\u0003';
+const END_OF_TRANSMISSION = '\u0004';
+const DELETE = '\u007F';
+
+/** Stable output format names accepted by commands that emit JSON. */
+export type CliOutputFormat = z.infer<typeof cliOutputFormatSchema>;
+
+/** Creates the sole process-backed IO implementation and handles asynchronous stdout pipe closure. */
+export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
+    let stdinPromise: Promise<string> | undefined;
+    for (const stream of [process.stdout, process.stderr]) {
+        stream.on('error', (error: NodeJS.ErrnoException) => {
+            if (error.code === 'EPIPE') {
+                onBrokenPipe();
+                return;
+            }
+            throw error;
+        });
+    }
+    return {
+        env: process.env,
+        stdoutIsTTY: Boolean(process.stdout.isTTY),
+        stderrIsTTY: Boolean(process.stderr.isTTY),
+        stdinIsTTY: Boolean(process.stdin.isTTY),
+        platform: process.platform,
+        cwd: () => process.cwd(),
+        inspectPath: async (path) => {
+            try {
+                const stats = await lstat(path);
+                if (stats.isSymbolicLink()) return { kind: 'symlink', target: await readlink(path) };
+                return { kind: stats.isDirectory() ? 'directory' : 'other' };
+            } catch (error) {
+                if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return { kind: 'missing' };
+                throw error;
+            }
+        },
+        mkdir: async (path, options) => {
+            await mkdir(path, { recursive: true, mode: options?.mode });
+            if (options?.mode !== undefined) await chmod(path, options.mode);
+        },
+        promptSecret: (prompt) => readSecretFromTerminal(prompt),
+        readFile: (path) => readFile(path, 'utf8'),
+        readStdin: () => {
+            stdinPromise ??= new Promise<string>((resolve, reject) => {
+                let contents = '';
+                process.stdin.setEncoding('utf8');
+                process.stdin.on('data', (chunk: string) => {
+                    contents += chunk;
+                });
+                process.stdin.on('end', () => resolve(contents));
+                process.stdin.on('error', reject);
+            });
+            return stdinPromise;
+        },
+        removeFile: async (path) => {
+            await rm(path, { force: true });
+        },
+        removeDirectoryLink: (path) => removeDirectoryLink(path),
+        renameFile: (temporaryPath, path) => rename(temporaryPath, path),
+        runCommand: (command, args, options) => runChildProcess(command, args, options),
+        symlinkDirectory: async (target, path) => {
+            await symlink(target, path, directoryLinkType(process.platform));
+        },
+        writeFile: async (path, contents, options) => {
+            await writeFile(path, contents, { encoding: 'utf8', mode: options?.mode });
+            if (options?.mode !== undefined) await chmod(path, options.mode);
+        },
+        writeStdout: (text) => process.stdout.write(text),
+        writeStderr: (text) => process.stderr.write(text),
+    };
+}
+
+/**
+ * Picks the `fs.symlink` type used to link a directory. Windows only lets an elevated process (or one
+ * running with Developer Mode on) create a directory symlink, and refuses with EPERM otherwise, so an
+ * ordinary user installing a skill gets a junction — which points at the same directory, is created
+ * with no special privilege, and is reported as a symlink by `lstat`.
+ */
+export function directoryLinkType(platform: NodeJS.Platform): 'dir' | 'junction' {
+    return platform === 'win32' ? 'junction' : 'dir';
+}
+
+/**
+ * Deletes a directory link itself, never its target. `unlink` covers POSIX symlinks; Windows rejects
+ * it for junctions and directory symlinks (EPERM/EISDIR), which `rmdir` removes without recursing
+ * into the linked directory.
+ */
+async function removeDirectoryLink(path: string): Promise<void> {
+    try {
+        await unlink(path);
+    } catch (error) {
+        const code = error instanceof Error && 'code' in error ? error.code : undefined;
+        if (code === 'ENOENT') return;
+        if (code !== 'EPERM' && code !== 'EISDIR' && code !== 'ERR_FS_EISDIR') throw error;
+        await rmdir(path);
+    }
+}
+
+/** Runs a browser opener without a shell, bounding hangs and treating launch failures as `code: null`. */
+function runChildProcess(command: string, args: readonly string[], options?: CliRunCommandOptions): Promise<CliCommandResult> {
+    return new Promise((resolve) => {
+        const child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => {
+            stdout += chunk;
+        });
+        child.stderr.on('data', (chunk: string) => {
+            stderr += chunk;
+        });
+        const timeout =
+            options?.timeoutMs === undefined
+                ? undefined
+                : setTimeout(() => {
+                      child.kill('SIGKILL');
+                      resolve({ code: null, stdout, stderr });
+                  }, options.timeoutMs);
+        const settle = (result: CliCommandResult) => {
+            if (timeout !== undefined) clearTimeout(timeout);
+            resolve(result);
+        };
+        child.on('error', () => settle({ code: null, stdout, stderr }));
+        child.on('close', (code) => settle({ code, stdout, stderr }));
+    });
+}
+
+/** Reads one line from an interactive terminal without echoing it; raw mode is restored on every exit path, including Ctrl-C. */
+function readSecretFromTerminal(prompt: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const input = process.stdin;
+        if (!input.isTTY || typeof input.setRawMode !== 'function') {
+            reject(
+                new CliExit('A secret can only be entered from an interactive terminal', 3, {
+                    code: 'CLI_PROMPT_NOT_INTERACTIVE',
+                }),
+            );
+            return;
+        }
+
+        process.stderr.write(prompt);
+        const wasRaw = input.isRaw;
+        input.setRawMode(true);
+        input.resume();
+        input.setEncoding('utf8');
+
+        let value = '';
+        const finish = (settle: () => void) => {
+            input.off('data', onData);
+            input.setRawMode(wasRaw);
+            input.pause();
+            process.stderr.write('\n');
+            settle();
+        };
+        const onData = (chunk: string) => {
+            for (const character of chunk) {
+                switch (character) {
+                    case '\r':
+                    case '\n':
+                    case END_OF_TRANSMISSION:
+                        finish(() => resolve(value));
+                        return;
+                    case CANCEL:
+                        finish(() =>
+                            reject(new CliExit('Cancelled before any credential was stored', 3, { code: 'CLI_PROMPT_CANCELLED' })),
+                        );
+                        return;
+                    case DELETE:
+                    case '\b':
+                        value = value.slice(0, -1);
+                        break;
+                    default:
+                        // Ignore the remaining C0 control characters; they are never part of a pasted key.
+                        if (character >= ' ') value += character;
+                }
+            }
+        };
+        input.on('data', onData);
+    });
+}
+
+/** Writes command help and parser diagnostics through the shared output boundary. */
+export function createCommanderOutput(io: CliIo): {
+    writeOut: (text: string) => void;
+    writeErr: (text: string) => void;
+    getOutHelpWidth: () => number;
+    getErrHelpWidth: () => number;
+} {
+    return {
+        writeOut: (text) => io.writeStdout(text),
+        writeErr: (text) => io.writeStderr(text),
+        getOutHelpWidth: () => 80,
+        getErrHelpWidth: () => 80,
+    };
+}
+
+/** Writes a successful response body to stdout and response metadata to stderr. */
+export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse, format: CliOutputFormat | undefined): void {
+    const pretty = format === 'pretty' || (format === undefined && io.stdoutIsTTY);
+    let body = response.rawText;
+    if (pretty && response.parsedBody !== undefined && response.parsedBody !== null) {
+        body = JSON.stringify(response.parsedBody, null, 2);
+    } else if ((format === 'json' || format === 'jsonl') && response.parsedBody !== undefined && response.parsedBody !== null) {
+        body = JSON.stringify(response.parsedBody);
+    }
+    if (body) io.writeStdout(`${body.replace(/(?:\r?\n)+$/u, '')}\n`);
+
+    const metadata = collectResponseMetadata(response.status, response.headers);
+    if (metadata) io.writeStderr(`${decorateMetadata(io, metadata)}\n`);
+}
+
+/** Resolves the `--json` alias into `--format json` as a `preAction` hook, refusing a conflicting `--format`. */
+export function applyJsonFormatAlias(actionCommand: Command): void {
+    if (actionCommand.getOptionValue('json') !== true) return;
+    const format = actionCommand.getOptionValue('format');
+    if (format !== undefined && format !== 'json') {
+        throw new CliExit('--json cannot be combined with a different --format value', 3, {
+            code: 'CLI_OUTPUT_FORMAT_CONFLICT',
+        });
+    }
+    actionCommand.setOptionValue('format', 'json');
+}
+
+/** Writes one structured payload as a single JSON line, indented only when `pretty` was requested. */
+export function writeJsonPayload(io: CliIo, payload: unknown, format: CliOutputFormat | undefined): void {
+    io.writeStdout(`${JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined)}\n`);
+}
+
+/** Writes a discovery payload, indenting for a human at a TTY unless compact output was requested. */
+export function writeDiscoveryPayload(io: CliIo, payload: unknown, compact = false): void {
+    io.writeStdout(`${JSON.stringify(payload, undefined, compact ? undefined : io.stdoutIsTTY ? 2 : undefined)}\n`);
+}
+
+/** Validates the stable output format names accepted on the command line. */
+export function parseCliOutputFormat(value: string): CliOutputFormat {
+    const result = cliOutputFormatSchema.safeParse(value);
+    if (!result.success) throw new InvalidArgumentError('format must be json, pretty, or jsonl');
+    return result.data;
+}
+
+/** Detects a requested output format before Commander parsing so parser failures can still be JSON. */
+export function detectCliOutputFormatArgv(argv: readonly string[]): CliOutputFormat | undefined {
+    if (argv.includes('--json')) return 'json';
+    for (const [index, argument] of argv.entries()) {
+        if (argument === '--format') {
+            return cliOutputFormatSchema.safeParse(argv[index + 1]).data;
+        }
+        if (argument.startsWith('--format=')) {
+            return cliOutputFormatSchema.safeParse(argument.slice('--format='.length)).data;
+        }
+    }
+    return undefined;
+}
+
+/** Writes a safe CLI failure as JSON on stdout when requested, otherwise as human text on stderr. */
+export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFormat): void {
+    if (error.outputAlreadyWritten) return;
+
+    const metadata = error.status === undefined ? '' : formatResponseMetadata(error.status, error.requestId, error.retryAfter);
+    if (format === 'jsonl') {
+        const payload = createCliFailurePayload(error);
+        io.writeStderr(`${JSON.stringify(payload)}\n`);
+        if (metadata) io.writeStderr(`${decorateFailure(io, metadata)}\n`);
+        return;
+    }
+    if (format === 'json' || format === 'pretty') {
+        const payload = createCliFailurePayload(error);
+        io.writeStdout(`${JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined)}\n`);
+        if (metadata) io.writeStderr(`${decorateFailure(io, metadata)}\n`);
+        return;
+    }
+
+    const lines = [error.message, metadata, error.safeBody].filter((line): line is string => Boolean(line));
+    io.writeStderr(`${decorateFailure(io, lines.join('\n'))}\n`);
+}
+
+/** Collects safe status and request-correlation metadata for stderr. */
+function collectResponseMetadata(status: number, headers: Headers): string {
+    return formatResponseMetadata(
+        status,
+        headers.get('request-id') ?? headers.get('x-request-id') ?? undefined,
+        headers.get('retry-after') ?? undefined,
+    );
+}
+
+/** Formats status and request-correlation metadata for stderr. */
+function formatResponseMetadata(status: number, requestId?: string, retryAfter?: string): string {
+    const fields = [`Status: ${status}`];
+    if (requestId) fields.push(`Request-Id: ${requestId}`);
+    if (retryAfter) fields.push(`Retry-After: ${retryAfter}`);
+    return fields.join('  ');
+}
+
+/** Enables decoration only for an interactive stderr without NO_COLOR. */
+function colorsEnabled(io: CliIo): boolean {
+    return io.stderrIsTTY && io.env.NO_COLOR === undefined;
+}
+
+/** Applies informational stderr color without changing the underlying text. */
+function decorateMetadata(io: CliIo, text: string): string {
+    return colorsEnabled(io) ? styleText('cyan', text, { validateStream: false }) : text;
+}
+
+/** Applies failure stderr color without changing the underlying text. */
+function decorateFailure(io: CliIo, text: string): string {
+    return colorsEnabled(io) ? styleText('red', text, { validateStream: false }) : text;
+}

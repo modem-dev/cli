@@ -1,0 +1,136 @@
+import { Command } from 'commander';
+import { z } from 'zod';
+import { MODEM_PRODUCTION_DASHBOARD_URL } from './cli-config.ts';
+import type { CliCommandDependencies } from './cli-dependencies.ts';
+import { CliExit, type CliNextStep } from './cli-errors.ts';
+import type { CliIo } from './cli-io.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliOutputFormat } from './cli-output.ts';
+
+const organizationSlugSchema = z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .regex(/^[a-zA-Z0-9-]+$/u);
+const topicIdSchema = z.uuid();
+const topicResponseRecordSchema = z.record(z.string(), z.unknown());
+
+/** Options for topic dashboard URL generation. */
+interface TopicDashboardCommandOptions {
+    readonly org?: string;
+    readonly format?: CliOutputFormat;
+}
+
+/** Parsed dashboard location used to create topic links without an API request. */
+interface ResolvedTopicDashboardLocation {
+    readonly organizationSlug: string;
+}
+
+/** Registers topic dashboard URL printing without opening a browser. */
+export function registerTopicDashboardCommands(topicsCommand: Command, dependencies: CliCommandDependencies): void {
+    configureTopicDashboardCommand(topicsCommand.command('url').description('Print the Modem dashboard URL for a topic'))
+        .argument('<topicId>', 'topicId path identifier')
+        .action((topicId: string, options: TopicDashboardCommandOptions) => {
+            const location = resolveTopicDashboardLocation(options, dependencies.io);
+            const dashboardUrl = createTopicDashboardUrl(topicId, location);
+            writeTopicDashboardUrlResult(topicId, dashboardUrl, location.organizationSlug, options, dependencies.io);
+        });
+}
+
+/** Resolves the organization slug and pins topic links to the production Modem dashboard. */
+export function resolveTopicDashboardLocation(
+    options: Pick<TopicDashboardCommandOptions, 'org'>,
+    io: CliIo,
+): ResolvedTopicDashboardLocation {
+    const rawOrganizationSlug = options.org ?? io.env.MODEM_ORG_SLUG;
+    const retryWithOrganizationSlug: CliNextStep = {
+        action: 'retry_with_organization_slug',
+        argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>', '--json'],
+    };
+    if (rawOrganizationSlug === undefined || rawOrganizationSlug.trim() === '') {
+        throw new CliExit('Organization slug is required; use --org or set MODEM_ORG_SLUG', 3, {
+            code: 'CLI_ORG_SLUG_REQUIRED',
+            nextSteps: [retryWithOrganizationSlug],
+        });
+    }
+    const organizationSlugResult = organizationSlugSchema.safeParse(rawOrganizationSlug);
+    if (!organizationSlugResult.success) {
+        throw new CliExit('Organization slug must contain only letters, numbers, and hyphens', 3, {
+            code: 'CLI_ORG_SLUG_INVALID',
+            nextSteps: [retryWithOrganizationSlug],
+        });
+    }
+
+    return { organizationSlug: organizationSlugResult.data };
+}
+
+/** Creates the canonical dashboard URL for one topic without calling the API. */
+function createTopicDashboardUrl(topicId: string, location: ResolvedTopicDashboardLocation): URL {
+    const topicIdResult = topicIdSchema.safeParse(topicId);
+    if (!topicIdResult.success) {
+        throw new CliExit('Topic ID must be a UUID', 3, {
+            code: 'CLI_TOPIC_ID_INVALID',
+        });
+    }
+    return new URL(
+        `${encodeURIComponent(location.organizationSlug)}/topics/${encodeURIComponent(topicIdResult.data)}`,
+        MODEM_PRODUCTION_DASHBOARD_URL,
+    );
+}
+
+/** Adds a dashboard URL to a topic response object while preserving the API payload fields. */
+export function addTopicDashboardUrl(
+    sourceValue: unknown,
+    outputValue: unknown,
+    location: ResolvedTopicDashboardLocation,
+    responsePath: string,
+): Record<string, unknown> {
+    const sourceResult = topicResponseRecordSchema.safeParse(sourceValue);
+    const outputResult = topicResponseRecordSchema.safeParse(outputValue);
+    const topicIdResult = topicIdSchema.safeParse(sourceResult.success ? sourceResult.data.id : undefined);
+    if (!sourceResult.success || !outputResult.success || !topicIdResult.success) {
+        throw new CliExit('Topic response cannot be enriched with a dashboard URL', 1, {
+            code: 'CLI_TOPIC_URL_RESPONSE_INVALID',
+            safeDetails: { path: responsePath },
+        });
+    }
+    return {
+        ...outputResult.data,
+        dashboard_url: createTopicDashboardUrl(topicIdResult.data, location).toString(),
+    };
+}
+
+/** Adds dashboard location options and structured output controls to topic URL commands. */
+function configureTopicDashboardCommand(command: Command): Command {
+    return command
+        .option('--org <slug>', 'organization slug, or MODEM_ORG_SLUG')
+        .option('--format <format>', 'json or pretty', parseCliOutputFormat)
+        .option('--json', 'emit a machine-readable result')
+        .hook('preAction', (actionCommand) => {
+            if (actionCommand.getOptionValue('format') === 'jsonl') {
+                throw new CliExit('Topic URL commands do not emit JSONL', 3, {
+                    code: 'CLI_JSONL_REQUIRES_RECORDS',
+                });
+            }
+            applyJsonFormatAlias(actionCommand);
+        });
+}
+
+/** Writes shell-friendly text by default and structured JSON when explicitly requested. */
+function writeTopicDashboardUrlResult(
+    topicId: string,
+    dashboardUrl: URL,
+    organizationSlug: string,
+    options: TopicDashboardCommandOptions,
+    io: CliIo,
+): void {
+    if (options.format === 'json' || options.format === 'pretty') {
+        writeJsonPayload(
+            io,
+            { ok: true, topic_id: topicId, organization_slug: organizationSlug, dashboard_url: dashboardUrl.toString() },
+            options.format,
+        );
+        return;
+    }
+    io.writeStdout(`${dashboardUrl.toString()}\n`);
+}

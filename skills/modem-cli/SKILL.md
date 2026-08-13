@@ -1,0 +1,59 @@
+---
+name: modem-cli
+description: Use the Modem CLI safely from an agent for public API discovery, validated reads and mutations, pagination, and recovery.
+---
+
+# Modem CLI
+
+Use this skill when an agent needs to read or update Modem through the public API. The CLI is self-describing; command
+schemas bundled with the installed CLI version are authoritative, while this file teaches the stable workflow.
+
+## Workflow
+
+1. Run `modem --version` before debugging local configuration.
+2. Run `modem commands [resource]` to discover stable command names and inspect the returned OpenAPI provenance and capability metadata. Do not guess endpoint paths when a resource command exists.
+3. Run `modem describe <resource> [action] --input-only` before constructing unfamiliar input. Omit `--input-only` when output schema details are also needed; use `--compact` for names and capabilities only.
+4. Supply one JSON object through `--input '<json>'`, `--input @file.json`, or `--input -`. Prefer `@file` for large or sensitive payloads.
+5. For mutations, run the same command with `--dry-run --format json` first. For a supported single-resource PATCH, use `--plan` when current server state and a before/requested diff are needed; planning performs a GET and sends no mutation. Reuse the returned `next_steps[].argv` array to execute with the validated idempotency key. A failed ambiguous request returns retry argv with the same key.
+6. Treat nonzero exits as structured protocol results when `--format json` or `--json` is present. A batch can return HTTP 200 but exit nonzero when individual rows failed; inspect `batch_summary` and retry only the returned failed-item argv.
+7. Follow `next_steps[].argv` as an argument array, never by joining it into a shell string.
+
+## Pagination and output budgets
+
+- List commands fetch one page by default and use the API's `page` / `limit` contract.
+- Use `--all` only when every result is required. `--all` always begins at page 1 and cannot be combined with `--page`.
+- Use `--format jsonl` to stream list items without an envelope. Multi-page errors stay off stdout so they cannot be mistaken for records.
+- Add `--fields id,title,...` to generated reads when only selected response fields are needed. Lists preserve pagination metadata while projecting each item.
+- Add `--include-url --org <slug>` to `topics list` or `topics get` when each result needs its production dashboard URL. `MODEM_ORG_SLUG` can supply the slug; links are always pinned to `https://app.modem.dev`.
+- History endpoints expose `truncated`, returned count, and total count when their non-paginated server limit hides records; follow the limit-50 retry argv when present, and do not assume continuation beyond the API maximum.
+- Use `--output-file <new-path>` for large results. Output paths are created atomically with mode `0600`; existing files and symlinks are refused rather than replaced.
+- Large JSON responses automatically move to the Modem cache artifact directory instead of flooding agent context. Receipts include a SHA-256 and bounded `modem artifact read` recovery argv; execute its continuation argv until `chunk.complete` is true.
+- Raw `modem api` does not accept JSONL because it cannot infer a response envelope safely. Prefer a generated list command for item streaming.
+
+## Authentication and safety
+
+- `modem auth login` is an interactive, manual flow. It opens `https://app.modem.dev/org/settings/api-keys?create=cli`; sign in if needed, use the prefilled `Modem CLI` name in the existing create-key dialog, choose an expiry, copy the key once, and paste it into the masked terminal prompt. The CLI verifies `GET /v1/whoami` before storing the key.
+- `--no-open` prints the same production API-keys URL and still prompts for the pasted key. Never place a key in `--header`, command output, logs, or committed files.
+- The only credential source is `~/.modem/credentials.json`, with exact JSON `{ "api_key": "modem_..." }`, directory mode `0700`, and file mode `0600`.
+- Agents and CI cannot use interactive login. Automation must securely provision that exact credential file under `HOME`, then run `modem whoami --json` to verify the active credential before work starts. On `CLI_AUTH_REQUIRED` or a 401, surface the missing credential to the operator; do not guess or solicit it through the agent session.
+- `modem whoami --json` confirms which organization the active credential belongs to before a mutation whose target organization matters.
+- Mutations receive automatic idempotency keys. Persist and pass `--idempotency-key` when retrying after an ambiguous network result. Replaying a successful key can return an older cached response, so `GET` the resource when current state matters.
+- Use `modem api METHOD path` only as an escape hatch for a public endpoint that has not reached the generated resource catalog, and run it with `--dry-run` before raw mutations.
+
+## Topic links and archival
+
+- Use `modem topics url <topicId> --org <slug> --json` to return a production dashboard URL without network access. The CLI prints links for the caller to present or open; it never launches a browser.
+- Topic links always use `https://app.modem.dev/{orgSlug}/topics/{topicId}`. There is no localhost, preview-host, or arbitrary dashboard-host override.
+- `modem topics archive <topicId> --reason '<reason>'` and `modem topics unarchive <topicId>` are convenience commands over the canonical `topics update` PATCH operation; both support dry-run and idempotency.
+- The current public list contract does not expose archived-topic filtering, so retain a topic ID before archiving when later retrieval may be necessary.
+- Verify the final resource with `topics get` after a mutation when another writer may have changed it.
+
+## Skill installation
+
+Use `modem skill install --scope project --host <agents|claude|codex|cursor|gemini> --link` to install the bundled skill into the current agent host. `modem skill status --json` reports the portable `.agents` targets.
+
+Re-run the same install after a CLI upgrade moves the package: a link left pointing at the previous install is repointed and reported as `"repaired": true`. Anything that is not a link is refused rather than replaced.
+
+## Reference
+
+Read `references/command-contract.md` for output envelopes, exit codes, partial failures, artifacts, and recovery semantics.

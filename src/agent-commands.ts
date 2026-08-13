@@ -1,0 +1,824 @@
+import { isDeepStrictEqual } from 'node:util';
+import { Command, InvalidArgumentError } from 'commander';
+import { z } from 'zod';
+import { createAgentExecutionArgv, describeCommandNextStep, parseFieldList, type AgentCommandOptions } from './agent-command-invocation.ts';
+import {
+    registerAgentCommandDescription,
+    registerAgentCommandDiscovery,
+    SERVER_AWARE_PLAN_OPERATION_IDS,
+    supportsServerAwareMutationPlan,
+} from './agent-discovery.ts';
+import {
+    assertAgentResponseFields,
+    createBatchMutationSummary,
+    createFailedBatchRetryInput,
+    createHistoryTruncationAnnotation,
+    shapeAgentResponseItems,
+    shapeAgentResponseObject,
+    supportsDashboardUrl,
+} from './agent-response.ts';
+import { MODEM_PRODUCTION_API_URL, resolveCliCredential, type RedactedCredential } from './cli-config.ts';
+import type { CliCommandDependencies } from './cli-dependencies.ts';
+import { CliExit, type CliNextStep } from './cli-errors.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, writeSuccessfulCliResponse } from './cli-output.ts';
+import { assertAgentCommandInput, assertAgentCommandPathParameter } from './command-input-validation.ts';
+import { assertCommandOutputWritable, isCliOutputDestinationFailure, writeBoundedCommandPayload } from './command-output.ts';
+import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from './http-transport.ts';
+import { applyApiIdempotencyKey } from './idempotency-key.ts';
+import { findAgentCommandDefinition, loadAgentCommandDefinitions, type AgentCommandDefinition } from './openapi-command-catalog.ts';
+import { resolveApiRequestUrl } from './request-url.ts';
+import { registerTopicDashboardCommands, resolveTopicDashboardLocation } from './topic-dashboard-command.ts';
+
+const jsonObjectSchema = z.record(z.string(), z.unknown());
+const positiveIntegerSchema = z.coerce.number().int().positive();
+const paginatedEnvelopeSchema = z
+    .object({
+        data: z.array(z.unknown()),
+        totalCount: z.number().int().nonnegative(),
+        page: z.number().int().positive(),
+        limit: z.number().int().positive(),
+    })
+    .passthrough();
+const batchResultEnvelopeSchema = z
+    .object({
+        results: z.array(z.object({ success: z.boolean() }).passthrough()),
+    })
+    .passthrough();
+
+interface TopicArchiveOptions extends AgentCommandOptions {
+    readonly reason?: string;
+}
+
+interface AgentRequestPlan {
+    readonly url: URL;
+    readonly headers: Headers;
+    readonly body?: string;
+}
+
+/** One completed request plus the key that makes replaying it safe. */
+interface AgentRequestOutcome {
+    readonly response: CliHttpResponse;
+    readonly idempotencyKey?: string;
+}
+
+/** Registers generated agent-first resource commands plus unauthenticated discovery and schema inspection. */
+export function registerAgentCommands(program: Command, dependencies: CliCommandDependencies): void {
+    registerAgentCommandDiscovery(program, dependencies);
+    registerAgentCommandDescription(program, dependencies);
+
+    const resourceCommands = new Map<string, Command>();
+    for (const definition of loadAgentCommandDefinitions()) {
+        if (definition.action === undefined) {
+            registerAgentEndpointCommand(program, definition, dependencies);
+            continue;
+        }
+
+        let resourceCommand = resourceCommands.get(definition.resource);
+        if (resourceCommand === undefined) {
+            resourceCommand = program.command(definition.resource).description(`Work with Modem ${definition.resource}`);
+            resourceCommand.action(() => resourceCommand?.outputHelp());
+            resourceCommands.set(definition.resource, resourceCommand);
+        }
+        registerAgentEndpointCommand(resourceCommand, definition, dependencies);
+    }
+
+    const topicsCommand = resourceCommands.get('topics');
+    const topicUpdateDefinition = findAgentCommandDefinition('topics', 'update');
+    if (topicsCommand !== undefined) {
+        registerTopicDashboardCommands(topicsCommand, dependencies);
+        if (topicUpdateDefinition !== undefined) {
+            registerTopicArchiveCommands(topicsCommand, topicUpdateDefinition, dependencies);
+        }
+    }
+}
+
+/** Adds the output controls every generated command shares. */
+function addSharedCommandOptions(command: Command, formatDescription: string): Command {
+    return command
+        .option('--format <format>', formatDescription, parseCliOutputFormat)
+        .option('--json', 'alias for --format json')
+        .option('--output-file <path>', 'write full output to a secure local file')
+        .hook('preAction', applyJsonFormatAlias);
+}
+
+/** Adds the write-safety controls shared by generated mutations and the topic archive sugar. */
+function addMutationOptions(command: Command): Command {
+    return command
+        .option('--idempotency-key <key>', 'explicit idempotency key')
+        .option('--no-idempotency', 'disable automatic idempotency keys')
+        .option('--dry-run', 'validate and print a redacted request plan without sending it')
+        .option('--plan', 'fetch current state and plan a supported single-resource PATCH without sending it');
+}
+
+/** Registers one generated endpoint beneath either the root command or a resource command. */
+function registerAgentEndpointCommand(
+    parentCommand: Command,
+    definition: AgentCommandDefinition,
+    dependencies: CliCommandDependencies,
+): void {
+    const commandName = definition.action ?? definition.resource;
+    const command = parentCommand.command(commandName).description(definition.description).summary(definition.helpSummary);
+    if (definition.pathParameters.length > 1) {
+        throw new CliExit(`CLI command has unsupported multiple path parameters: ${definition.command}`, 1, {
+            code: 'CLI_CATALOG_INVALID',
+        });
+    }
+    const pathParameter = definition.pathParameters[0];
+    if (pathParameter !== undefined) {
+        command.argument(`<${pathParameter.name}>`, `${pathParameter.name} path identifier`);
+    }
+
+    if (definition.inputDestination !== 'none') {
+        const inputDescription =
+            definition.inputDestination === 'query'
+                ? 'JSON object literal, @file, or - for query input'
+                : 'JSON object literal, @file, or - for request body';
+        if (definition.inputRequired) command.requiredOption('--input <value>', inputDescription);
+        else command.option('--input <value>', inputDescription);
+    }
+
+    addSharedCommandOptions(command, 'json, pretty, or jsonl');
+
+    if (definition.sideEffect === 'none') {
+        command.option('--fields <fields>', 'comma-separated response fields to retain', (value) =>
+            parseFieldList(value, 'response field name'),
+        );
+    }
+    if (supportsDashboardUrl(definition)) {
+        command
+            .option('--include-url', 'add the production Modem dashboard URL to each topic')
+            .option('--org <slug>', 'organization slug, or MODEM_ORG_SLUG');
+    }
+    if (definition.sideEffect === 'mutation') addMutationOptions(command);
+    if (definition.paginated) {
+        command
+            .option('--page <number>', 'page number for one-page reads', parsePositiveInteger)
+            .option('--limit <number>', 'page size, capped by the API at 100', parsePositiveInteger)
+            .option('--all', 'fetch every page explicitly');
+    }
+    if (pathParameter === undefined) {
+        command.action(async (options: AgentCommandOptions) => {
+            await executeAgentEndpointCommand(definition, undefined, options, dependencies);
+        });
+    } else {
+        command.action(async (pathId: string, options: AgentCommandOptions) => {
+            await executeAgentEndpointCommand(definition, pathId, options, dependencies);
+        });
+    }
+}
+
+/** Registers archive and unarchive sugar backed by the canonical `topics update` operation. */
+function registerTopicArchiveCommands(
+    topicsCommand: Command,
+    updateDefinition: AgentCommandDefinition,
+    dependencies: CliCommandDependencies,
+): void {
+    const archiveCommand = addMutationOptions(
+        addSharedCommandOptions(topicsCommand.command('archive').description('Archive a topic through topics update'), 'json or pretty'),
+    )
+        .argument('<topicId>', 'topicId path identifier')
+        .option('--reason <reason>', 'optional archive reason')
+        .action(async (topicId: string, options: TopicArchiveOptions) => {
+            const input = { archived: true, ...(options.reason === undefined ? {} : { archivedReason: options.reason }) };
+            await executeAgentEndpointCommand(updateDefinition, topicId, { ...options, input: JSON.stringify(input) }, dependencies);
+        });
+    archiveCommand.addHelpText('after', '\nCanonical equivalent:\n  modem topics update <topicId> --input \'{"archived":true}\'\n');
+
+    addMutationOptions(
+        addSharedCommandOptions(
+            topicsCommand.command('unarchive').description('Unarchive a topic through topics update'),
+            'json or pretty',
+        ),
+    )
+        .argument('<topicId>', 'topicId path identifier')
+        .action(async (topicId: string, options: AgentCommandOptions) => {
+            await executeAgentEndpointCommand(
+                updateDefinition,
+                topicId,
+                { ...options, input: JSON.stringify({ archived: false }) },
+                dependencies,
+            );
+        });
+}
+
+/** Executes one generated resource command through schema validation, shared transport, and bounded output. */
+async function executeAgentEndpointCommand(
+    definition: AgentCommandDefinition,
+    pathId: string | undefined,
+    options: AgentCommandOptions,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    if (options.plan && options.dryRun) {
+        throw new CliExit('--plan and --dry-run cannot be combined', 3, {
+            code: 'CLI_PLAN_DRY_RUN_CONFLICT',
+        });
+    }
+    if (options.plan && !supportsServerAwareMutationPlan(definition)) {
+        throw new CliExit(`Server-aware planning is unsupported for ${definition.command}`, 3, {
+            code: 'CLI_PLAN_UNSUPPORTED',
+            safeDetails: { supported_operations: SERVER_AWARE_PLAN_OPERATION_IDS },
+            nextSteps: [describeCommandNextStep(definition)],
+        });
+    }
+    if (options.format === 'jsonl' && !definition.paginated) {
+        throw new CliExit('JSONL output is available only for paginated list commands', 3, {
+            code: 'CLI_JSONL_REQUIRES_LIST',
+        });
+    }
+
+    const input = applyPaginationOptions(definition, await resolveAgentCommandInput(options.input, dependencies), options);
+    assertAgentCommandInput(definition, input);
+    assertAgentCommandPathParameter(definition, pathId);
+    assertAgentResponseFields(definition, options.fields);
+    if (options.includeUrl) resolveTopicDashboardLocation(options, dependencies.io);
+    const requestPath = resolveAgentCommandPath(definition, pathId);
+
+    if (options.dryRun) {
+        await writeAgentDryRun(definition, pathId, requestPath, input, options, dependencies);
+        return;
+    }
+
+    // Every output refusal this command can decide locally happens here, before any request is sent.
+    // A dry run is exempt on purpose: it returns above without ever touching the output destination.
+    await assertCommandOutputWritable(dependencies.io, options.outputFile);
+    const credential = await resolveCliCredential(dependencies.io);
+    if (options.plan) {
+        await writeServerAwareMutationPlan(definition, pathId, requestPath, input, options, credential, dependencies);
+        return;
+    }
+    if (definition.paginated && options.all) {
+        await executeAllPages(definition, requestPath, input, options, credential, dependencies);
+        return;
+    }
+
+    const { response, idempotencyKey } = await sendClassifiedAgentRequest(
+        definition,
+        pathId,
+        requestPath,
+        input,
+        options,
+        credential,
+        dependencies,
+    );
+    try {
+        await writeAgentCommandResponse(definition, response, input, pathId, options, dependencies);
+    } catch (error) {
+        throw createSentRequestOutputFailure(error, definition, pathId, input, options, response, idempotencyKey);
+    }
+}
+
+/**
+ * Preserves a completed mutation whose output write failed anyway.
+ *
+ * The server already applied the change, so the caller needs the outcome and the key it was sent with;
+ * a recovery step that minted a fresh key would apply the same change a second time. Replay is offered
+ * only when a key exists, and always inline, because the original destination is the thing that failed.
+ */
+function createSentRequestOutputFailure(
+    error: unknown,
+    definition: AgentCommandDefinition,
+    pathId: string | undefined,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+    response: CliHttpResponse,
+    idempotencyKey: string | undefined,
+): unknown {
+    if (definition.sideEffect !== 'mutation' || !isCliOutputDestinationFailure(error) || error.outputAlreadyWritten) return error;
+
+    const existingDetails = jsonObjectSchema.safeParse(error.safeDetails);
+    const replaySteps: CliNextStep[] =
+        idempotencyKey === undefined
+            ? []
+            : [
+                  {
+                      action: 'replay_request_inline',
+                      argv: createAgentExecutionArgv(definition, pathId, input, { ...options, outputFile: undefined }, idempotencyKey),
+                  },
+              ];
+    return new CliExit(error.message, error.exitCode, {
+        code: error.code,
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        safeDetails: {
+            ...(existingDetails.success ? existingDetails.data : {}),
+            request_outcome: 'applied',
+            request_status: response.status,
+            ...(idempotencyKey === undefined ? {} : { idempotency_key: idempotencyKey }),
+        },
+        nextSteps: [...replaySteps, ...error.nextSteps],
+        cause: error,
+    });
+}
+
+/** Fetches current resource state and emits a requested-field diff without sending the planned PATCH. */
+async function writeServerAwareMutationPlan(
+    definition: AgentCommandDefinition,
+    pathId: string | undefined,
+    requestPath: string,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+    credential: RedactedCredential,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    if (pathId === undefined || input === undefined) {
+        throw new CliExit(`Server-aware planning requires a resource identifier and update input: ${definition.command}`, 3, {
+            code: 'CLI_PLAN_INPUT_REQUIRED',
+        });
+    }
+    const getDefinition = findAgentCommandDefinition(definition.resource, 'get');
+    if (getDefinition === undefined || getDefinition.method !== 'GET') {
+        throw new CliExit(`Server-aware planning has no canonical read operation for ${definition.command}`, 1, {
+            code: 'CLI_PLAN_READ_UNAVAILABLE',
+            nextSteps: [describeCommandNextStep(definition)],
+        });
+    }
+    const { response: currentResponse } = await sendClassifiedAgentRequest(
+        getDefinition,
+        pathId,
+        resolveAgentCommandPath(getDefinition, pathId),
+        undefined,
+        { ...options, idempotency: undefined, idempotencyKey: undefined, plan: false },
+        credential,
+        dependencies,
+    );
+    const currentResult = jsonObjectSchema.safeParse(currentResponse.parsedBody);
+    if (!currentResult.success) {
+        throw new CliExit(`Server-aware planning received an invalid current resource for ${definition.command}`, 1, {
+            code: 'CLI_PLAN_CURRENT_RESOURCE_INVALID',
+            nextSteps: [describeCommandNextStep(getDefinition)],
+        });
+    }
+
+    const mutationRequest = createAgentRequestPlan(definition, requestPath, input, options, credential.reveal());
+    const idempotencyKey = mutationRequest.headers.get('Idempotency-Key') ?? undefined;
+    const diff = Object.fromEntries(
+        Object.entries(input).map(([field, requested]) => {
+            const { before, beforePresent } = resolveMutationPlanBeforeValue(definition, currentResult.data, field);
+            return [field, { before, before_present: beforePresent, requested, changed: !isDeepStrictEqual(before, requested) }];
+        }),
+    );
+    await writeBoundedCommandPayload(dependencies.io, {
+        payload: {
+            ok: true,
+            plan: true,
+            sent: false,
+            operation_id: definition.operationId,
+            resource_id: pathId,
+            requested_changes: input,
+            diff,
+            request: {
+                method: definition.method,
+                url: mutationRequest.url.toString(),
+                ...(idempotencyKey === undefined ? {} : { idempotency_key: idempotencyKey }),
+            },
+            // The plan itself consumed `--output-file`, so replaying into that same path would refuse.
+            next_steps: [
+                {
+                    action: 'execute_request',
+                    argv: createAgentExecutionArgv(definition, pathId, input, { ...options, outputFile: undefined }, idempotencyKey),
+                },
+            ],
+        },
+        response: currentResponse,
+        format: options.format,
+        outputFile: options.outputFile,
+    });
+}
+
+/** Resolves update-field state from the canonical GET response, including topic archive state derived from archivedAt. */
+function resolveMutationPlanBeforeValue(
+    definition: AgentCommandDefinition,
+    currentResource: Record<string, unknown>,
+    field: string,
+): { readonly before: unknown; readonly beforePresent: boolean } {
+    if (definition.operationId === 'topics.update' && field === 'archived' && Object.hasOwn(currentResource, 'archivedAt')) {
+        return { before: currentResource.archivedAt !== null, beforePresent: true };
+    }
+    const beforePresent = Object.hasOwn(currentResource, field);
+    return { before: beforePresent ? currentResource[field] : null, beforePresent };
+}
+
+/** Fetches a complete offset-paginated collection with a no-progress guard. */
+async function executeAllPages(
+    definition: AgentCommandDefinition,
+    requestPath: string,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+    credential: RedactedCredential,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    let nextPage = 1;
+    let totalCount = 0;
+    let finalLimit = options.limit ?? 0;
+    let streamedCount = 0;
+    let finalResponse: CliHttpResponse;
+    const allItems: unknown[] = [];
+    const streamJsonLines = options.format === 'jsonl' && options.outputFile === undefined;
+
+    while (true) {
+        const { response } = await sendClassifiedAgentRequest(
+            definition,
+            undefined,
+            requestPath,
+            { ...(input ?? {}), page: nextPage },
+            options,
+            credential,
+            dependencies,
+        );
+        const envelope = parsePaginatedEnvelope(definition, response.parsedBody);
+        const responseItems = shapeAgentResponseItems(definition, envelope.data, options, dependencies.io);
+        finalResponse = response;
+        totalCount = envelope.totalCount;
+        finalLimit = envelope.limit;
+
+        if (streamJsonLines) {
+            for (const item of responseItems) dependencies.io.writeStdout(`${JSON.stringify(item)}\n`);
+            streamedCount += responseItems.length;
+        } else {
+            allItems.push(...responseItems);
+        }
+
+        // Count what was actually received, never what the envelope's page/limit implies: a short page
+        // (the API computes totalCount and the rows in two unsynchronised queries) would otherwise make
+        // the streaming path stop early and still report a complete collection.
+        if ((streamJsonLines ? streamedCount : allItems.length) >= totalCount) break;
+        // Both guards catch a server that keeps answering without ever moving past the page it is on.
+        if (envelope.data.length === 0 || envelope.page + 1 <= nextPage) {
+            throw new CliExit(`Pagination stopped making progress at page ${envelope.page}`, 1, {
+                code: 'CLI_PAGINATION_NO_PROGRESS',
+            });
+        }
+        nextPage = envelope.page + 1;
+    }
+
+    dependencies.io.writeStderr(`Fetched ${totalCount} items across ${nextPage} page${nextPage === 1 ? '' : 's'}\n`);
+    if (streamJsonLines) {
+        writeSuccessfulCliResponse(
+            dependencies.io,
+            { status: finalResponse.status, headers: finalResponse.headers, rawText: '', parsedBody: null },
+            'json',
+        );
+        return;
+    }
+
+    await writeBoundedCommandPayload(dependencies.io, {
+        payload: { data: allItems, totalCount, page: 1, limit: finalLimit },
+        response: finalResponse,
+        format: options.format,
+        outputFile: options.outputFile,
+        itemCount: allItems.length,
+        pagination: { totalCount, page: 1, limit: finalLimit, pagesFetched: nextPage, complete: true },
+        ...(options.format === 'jsonl' ? { jsonLines: allItems } : {}),
+    });
+}
+
+/** Validates the uniform public list envelope, which the CLI's pagination and JSONL handling both assume. */
+function parsePaginatedEnvelope(definition: AgentCommandDefinition, payload: unknown): z.infer<typeof paginatedEnvelopeSchema> {
+    const envelopeResult = paginatedEnvelopeSchema.safeParse(payload);
+    if (!envelopeResult.success) {
+        throw new CliExit(`Paginated response is invalid for ${definition.command}`, 1, {
+            code: 'CLI_PAGINATION_RESPONSE_INVALID',
+            nextSteps: [describeCommandNextStep(definition)],
+        });
+    }
+    return envelopeResult.data;
+}
+
+/** Sends one authenticated request assembled from a generated command descriptor, returning its replay key. */
+async function sendClassifiedAgentRequest(
+    definition: AgentCommandDefinition,
+    pathId: string | undefined,
+    requestPath: string,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+    credential: RedactedCredential,
+    dependencies: CliCommandDependencies,
+): Promise<AgentRequestOutcome> {
+    const apiKey = credential.reveal();
+    const request = createAgentRequestPlan(definition, requestPath, input, options, apiKey);
+    const idempotencyKey = request.headers.get('Idempotency-Key') ?? undefined;
+    const retryStep =
+        definition.sideEffect === 'mutation' && idempotencyKey !== undefined
+            ? { action: 'retry_request', argv: createAgentExecutionArgv(definition, pathId, input, options, idempotencyKey) }
+            : undefined;
+    let response: CliHttpResponse;
+    try {
+        response = await sendApiRequest(dependencies.fetchImplementation, request.url, {
+            method: definition.method,
+            headers: request.headers,
+            ...(request.body === undefined ? {} : { body: request.body }),
+        });
+    } catch (error) {
+        if (!(error instanceof CliExit) || error.code !== 'CLI_NETWORK_REQUEST_FAILED' || retryStep === undefined) throw error;
+        // The write may or may not have landed, so the recovery step is the same key, not a fresh one.
+        throw new CliExit(error.message, error.exitCode, {
+            code: error.code,
+            retryable: true,
+            idempotencyKey,
+            safeDetails: { request_outcome: 'unknown', idempotency_key: idempotencyKey },
+            nextSteps: [retryStep, ...error.nextSteps],
+            cause: error,
+        });
+    }
+
+    return {
+        response: classifyApiResponse(response, {
+            secrets: [apiKey],
+            nextSteps: [describeCommandNextStep(definition)],
+            ...(retryStep === undefined ? {} : { retryNextStep: retryStep, idempotencyKey }),
+        }),
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    };
+}
+
+/** Emits a no-network mutation request plan with a reusable idempotency key and executable argv. */
+async function writeAgentDryRun(
+    definition: AgentCommandDefinition,
+    pathId: string | undefined,
+    requestPath: string,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    const request = createAgentRequestPlan(definition, requestPath, input, options, undefined);
+    const idempotencyKey = request.headers.get('Idempotency-Key') ?? undefined;
+    const body = request.body === undefined ? undefined : JSON.parse(request.body);
+    writeJsonPayload(
+        dependencies.io,
+        {
+            ok: true,
+            dry_run: true,
+            sent: false,
+            request: {
+                method: definition.method,
+                url: request.url.toString(),
+                headers: Object.fromEntries([...request.headers.entries()].filter(([name]) => name.toLowerCase() !== 'authorization')),
+                ...(body === undefined ? {} : { body }),
+            },
+            validation: { schema: definition.operationId, valid: true },
+            next_steps: [
+                {
+                    action: 'execute_request',
+                    argv: createAgentExecutionArgv(definition, pathId, input, options, idempotencyKey),
+                },
+            ],
+        },
+        options.format,
+    );
+}
+
+/** Assembles query/body/headers identically for dry-run and real execution. */
+function createAgentRequestPlan(
+    definition: AgentCommandDefinition,
+    requestPath: string,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+    apiKey: string | undefined,
+): AgentRequestPlan {
+    const queryEntries = definition.inputDestination === 'query' && input !== undefined ? serializeAgentQueryInput(input) : [];
+    const url = resolveApiRequestUrl(new URL(MODEM_PRODUCTION_API_URL), requestPath, queryEntries);
+    const headers = new Headers({ Accept: 'application/json' });
+    if (apiKey !== undefined) headers.set('Authorization', `Bearer ${apiKey}`);
+    const body = definition.inputDestination === 'body' && input !== undefined ? JSON.stringify(input) : undefined;
+    if (body !== undefined) headers.set('Content-Type', 'application/json');
+    applyApiIdempotencyKey(headers, definition.method, options.idempotencyKey, options.idempotency ?? true);
+    return { url, headers, ...(body === undefined ? {} : { body }) };
+}
+
+/** Writes one response through JSONL list semantics and the bounded output budget. */
+async function writeAgentCommandResponse(
+    definition: AgentCommandDefinition,
+    response: CliHttpResponse,
+    input: Record<string, unknown> | undefined,
+    pathId: string | undefined,
+    options: AgentCommandOptions,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    if (response.parsedBody === undefined) {
+        assertEmptyBodyIsAcceptable(definition, options);
+        writeSuccessfulCliResponse(dependencies.io, response, options.format);
+        return;
+    }
+
+    if (definition.paginated) {
+        const envelope = parsePaginatedEnvelope(definition, response.parsedBody);
+        const responseItems = shapeAgentResponseItems(definition, envelope.data, options, dependencies.io);
+        await writeBoundedCommandPayload(dependencies.io, {
+            payload: options.fields === undefined && !options.includeUrl ? response.parsedBody : { ...envelope, data: responseItems },
+            response,
+            format: options.format,
+            outputFile: options.outputFile,
+            itemCount: responseItems.length,
+            pagination: {
+                totalCount: envelope.totalCount,
+                page: envelope.page,
+                limit: envelope.limit,
+                pagesFetched: 1,
+                complete: (envelope.page - 1) * envelope.limit + responseItems.length >= envelope.totalCount,
+            },
+            ...(options.format === 'jsonl' ? { jsonLines: responseItems } : {}),
+        });
+        return;
+    }
+
+    const batchResult = batchResultEnvelopeSchema.safeParse(response.parsedBody);
+    if (definition.sideEffect === 'mutation' && batchResult.success) {
+        const failedIndexes = batchResult.data.results.flatMap((result, index) => (result.success ? [] : [index]));
+        if (failedIndexes.length > 0) {
+            await writeFailedBatchMutation(definition, response, batchResult.data, failedIndexes, input, pathId, options, dependencies);
+            return;
+        }
+    }
+
+    const historyAnnotation = createHistoryTruncationAnnotation(definition, response.parsedBody, input, pathId, options);
+    const shaped = shapeAgentResponseObject(definition, response.parsedBody, options, dependencies.io);
+    let payload = shaped;
+    if (historyAnnotation !== undefined) {
+        const shapedRecordResult = jsonObjectSchema.safeParse(shaped);
+        if (!shapedRecordResult.success) {
+            throw new CliExit(`History response is invalid for ${definition.command}`, 1, {
+                code: 'CLI_HISTORY_RESPONSE_INVALID',
+                nextSteps: [describeCommandNextStep(definition)],
+            });
+        }
+        payload = { ...shapedRecordResult.data, ...historyAnnotation };
+    }
+    await writeBoundedCommandPayload(dependencies.io, {
+        payload,
+        response,
+        format: options.format,
+        outputFile: options.outputFile,
+    });
+}
+
+/**
+ * Writes a per-item batch failure and then exits non-zero.
+ *
+ * The API answers HTTP 200 with failures inside the envelope, so the full results are written first
+ * and the exit carries only the summary — a caller that ignores the exit code still sees every row.
+ *
+ * The recovery step has to travel inside that written payload: the exit sets `outputAlreadyWritten`,
+ * which stops the failure writer from emitting a second document, so steps left only on the error are
+ * never printed. When the payload lands in a file, the same step is repeated on the stdout receipt.
+ */
+async function writeFailedBatchMutation(
+    definition: AgentCommandDefinition,
+    response: CliHttpResponse,
+    envelope: z.infer<typeof batchResultEnvelopeSchema>,
+    failedIndexes: readonly number[],
+    input: Record<string, unknown> | undefined,
+    pathId: string | undefined,
+    options: AgentCommandOptions,
+    dependencies: CliCommandDependencies,
+): Promise<never> {
+    const { results } = envelope;
+    const batchSummary = createBatchMutationSummary(definition, results, failedIndexes, input);
+    const retryInput = createFailedBatchRetryInput(definition, input, results, failedIndexes);
+    const nextSteps: CliNextStep[] =
+        retryInput === undefined
+            ? []
+            : [
+                  {
+                      action: 'retry_failed_items',
+                      argv: createAgentExecutionArgv(definition, pathId, retryInput, { ...options, outputFile: undefined }, undefined),
+                  },
+              ];
+    await writeBoundedCommandPayload(dependencies.io, {
+        payload: { ...envelope, batch_summary: batchSummary, ...(nextSteps.length === 0 ? {} : { next_steps: nextSteps }) },
+        response,
+        format: options.format,
+        outputFile: options.outputFile,
+        nextSteps,
+    });
+    throw new CliExit(
+        `Batch mutation completed with ${batchSummary.failure_count} failed item${batchSummary.failure_count === 1 ? '' : 's'}`,
+        1,
+        {
+            code: 'CLI_BATCH_PARTIAL_FAILURE',
+            safeDetails: { batch_summary: batchSummary },
+            nextSteps,
+            outputAlreadyWritten: true,
+        },
+    );
+}
+
+/** An empty body can satisfy neither a history read nor a `--fields` projection; both need a JSON object. */
+function assertEmptyBodyIsAcceptable(definition: AgentCommandDefinition, options: AgentCommandOptions): void {
+    if (definition.operationId.endsWith('.getHistory')) {
+        throw new CliExit(`History response is invalid for ${definition.command}`, 1, {
+            code: 'CLI_HISTORY_RESPONSE_INVALID',
+            nextSteps: [describeCommandNextStep(definition)],
+        });
+    }
+    if (options.fields !== undefined) {
+        throw new CliExit(`Response field projection expected an object for ${definition.command}`, 1, {
+            code: 'CLI_FIELD_PROJECTION_RESPONSE_INVALID',
+            safeDetails: { path: '/' },
+            nextSteps: [describeCommandNextStep(definition)],
+        });
+    }
+}
+
+/** Reads and validates a JSON object from a literal, `@file`, or standard input. */
+async function resolveAgentCommandInput(
+    inputSource: string | undefined,
+    dependencies: CliCommandDependencies,
+): Promise<Record<string, unknown> | undefined> {
+    if (inputSource === undefined) return undefined;
+
+    let rawText: string;
+    if (inputSource === '-') {
+        rawText = await dependencies.io.readStdin();
+    } else if (inputSource.startsWith('@')) {
+        const filePath = inputSource.slice(1);
+        if (!filePath) throw new CliExit('Command input file path cannot be empty', 3, { code: 'CLI_INPUT_FILE_PATH_EMPTY' });
+        try {
+            rawText = await dependencies.io.readFile(filePath);
+        } catch {
+            throw new CliExit(`Command input file could not be read: ${filePath}`, 3, {
+                code: 'CLI_INPUT_FILE_UNREADABLE',
+            });
+        }
+    } else {
+        rawText = inputSource;
+    }
+
+    let parsedInput: unknown;
+    try {
+        parsedInput = JSON.parse(rawText);
+    } catch {
+        throw new CliExit('Command input must be a valid JSON object', 3, { code: 'CLI_INPUT_JSON_INVALID' });
+    }
+    const result = jsonObjectSchema.safeParse(parsedInput);
+    if (!result.success) throw new CliExit('Command input must be a JSON object', 3, { code: 'CLI_INPUT_OBJECT_REQUIRED' });
+    return result.data;
+}
+
+/** Applies explicit page controls while rejecting ambiguous duplicate sources. */
+function applyPaginationOptions(
+    definition: AgentCommandDefinition,
+    input: Record<string, unknown> | undefined,
+    options: AgentCommandOptions,
+): Record<string, unknown> | undefined {
+    if (!definition.paginated) return input;
+    if (options.page !== undefined && input?.page !== undefined) {
+        throw new CliExit('Page cannot be provided through both --page and --input', 3, { code: 'CLI_PAGINATION_CONFLICT' });
+    }
+    if (options.limit !== undefined && input?.limit !== undefined) {
+        throw new CliExit('Limit cannot be provided through both --limit and --input', 3, { code: 'CLI_PAGINATION_CONFLICT' });
+    }
+    if (options.all && (options.page !== undefined || input?.page !== undefined)) {
+        throw new CliExit('--all always starts at page 1 and cannot be combined with page input', 3, {
+            code: 'CLI_PAGINATION_CONFLICT',
+        });
+    }
+    const merged = { ...(input ?? {}) };
+    if (options.page !== undefined) merged.page = options.page;
+    if (options.limit !== undefined) merged.limit = options.limit;
+    return Object.keys(merged).length === 0 ? undefined : merged;
+}
+
+/** Converts JSON object fields into recursive standard bracket-notation query entries. */
+function serializeAgentQueryInput(input: Record<string, unknown>): string[] {
+    const entries: string[] = [];
+    for (const [key, value] of Object.entries(input)) {
+        appendAgentQueryEntries(entries, key, value);
+    }
+    return entries;
+}
+
+/** Appends one primitive leaf while recursively expanding object and indexed array paths. */
+function appendAgentQueryEntries(entries: string[], fieldPath: string, value: unknown): void {
+    if (value === null || value === undefined) {
+        throw new CliExit(`Command query input field cannot be null or undefined: ${fieldPath}`, 3, {
+            code: 'CLI_QUERY_NULL_UNSUPPORTED',
+        });
+    }
+    if (Array.isArray(value)) {
+        for (const [index, nestedValue] of value.entries()) {
+            appendAgentQueryEntries(entries, `${fieldPath}[${index}]`, nestedValue);
+        }
+        return;
+    }
+    if (typeof value === 'object') {
+        for (const [key, nestedValue] of Object.entries(value)) {
+            appendAgentQueryEntries(entries, `${fieldPath}[${key}]`, nestedValue);
+        }
+        return;
+    }
+    entries.push(`${fieldPath}=${String(value)}`);
+}
+
+/** Inserts a positional identifier into its OpenAPI path placeholder. */
+function resolveAgentCommandPath(definition: AgentCommandDefinition, pathId: string | undefined): string {
+    const pathParameter = definition.pathParameters[0];
+    if (pathParameter === undefined) return definition.path;
+    if (pathId === undefined) throw new CliExit(`Missing path identifier: ${pathParameter.name}`, 3, { code: 'CLI_PATH_ID_REQUIRED' });
+    return definition.path.replace(`{${pathParameter.name}}`, encodeURIComponent(pathId));
+}
+
+/** Parses a positive integer Commander option without accepting partial numeric strings. */
+function parsePositiveInteger(value: string): number {
+    const result = positiveIntegerSchema.safeParse(value);
+    if (!result.success) throw new InvalidArgumentError('value must be a positive integer');
+    return result.data;
+}
