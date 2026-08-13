@@ -1,0 +1,59 @@
+/** Options for secure CLI-created directories. */
+export interface CliMkdirOptions {
+    readonly mode?: number;
+}
+
+/** Options for secure CLI-created output files. */
+export interface CliWriteFileOptions {
+    readonly mode?: number;
+}
+
+/** Safe path state required by bundled skill status and link installation. */
+export type CliPathState =
+    | { readonly kind: 'missing' }
+    | { readonly kind: 'directory' | 'other' }
+    | { readonly kind: 'symlink'; readonly target: string };
+
+/** Result of one child process run through the {@link CliIo.runCommand} seam. */
+export interface CliCommandResult {
+    /** Exit status, or `null` when the process could not start or timed out. */
+    readonly code: number | null;
+    readonly stdout: string;
+    readonly stderr: string;
+}
+
+/** Options accepted when running a child process. */
+export interface CliRunCommandOptions {
+    /** Kills the child and reports `code: null` when the browser opener hangs. */
+    readonly timeoutMs?: number;
+}
+
+/** Minimal process-independent IO boundary used by configuration, output, credential, and skill commands. */
+export interface CliIo {
+    readonly env: Readonly<Record<string, string | undefined>>;
+    readonly stdoutIsTTY: boolean;
+    readonly stderrIsTTY: boolean;
+    /** True when standard input is an interactive terminal, so a masked secret prompt is possible. */
+    readonly stdinIsTTY: boolean;
+    /** Host platform, used to select the default browser opener. */
+    readonly platform: NodeJS.Platform;
+    cwd(): string;
+    inspectPath(path: string): Promise<CliPathState>;
+    mkdir(path: string, options?: CliMkdirOptions): Promise<void>;
+    /** Reads one secret from the terminal without echoing it. Rejects when stdin is not interactive. */
+    promptSecret(prompt: string): Promise<string>;
+    readFile(path: string): Promise<string>;
+    readStdin(): Promise<string>;
+    removeFile(path: string): Promise<void>;
+    /** Removes a directory link without following it, so a stale skill link can be repaired in place. */
+    removeDirectoryLink(path: string): Promise<void>;
+    /** Atomically replaces `path` with `temporaryPath`, so a credential is never half-written. */
+    renameFile(temporaryPath: string, path: string): Promise<void>;
+    /** Runs a child process without a shell — the only path the CLI has to the default browser opener. */
+    runCommand(command: string, args: readonly string[], options?: CliRunCommandOptions): Promise<CliCommandResult>;
+    /** Links a directory. Windows gets a junction, which needs none of the privileges a directory symlink does. */
+    symlinkDirectory(target: string, path: string): Promise<void>;
+    writeFile(path: string, contents: string, options?: CliWriteFileOptions): Promise<void>;
+    writeStdout(text: string): void;
+    writeStderr(text: string): void;
+}

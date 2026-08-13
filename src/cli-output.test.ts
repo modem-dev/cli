@@ -1,0 +1,201 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { CliExit } from './cli-errors.ts';
+import { createProcessCliIo, directoryLinkType, writeCliFailure, writeSuccessfulCliResponse } from './cli-output.ts';
+import { createTestCliIo } from './test-cli-io.ts';
+
+describe('CLI output', () => {
+    const response = {
+        status: 200,
+        headers: new Headers({ 'Request-Id': 'req_1' }),
+        rawText: '{"ok":true}',
+        parsedBody: { ok: true },
+    };
+
+    it('pretty prints JSON for a stdout TTY and keeps metadata on stderr', () => {
+        const io = createTestCliIo({ stdoutIsTTY: true });
+        writeSuccessfulCliResponse(io, response, undefined);
+        expect(io.stdout.join('')).toBe('{\n  "ok": true\n}\n');
+        expect(io.stderr.join('')).toContain('Status: 200  Request-Id: req_1');
+    });
+
+    it('preserves compact response text for piped output and explicit json', () => {
+        const pipedIo = createTestCliIo();
+        writeSuccessfulCliResponse(pipedIo, response, undefined);
+        expect(pipedIo.stdout.join('')).toBe('{"ok":true}\n');
+
+        const jsonIo = createTestCliIo({ stdoutIsTTY: true });
+        writeSuccessfulCliResponse(jsonIo, response, 'json');
+        expect(jsonIo.stdout.join('')).toBe('{"ok":true}\n');
+    });
+
+    it('keeps successful JSON and JSONL output terminated by exactly one newline', () => {
+        const jsonIo = createTestCliIo();
+        writeSuccessfulCliResponse(jsonIo, { ...response, rawText: '{"ok":true}\n\n', parsedBody: undefined }, 'json');
+        expect(jsonIo.stdout.join('')).toBe('{"ok":true}\n');
+
+        const jsonLinesIo = createTestCliIo();
+        writeSuccessfulCliResponse(jsonLinesIo, response, 'jsonl');
+        expect(jsonLinesIo.stdout.join('')).toBe('{"ok":true}\n');
+    });
+
+    it('writes failures and error bodies only to stderr without color when NO_COLOR is set', () => {
+        const io = createTestCliIo({ env: { NO_COLOR: '1' }, stderrIsTTY: true });
+        writeCliFailure(
+            io,
+            new CliExit('request failed', 3, {
+                status: 422,
+                requestId: 'req_2',
+                safeBody: '{"error":"invalid"}',
+            }),
+        );
+        expect(io.stdout).toEqual([]);
+        expect(io.stderr.join('')).toBe('request failed\nStatus: 422  Request-Id: req_2\n{"error":"invalid"}\n');
+    });
+
+    it('writes a structured JSON failure with argv-array recovery when requested', () => {
+        const io = createTestCliIo();
+        writeCliFailure(
+            io,
+            new CliExit('invalid input', 3, {
+                code: 'CLI_INPUT_VALIDATION_FAILED',
+                fieldIssues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+                nextSteps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+            }),
+            'json',
+        );
+
+        expect(JSON.parse(io.stdout.join(''))).toEqual({
+            ok: false,
+            error: {
+                code: 'CLI_INPUT_VALIDATION_FAILED',
+                message: 'invalid input',
+                exit_code: 3,
+                field_issues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+            },
+            next_steps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+        });
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('writes JSONL failures to stderr so a failure cannot masquerade as another streamed item', () => {
+        const io = createTestCliIo();
+        io.writeStdout('{"id":"item-1"}\n');
+        writeCliFailure(
+            io,
+            new CliExit('later page failed', 1, {
+                code: 'CLI_PAGE_FAILED',
+                retryable: true,
+                idempotencyKey: 'retry-key',
+            }),
+            'jsonl',
+        );
+
+        expect(io.stdout.join('')).toBe('{"id":"item-1"}\n');
+        expect(JSON.parse(io.stderr.join(''))).toEqual({
+            ok: false,
+            error: {
+                code: 'CLI_PAGE_FAILED',
+                message: 'later page failed',
+                exit_code: 1,
+                retryable: true,
+                idempotency_key: 'retry-key',
+            },
+            next_steps: [],
+        });
+    });
+
+    it('does not append a second failure envelope after a partial result payload was already written', () => {
+        const io = createTestCliIo();
+        io.writeStdout('{"results":[{"success":false}]}');
+        writeCliFailure(io, new CliExit('partial failure', 1, { outputAlreadyWritten: true }), 'json');
+        expect(io.stdout.join('')).toBe('{"results":[{"success":false}]}');
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('writes the same structured JSON failure envelope pretty-printed when format is pretty', () => {
+        const io = createTestCliIo();
+        writeCliFailure(
+            io,
+            new CliExit('invalid input', 3, {
+                code: 'CLI_INPUT_VALIDATION_FAILED',
+                status: 422,
+                requestId: 'req_3',
+                fieldIssues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+                nextSteps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+            }),
+            'pretty',
+        );
+
+        const expectedPayload = {
+            ok: false,
+            error: {
+                code: 'CLI_INPUT_VALIDATION_FAILED',
+                message: 'invalid input',
+                exit_code: 3,
+                status: 422,
+                request_id: 'req_3',
+                field_issues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+            },
+            next_steps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+        };
+        expect(io.stdout.join('')).toBe(`${JSON.stringify(expectedPayload, undefined, 2)}\n`);
+        expect(io.stderr.join('')).toContain('Status: 422  Request-Id: req_3');
+    });
+
+    it('decorates stderr metadata only when stderr is a TTY and color is enabled', () => {
+        const ttyIo = createTestCliIo({ stderrIsTTY: true });
+        writeSuccessfulCliResponse(ttyIo, response, 'json');
+        expect(ttyIo.stderr.join('')).toContain('\u001B[');
+
+        const pipedIo = createTestCliIo();
+        writeSuccessfulCliResponse(pipedIo, response, 'json');
+        expect(pipedIo.stderr.join('')).not.toContain('\u001B[');
+    });
+});
+
+// These drive the real `spawn`, not the fake IO — the bugs here live entirely in the process boundary.
+describe('CLI child processes', () => {
+    const io = createProcessCliIo(() => undefined);
+
+    it('reports a child that never exits as unavailable instead of waiting forever', async () => {
+        const startedAt = Date.now();
+        const result = await io.runCommand('sleep', ['30'], { timeoutMs: 250 });
+
+        // `code: null` is the same signal a missing binary produces, so callers already degrade cleanly.
+        expect(result.code).toBeNull();
+        expect(Date.now() - startedAt).toBeLessThan(10_000);
+    });
+});
+
+// Directory links are the skill install mechanism, so their platform behaviour is the product.
+describe('CLI directory links', () => {
+    const io = createProcessCliIo(() => undefined);
+
+    it('links directories with a junction on Windows, where a directory symlink needs elevation', () => {
+        // Windows fails `symlink(..., 'dir')` with EPERM unless the process is elevated or Developer
+        // Mode is on, which would make `skill install` unusable for an ordinary user.
+        expect(directoryLinkType('win32')).toBe('junction');
+        expect(directoryLinkType('darwin')).toBe('dir');
+        expect(directoryLinkType('linux')).toBe('dir');
+    });
+
+    it('creates, reports, and removes a directory link without touching the directory it points at', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-cli-link-'));
+        const target = path.join(root, 'skills', 'modem-cli');
+        const linkPath = path.join(root, 'installed');
+        await io.mkdir(target);
+        await io.writeFile(path.join(target, 'SKILL.md'), 'contents');
+
+        await io.symlinkDirectory(target, linkPath);
+        expect(await io.inspectPath(linkPath)).toMatchObject({ kind: 'symlink' });
+
+        await io.removeDirectoryLink(linkPath);
+        expect(await io.inspectPath(linkPath)).toEqual({ kind: 'missing' });
+        // The link is gone; the skill directory it pointed at is not.
+        expect(await io.readFile(path.join(target, 'SKILL.md'))).toBe('contents');
+
+        await rm(root, { recursive: true, force: true });
+    });
+});

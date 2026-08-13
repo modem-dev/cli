@@ -1,0 +1,122 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { deriveAgentCommandHelpSummary, getAgentCatalogProvenance, loadAgentCommandDefinitions } from './openapi-command-catalog.ts';
+
+const bundledOpenApiPath = path.resolve(import.meta.dirname, '../openapi/openapi.json');
+const publicOperationMethods = new Set(['get', 'post', 'put', 'patch', 'delete']);
+
+interface BundledOpenApiDocument {
+    readonly paths: Readonly<
+        Record<
+            string,
+            Readonly<
+                Record<
+                    string,
+                    {
+                        readonly operationId?: unknown;
+                        readonly parameters?: readonly {
+                            readonly name?: unknown;
+                            readonly schema?: { readonly description?: unknown };
+                        }[];
+                    }
+                >
+            >
+        >
+    >;
+}
+
+/** Reads the committed public operation ids in document order for catalog parity assertions. */
+function readBundledOperationIds(): readonly string[] {
+    const document = JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')) as BundledOpenApiDocument;
+    return Object.values(document.paths).flatMap((pathItem) =>
+        Object.entries(pathItem)
+            .filter(([method]) => publicOperationMethods.has(method))
+            .map(([, operation]) => operation.operationId)
+            .filter((operationId): operationId is string => typeof operationId === 'string'),
+    );
+}
+
+describe('bundled CLI OpenAPI command catalog', () => {
+    it('commits a non-empty document whose public operations all have operation ids', () => {
+        const document = JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')) as BundledOpenApiDocument;
+        const operations = Object.values(document.paths).flatMap((pathItem) =>
+            Object.entries(pathItem)
+                .filter(([method]) => publicOperationMethods.has(method))
+                .map(([, operation]) => operation),
+        );
+
+        expect(operations.length).toBeGreaterThan(0);
+        expect(operations.every(({ operationId }) => typeof operationId === 'string')).toBe(true);
+    });
+
+    it('keeps the topic view parameter description suitable for a public artifact', () => {
+        const document = JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')) as BundledOpenApiDocument;
+        const topicListOperation = document.paths['/topics']?.get;
+        const topicViewParameter = topicListOperation?.parameters?.find(({ name }) => name === 'view');
+
+        expect(topicViewParameter?.schema?.description).toBe('Select the topic data view.');
+    });
+
+    it('ships the committed artifact in the published package', () => {
+        const manifest = JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8')) as {
+            readonly files: readonly string[];
+        };
+
+        expect(manifest.files).toContain('openapi');
+    });
+
+    it('reports the digest of the exact bytes its catalog was built from', () => {
+        loadAgentCommandDefinitions();
+        const digest = createHash('sha256').update(readFileSync(bundledOpenApiPath, 'utf8')).digest('hex');
+
+        expect(getAgentCatalogProvenance().sha256).toBe(digest);
+    });
+
+    it('derives one uniquely named command for every public operation', () => {
+        const definitions = loadAgentCommandDefinitions();
+        const bundledOperationIds = readBundledOperationIds();
+        expect(new Set(definitions.map(({ operationId }) => operationId)).size).toBe(definitions.length);
+        expect(new Set(definitions.map(({ command }) => command)).size).toBe(definitions.length);
+        expect(definitions.map(({ operationId }) => operationId)).toEqual(bundledOperationIds);
+    });
+
+    it('keeps full OpenAPI prose while deriving bounded single-line help summaries', () => {
+        const identify = loadAgentCommandDefinitions().find(({ operationId }) => operationId === 'identities.identify');
+        expect(identify?.helpSummary).toBe('Link external records to people and companies');
+        expect(identify?.description).toContain('Modem owns all matching.');
+        expect(identify?.description).toContain('\n\n**Person**');
+
+        expect(deriveAgentCommandHelpSummary('Get current identity', 'A much longer description. And more.')).toBe('Get current identity');
+        // Descriptions are markdown documents, so only the first line is safe to promote to a title.
+        expect(deriveAgentCommandHelpSummary(undefined, 'First line, e.g. this stays whole.\n\nMore detail belongs elsewhere.')).toBe(
+            'First line, e.g. this stays whole.',
+        );
+        const cappedSummary = deriveAgentCommandHelpSummary(
+            'A deliberately long summary with repeated words that must stay on one readable line without cutting the final command word',
+            'unused',
+        );
+        expect(cappedSummary.length).toBeLessThanOrEqual(100);
+        expect(cappedSummary).not.toMatch(/[\r\n]/u);
+        expect(cappedSummary).toMatch(/ cutting$/u);
+    });
+
+    it('reports the exact bundled spec provenance and schema-valid safe create examples', () => {
+        expect(getAgentCatalogProvenance()).toMatchObject({
+            source: 'bundled_openapi',
+            artifact: 'openapi/openapi.json',
+            openapi_version: '3.1.1',
+            api_title: 'Modem API',
+            api_version: '1.0.0',
+            sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
+
+        const definitions = loadAgentCommandDefinitions();
+        const companyExample = definitions.find(({ operationId }) => operationId === 'companies.createCompanies')?.examples[0]?.argv;
+        const personExample = definitions.find(({ operationId }) => operationId === 'people.createPeople')?.examples[0]?.argv;
+        expect(companyExample).toEqual(expect.arrayContaining(['{"companies":[{"domain":"acme.example","name":"Acme"}]}', '--dry-run']));
+        expect(personExample).toEqual(
+            expect.arrayContaining(['{"people":[{"displayName":"Ada Lovelace","primaryEmail":"ada@example.com"}]}', '--dry-run']),
+        );
+    });
+});

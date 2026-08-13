@@ -1,0 +1,190 @@
+import type { Command } from 'commander';
+import { parseFieldList } from './agent-command-invocation.ts';
+import { getAgentResponseFieldNames, getSchemaPropertyNames, supportsDashboardUrl } from './agent-response.ts';
+import type { CliCommandDependencies } from './cli-dependencies.ts';
+import { CliExit } from './cli-errors.ts';
+import { writeDiscoveryPayload } from './cli-output.ts';
+import {
+    findAgentCommandDefinition,
+    getAgentCatalogProvenance,
+    loadAgentCommandDefinitions,
+    type AgentCommandDefinition,
+} from './openapi-command-catalog.ts';
+
+/** Mutations with a canonical GET endpoint, so `--plan` can show a real before/after diff. */
+export const SERVER_AWARE_PLAN_OPERATION_IDS = ['companies.update', 'people.update', 'topics.update'];
+
+interface DescribeCommandOptions {
+    readonly compact?: boolean;
+    readonly inputOnly?: boolean;
+    readonly fields?: readonly string[];
+}
+
+/** Returns whether a mutation can support a server-aware before/after plan. */
+export function supportsServerAwareMutationPlan(definition: AgentCommandDefinition): boolean {
+    return SERVER_AWARE_PLAN_OPERATION_IDS.includes(definition.operationId);
+}
+
+/** Registers stable JSON discovery for all commands or one resource without resolving authentication. */
+export function registerAgentCommandDiscovery(program: Command, dependencies: CliCommandDependencies): void {
+    program
+        .command('commands')
+        .description('List generated agent-first commands as JSON')
+        .argument('[resource]', 'filter by resource')
+        .action((resource: string | undefined) => {
+            writeDiscoveryPayload(dependencies.io, {
+                provenance: getAgentCatalogProvenance(),
+                capabilities: {
+                    describe: ['compact', 'input_only', 'field_projection'],
+                    topic_shortcuts: [
+                        {
+                            command: 'topics archive',
+                            argv: ['modem', 'topics', 'archive', '<topicId>'],
+                            canonical_operation_id: 'topics.update',
+                        },
+                        {
+                            command: 'topics unarchive',
+                            argv: ['modem', 'topics', 'unarchive', '<topicId>'],
+                            canonical_operation_id: 'topics.update',
+                        },
+                        {
+                            command: 'topics url',
+                            argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'],
+                            client_side: true,
+                        },
+                    ],
+                },
+                commands: filterAgentCommandDefinitions(resource).map((definition) => ({
+                    ...describeCommandIdentity(definition),
+                    method: definition.method,
+                    path: definition.path,
+                    input_destination: definition.inputDestination,
+                    side_effect: definition.sideEffect,
+                    idempotency: definition.idempotency,
+                    paginated: definition.paginated,
+                    capabilities: getAgentCommandCapabilities(definition),
+                })),
+            });
+        });
+}
+
+/** Registers exact JSON Schema discovery for one generated command. */
+export function registerAgentCommandDescription(program: Command, dependencies: CliCommandDependencies): void {
+    program
+        .command('describe')
+        .description('Describe one command with input/output JSON Schema')
+        .argument('<resource>', 'command resource')
+        .argument('[action]', 'resource action')
+        .option('--compact', 'omit full schemas and examples')
+        .option('--input-only', 'return only metadata needed to construct valid input')
+        .option('--fields <fields>', 'comma-separated top-level description fields', (value) => parseFieldList(value, 'field name'))
+        .action((resource: string, action: string | undefined, options: DescribeCommandOptions) => {
+            const definition = findAgentCommandDefinition(resource, action);
+            if (definition === undefined) {
+                throw new CliExit(`Unknown command: ${[resource, action].filter(Boolean).join(' ')}`, 3, {
+                    code: 'CLI_COMMAND_UNKNOWN',
+                    safeDetails: { candidates: filterAgentCommandDefinitions(resource).map(({ command }) => command) },
+                    nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', resource] }],
+                });
+            }
+            if (options.compact && options.inputOnly) {
+                throw new CliExit('--compact and --input-only cannot be combined', 3, {
+                    code: 'CLI_DESCRIBE_MODE_CONFLICT',
+                });
+            }
+            writeDiscoveryPayload(dependencies.io, projectDescriptionFields(describeCommand(definition, options), options.fields));
+        });
+}
+
+/** Builds the requested description variant: input-construction metadata, a compact index, or the full schemas. */
+function describeCommand(definition: AgentCommandDefinition, options: DescribeCommandOptions): Record<string, unknown> {
+    const identity = {
+        ...describeCommandIdentity(definition),
+        provenance: getAgentCatalogProvenance(),
+        capabilities: getAgentCommandCapabilities(definition),
+    };
+    if (options.inputOnly) {
+        return {
+            ...identity,
+            path_parameters: definition.pathParameters,
+            input_destination: definition.inputDestination,
+            input_required: definition.inputRequired,
+            input_schema: definition.inputSchema,
+        };
+    }
+    const common = {
+        ...identity,
+        method: definition.method,
+        path: definition.path,
+        input_destination: definition.inputDestination,
+        input_required: definition.inputRequired,
+        side_effect: definition.sideEffect,
+        idempotency: definition.idempotency,
+        paginated: definition.paginated,
+    };
+    return options.compact
+        ? {
+              ...common,
+              path_parameters: definition.pathParameters.map(({ name }) => name),
+              input_fields: getSchemaPropertyNames(definition.inputSchema),
+              output_fields: getSchemaPropertyNames(definition.outputSchema),
+          }
+        : {
+              ...common,
+              path_parameters: definition.pathParameters,
+              input_schema: definition.inputSchema,
+              output_schema: definition.outputSchema,
+              examples: definition.examples,
+          };
+}
+
+/** The naming fields every discovery and description payload leads with. */
+function describeCommandIdentity(definition: AgentCommandDefinition) {
+    return {
+        command: definition.command,
+        argv: definition.argv,
+        operation_id: definition.operationId,
+        description: definition.description,
+        help_summary: definition.helpSummary,
+    };
+}
+
+/** Lists execution features supported by one generated command without repeating their implementation details. */
+export function getAgentCommandCapabilities(definition: AgentCommandDefinition): readonly string[] {
+    return [
+        'output_file',
+        ...(definition.sideEffect === 'mutation' ? ['dry_run', 'idempotency'] : []),
+        ...(definition.sideEffect === 'none' && getAgentResponseFieldNames(definition).length > 0 ? ['field_projection'] : []),
+        ...(supportsServerAwareMutationPlan(definition) ? ['server_plan'] : []),
+        ...(definition.paginated ? ['pagination', 'all_pages', 'jsonl'] : []),
+        ...(supportsDashboardUrl(definition) ? ['dashboard_url'] : []),
+        ...(definition.operationId === 'topics.update' ? ['archive_shortcuts'] : []),
+    ];
+}
+
+/** Projects a command description while rejecting typos instead of silently returning incomplete metadata. */
+function projectDescriptionFields(description: Record<string, unknown>, fields: readonly string[] | undefined): Record<string, unknown> {
+    if (fields === undefined) return description;
+    const unknownFields = fields.filter((field) => !(field in description));
+    if (unknownFields.length > 0) {
+        throw new CliExit(`Unknown describe field${unknownFields.length === 1 ? '' : 's'}: ${unknownFields.join(', ')}`, 3, {
+            code: 'CLI_DESCRIBE_FIELD_UNKNOWN',
+            safeDetails: { fields: Object.keys(description) },
+        });
+    }
+    return Object.fromEntries(fields.map((field) => [field, description[field]]));
+}
+
+/** Filters discovery by an exact root resource and reports valid roots on mistakes. */
+function filterAgentCommandDefinitions(resource: string | undefined): readonly AgentCommandDefinition[] {
+    const definitions = loadAgentCommandDefinitions();
+    if (resource === undefined) return definitions;
+    const matches = definitions.filter((definition) => definition.resource === resource);
+    if (matches.length > 0) return matches;
+    const resources = [...new Set(definitions.map((definition) => definition.resource))];
+    throw new CliExit(`Unknown command resource: ${resource}; expected ${resources.join(', ')}`, 3, {
+        code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
+        safeDetails: { resources },
+        nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands'] }],
+    });
+}

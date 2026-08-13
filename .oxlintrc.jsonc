@@ -1,0 +1,112 @@
+{
+    "$schema": "./node_modules/oxlint/configuration_schema.json",
+    "plugins": ["import", "jest", "vitest", "promise"],
+    "categories": {
+        "correctness": "warn",
+        "suspicious": "off",
+        "pedantic": "off",
+        "perf": "off",
+        "restriction": "off",
+        "style": "off",
+        "nursery": "off",
+    },
+    "env": {
+        "builtin": true,
+    },
+    "options": {
+        "reportUnusedDisableDirectives": "off",
+        "denyWarnings": true,
+        // Off until type-aware rule burn-down: tsgolint v7 builds TS programs even with
+        // type-aware rules disabled (~6.5s vs ~0.5s). `oxlint-tsgolint@7` stays installed;
+        // flip to true when enabling rules (see roadmap below). Profile with `pnpm lint:timings`.
+        "typeAware": false,
+        "typeCheck": false,
+    },
+    "ignorePatterns": [
+        "**/dist",
+        "**/node_modules",
+        "**/.wrangler",
+        "**/migrations/meta",
+        "**/.turbo",
+        "**/.dev.vars",
+        "**/.env",
+        "**/worker-configuration.d.ts",
+        "**/.next",
+        "**/env.d.ts",
+        ".claude/worktrees",
+    ],
+    "rules": {
+        "eslint/no-unused-vars": [
+            "error",
+            {
+                "args": "after-used",
+                "argsIgnorePattern": "^_",
+                "varsIgnorePattern": "^_",
+                "ignoreRestSiblings": true,
+                "caughtErrorsIgnorePattern": "^_",
+            },
+        ],
+        "eslint/operator-assignment": "warn",
+        "eslint/no-script-url": "off",
+        "unicorn/no-array-for-each": "off",
+        "unicorn/no-new-array": "error",
+        "unicorn/filename-case": [
+            "error",
+            {
+                "cases": {
+                    "kebabCase": true,
+                },
+            },
+        ],
+        "unicorn/numeric-separators-style": "off",
+        // oxlint 1.75 + tsgolint v7 expand correctness/type-aware defaults; keep noisy rules off until burn-down.
+        "unicorn/prefer-at": "off",
+        "unicorn/no-useless-fallback-in-spread": "off",
+        "unicorn/no-useless-spread": "off",
+        "unicorn/prefer-string-starts-ends-with": "off",
+        "unicorn/no-thenable": "off",
+        "typescript/no-non-null-assertion": "off",
+        "typescript/prefer-as-const": "warn",
+        "typescript/only-throw-error": "off",
+        "typescript/unified-signatures": "off",
+        "typescript/no-explicit-any": "off",
+        "jest/expect-expect": "off",
+        "vitest/expect-expect": "off",
+        "import/namespace": "off",
+        "jest/no-standalone-expect": [
+            "warn",
+            {
+                "additionalTestBlockFunctions": ["fcTest.prop"],
+            },
+        ],
+        "vitest/no-standalone-expect": [
+            "warn",
+            {
+                "additionalTestBlockFunctions": ["fcTest.prop"],
+            },
+        ],
+        // Type-aware rules: keep off until burn-down. Re-enable with `options.typeAware: true`.
+        "typescript/no-floating-promises": "off",
+        "typescript/await-thenable": "off",
+        // Auto-enabled by tsgolint v7 when `options.typeAware` is true — pin off until then.
+        "typescript/unbound-method": "off",
+        "typescript/no-base-to-string": "off",
+        "typescript/restrict-template-expressions": "off",
+        "typescript/no-redundant-type-constituents": "off",
+        "typescript/no-duplicate-type-constituents": "off",
+        "typescript/no-misused-spread": "off",
+        "typescript/require-array-sort-compare": "off",
+        "typescript/no-useless-default-assignment": "off",
+        "typescript/no-extra-non-null-assertion": "off",
+        "vitest/require-mock-type-parameters": "off",
+    },
+    "overrides": [
+        {
+            "files": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"],
+            "rules": {
+                "typescript/no-explicit-any": "off",
+                "eslint/no-unsafe-optional-chaining": "off",
+            },
+        },
+    ],
+}

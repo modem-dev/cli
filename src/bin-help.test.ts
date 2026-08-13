@@ -1,0 +1,221 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createModemCliCommand } from './api-command.ts';
+import { createProcessCliIo } from './cli-output.ts';
+import { loadAgentCommandDefinitions } from './openapi-command-catalog.ts';
+
+interface ModemBinResult {
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+}
+
+const helpCommandGroups = [
+    'auth',
+    'skill',
+    'artifact',
+    ...new Set(
+        loadAgentCommandDefinitions()
+            .filter(({ action }) => action !== undefined)
+            .map(({ resource }) => resource),
+    ),
+];
+
+describe('modem bin', () => {
+    it('runs the actual bin help without an API key', async () => {
+        const result = await runModemBin(['--help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('Usage: modem');
+        expect(result.stdout).toContain('modem topics list --input');
+        expect(result.stdout).toContain('auth');
+        // One informative line, not the bare summary and not the multi-paragraph description.
+        const identifyLine = result.stdout
+            .split('\n')
+            .find((line) => line.includes('identify [options]'))
+            ?.trim();
+        expect(identifyLine).toMatch(/^identify \[options\]\s+Link external records to people and companies$/u);
+        expect(result.stdout).not.toContain('Modem owns all matching.');
+        expect(result.stdout).not.toContain('**Person**');
+        expect(result.stderr).toBe('');
+    });
+
+    it('reads the published package version for the actual bin', async () => {
+        const packageMetadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+        const result = await runModemBin(['--version']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toBe(`${packageMetadata.version}\n`);
+        expect(result.stderr).toBe('');
+    });
+
+    it('prints root help through the standard help subcommand', async () => {
+        const result = await runModemBin(['help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('Usage: modem');
+        expect(result.stderr).toBe('');
+    });
+
+    it.each(helpCommandGroups)('prints %s help when help follows the group', async (group) => {
+        const result = await runModemBin([group, 'help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain(`Usage: modem ${group}`);
+        expect(result.stderr).toBe('');
+    });
+
+    it.each(helpCommandGroups)('prints %s help when help precedes the group', async (group) => {
+        const result = await runModemBin(['help', group]);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain(`Usage: modem ${group}`);
+        expect(result.stderr).toBe('');
+    });
+
+    it('keeps the full identify description on the command help page', async () => {
+        const result = await runModemBin(['identify', '--help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('Idempotently link external platform records');
+        expect(result.stdout).toMatch(/Modem owns all\s+matching\./u);
+        expect(result.stderr).toBe('');
+    });
+
+    it('emits one machine-readable usage failure without Commander prose', async () => {
+        const result = await runModemBin(['api', '--format', 'json']);
+
+        expect(result.exitCode).toBe(3);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            ok: false,
+            error: { code: 'CLI_USAGE_ERROR', exit_code: 3 },
+        });
+        expect(result.stdout.trim().split('\n')).toHaveLength(1);
+        expect(result.stderr).toBe('');
+    });
+
+    it('emits structured validation failures and argv-array recovery through the actual bin', async () => {
+        const result = await runModemBin(['topics', 'update', 'topic-1', '--input', '{"priority":"urgent"}', '--format', 'json']);
+
+        expect(result.exitCode).toBe(3);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            ok: false,
+            error: {
+                code: 'CLI_INPUT_VALIDATION_FAILED',
+                exit_code: 3,
+                field_issues: expect.arrayContaining([expect.objectContaining({ path: '/priority' })]),
+            },
+            next_steps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+        });
+        expect(result.stderr).toBe('');
+    });
+
+    it('creates secure real output files and refuses existing files and symlinks with injected fetch', async () => {
+        const temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'modem-cli-output-'));
+        const credentialDirectory = path.join(temporaryDirectory, '.modem');
+        const freshPath = path.join(temporaryDirectory, 'fresh.json');
+        const existingPath = path.join(temporaryDirectory, 'existing.json');
+        const symlinkPath = path.join(temporaryDirectory, 'linked.json');
+        const originalHome = process.env.HOME;
+        await mkdir(credentialDirectory);
+        await writeFile(path.join(credentialDirectory, 'credentials.json'), JSON.stringify({ api_key: 'modem_test_key' }));
+        await writeFile(existingPath, 'keep-me');
+        await symlink(existingPath, symlinkPath);
+        process.env.HOME = temporaryDirectory;
+
+        const stdout: string[] = [];
+        const stderr: string[] = [];
+        const processIo = createProcessCliIo(() => undefined);
+        const io = {
+            ...processIo,
+            writeStdout: (text: string) => stdout.push(text),
+            writeStderr: (text: string) => stderr.push(text),
+        };
+        let fetchCalls = 0;
+        const createCommand = () =>
+            createModemCliCommand({
+                io,
+                fetchImplementation: async () => {
+                    fetchCalls += 1;
+                    return Response.json({ created: true });
+                },
+            });
+
+        try {
+            await createCommand().parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--output-file', freshPath, '--format', 'json']);
+            const receipt = JSON.parse(stdout.join('')) as { path: string; sha256: string };
+            expect(receipt.path).toBe(freshPath);
+            expect(receipt.sha256).toBe(createHash('sha256').update('{"created":true}').digest('hex'));
+            expect(await readFile(freshPath, 'utf8')).toBe('{"created":true}');
+            expect((await stat(freshPath)).mode & 0o777).toBe(0o600);
+
+            await expect(
+                createCommand().parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--output-file', existingPath, '--format', 'json']),
+            ).rejects.toMatchObject({ code: 'CLI_OUTPUT_EXISTS' });
+            expect(await readFile(existingPath, 'utf8')).toBe('keep-me');
+
+            await expect(
+                createCommand().parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--output-file', symlinkPath, '--format', 'json']),
+            ).rejects.toMatchObject({ code: 'CLI_OUTPUT_SYMLINK_REJECTED' });
+            expect((await lstat(symlinkPath)).isSymbolicLink()).toBe(true);
+            expect(fetchCalls).toBe(1);
+            expect(stderr.join('')).toBe('Status: 200\n');
+        } finally {
+            if (originalHome === undefined) delete process.env.HOME;
+            else process.env.HOME = originalHome;
+            await rm(temporaryDirectory, { recursive: true, force: true });
+        }
+    });
+
+    it('reads real artifacts in bounded chunks with executable continuation metadata', async () => {
+        const temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'modem-cli-artifact-'));
+        const artifactPath = path.join(temporaryDirectory, 'result.json');
+        await writeFile(artifactPath, '{"records":[1,2,3,4]}', { mode: 0o600 });
+
+        try {
+            const result = await runModemBin(['artifact', 'read', artifactPath, '--max-bytes', '8', '--cursor', '0', '--format', 'json']);
+            expect(result.exitCode).toBe(0);
+            expect(JSON.parse(result.stdout)).toMatchObject({
+                artifact: { path: artifactPath, byte_count: 21 },
+                chunk: { cursor: 0, content: '{"record', byte_count: 8, next_cursor: 8, complete: false },
+                next_steps: [{ action: 'read_next_artifact_chunk' }],
+            });
+            expect(result.stderr).toBe('');
+        } finally {
+            await rm(temporaryDirectory, { recursive: true, force: true });
+        }
+    });
+});
+
+/** Runs the workspace CLI with an isolated home so tests cannot read a developer's real credential. */
+async function runModemBin(arguments_: readonly string[]): Promise<ModemBinResult> {
+    const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-bin-home-'));
+    try {
+        return await new Promise((resolve, reject) => {
+            execFile(
+                process.execPath,
+                ['bin/modem.js', ...arguments_],
+                {
+                    cwd: new URL('..', import.meta.url),
+                    env: { ...process.env, HOME: isolatedHome },
+                },
+                (error, stdout, stderr) => {
+                    if (error === null) {
+                        resolve({ exitCode: 0, stdout, stderr });
+                        return;
+                    }
+                    if (typeof error.code !== 'number') {
+                        reject(error);
+                        return;
+                    }
+                    resolve({ exitCode: error.code, stdout, stderr });
+                },
+            );
+        });
+    } finally {
+        await rm(isolatedHome, { recursive: true, force: true });
+    }
+}
