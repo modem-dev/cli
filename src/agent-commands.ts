@@ -248,15 +248,15 @@ async function executeAgentEndpointCommand(
 
     const resolvedInput = await resolveAgentCommandInput(options.input, options.inputSha256, dependencies);
     const input = applyPaginationOptions(definition, resolvedInput?.value, options);
-    const recoveryInput =
-        definition.sideEffect === 'mutation' && resolvedInput !== undefined
-            ? await createRecoveryInputReference(dependencies.io, resolvedInput.originalSource, resolvedInput.rawText)
-            : undefined;
     assertAgentCommandInput(definition, input);
     assertAgentCommandPathParameter(definition, pathId);
     assertAgentResponseFields(definition, options.fields);
     if (options.includeUrl) resolveTopicDashboardLocation(options, dependencies.io);
     const requestPath = resolveAgentCommandPath(definition, pathId);
+    const recoveryInput =
+        definition.sideEffect === 'mutation' && resolvedInput !== undefined
+            ? await createRecoveryInputReference(dependencies.io, resolvedInput.originalSource, resolvedInput.rawText)
+            : undefined;
 
     if (options.dryRun) {
         await writeAgentDryRun(definition, pathId, requestPath, input, options, recoveryInput, dependencies);

@@ -710,6 +710,28 @@ describe('Modem agent-first commands', () => {
         expect(fetchCalls).toBe(1);
     });
 
+    it('does not materialize mutation recovery input before local path validation succeeds', async () => {
+        const io = createTestCliIo({ env: { HOME: '/home/test' } });
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('invalid dry-run must not fetch');
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                'not-a-uuid',
+                '--input',
+                '{"priority":"high"}',
+                '--dry-run',
+                '--json',
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_PATH_PARAMETER_VALIDATION_FAILED' });
+        expect([...io.files.keys()].filter((filePath) => filePath.includes('/replay/'))).toEqual([]);
+    });
+
     it('rejects invalid nested query values locally with JSON Schema field issues', async () => {
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;

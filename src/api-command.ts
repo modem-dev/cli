@@ -318,7 +318,12 @@ async function writeApiDryRun(
         next_steps: [
             {
                 action: 'execute_request',
-                argv: createRawApiReplayArgv(execution.method, recoveryReference, options.outputFile),
+                argv: createRawApiReplayArgv(
+                    execution.method,
+                    recoveryReference,
+                    options.outputFile,
+                    execution.expectedOrgId,
+                ),
             },
         ],
     };

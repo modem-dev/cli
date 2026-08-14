@@ -137,6 +137,28 @@ describe('Modem API command', () => {
         expect(io.stdout.join('')).not.toContain('header-secret');
     });
 
+    it('preserves an explicit organization binding in raw dry-run recovery argv', async () => {
+        const io = createTestCliIo();
+        const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
+
+        await command.parseAsync([
+            'node',
+            'modem',
+            'api',
+            'POST',
+            '/topics',
+            '--data',
+            '{}',
+            '--expected-org-id',
+            'org-reviewed',
+            '--dry-run',
+            '--json',
+        ]);
+
+        const plan = JSON.parse(io.stdout.join('')) as { next_steps: { argv: string[] }[] };
+        expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--expected-org-id', 'org-reviewed']));
+    });
+
     it('keeps even ordinary request options out of stdout recovery argv', async () => {
         const io = createTestCliIo();
         const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
