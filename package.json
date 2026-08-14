@@ -33,7 +33,7 @@
     "scripts": {
         "build:package": "node scripts/build-package.mjs",
         "prepack": "node scripts/build-package.mjs",
-        "release:next": "pnpm publish --tag next --access public",
+        "release:next": "pnpm run verify:pack && pnpm publish --tag next --access public",
         "test": "vitest --run",
         "typecheck": "tsc --noEmit",
         "verify:pack": "node scripts/verify-pack.mjs"

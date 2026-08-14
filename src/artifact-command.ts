@@ -125,7 +125,7 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
     writeDiscoveryPayload(dependencies.io, payload, true);
 }
 
-/** Reads a real artifact through O_NOFOLLOW and rejects non-regular files or concurrent modification. */
+/** Reads and captures one artifact chunk through one O_NOFOLLOW pass, rejecting concurrent modification. */
 async function readRealArtifact(artifactPath: string, cursor: number, maximumBytes: number): Promise<ArtifactContents> {
     let fileHandle;
     try {
@@ -137,10 +137,18 @@ async function readRealArtifact(artifactPath: string, cursor: number, maximumByt
             });
         }
         const hash = createHash('sha256');
-        for await (const chunk of fileHandle.createReadStream({ autoClose: false, start: 0 })) hash.update(chunk);
-        const chunkLength = Math.max(0, Math.min(maximumBytes, initialStats.size - cursor));
-        const contents = Buffer.alloc(chunkLength);
-        if (chunkLength > 0) await fileHandle.read(contents, 0, chunkLength, cursor);
+        const capturedChunks: Buffer[] = [];
+        let bytesRead = 0;
+        const chunkEndCursor = cursor + maximumBytes;
+        for await (const streamChunk of fileHandle.createReadStream({ autoClose: false, start: 0 })) {
+            const chunk = Buffer.isBuffer(streamChunk) ? streamChunk : Buffer.from(streamChunk);
+            hash.update(chunk);
+            const chunkEnd = bytesRead + chunk.byteLength;
+            const captureStart = Math.max(cursor, bytesRead);
+            const captureEnd = Math.min(chunkEndCursor, chunkEnd);
+            if (captureStart < captureEnd) capturedChunks.push(chunk.subarray(captureStart - bytesRead, captureEnd - bytesRead));
+            bytesRead = chunkEnd;
+        }
         const finalStats = await fileHandle.stat();
         if (initialStats.size !== finalStats.size || initialStats.mtimeMs !== finalStats.mtimeMs) {
             throw new CliExit(`Artifact changed while it was being read: ${artifactPath}`, 1, {
@@ -148,7 +156,7 @@ async function readRealArtifact(artifactPath: string, cursor: number, maximumByt
             });
         }
         return {
-            contents,
+            contents: Buffer.concat(capturedChunks),
             byteCount: initialStats.size,
             sha256: hash.digest('hex'),
         };

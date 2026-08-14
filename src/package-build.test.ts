@@ -32,10 +32,10 @@ describe('publishable package', () => {
 
         expect(Object.values(manifest.dependencies)).not.toContainEqual(expect.stringMatching(/^(?:catalog|workspace):/));
         expect(manifest.scripts.prepublishOnly).toBeUndefined();
-        expect(manifest.scripts['release:next']).toContain('pnpm publish');
+        expect(manifest.scripts['release:next']).toMatch(/^pnpm run verify:pack && pnpm publish/);
     });
 
-    it('ships every artifact the packed CLI needs at runtime, and a checked-in way to verify the tarball', () => {
+    it('ships every artifact the packed CLI needs at runtime, and verifies a clean consumer install', () => {
         const manifest = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
             readonly files: readonly string[];
             readonly scripts: Readonly<Record<string, string>>;
@@ -45,10 +45,15 @@ describe('publishable package', () => {
         // `files`, or the CLI exits CLI_CATALOG_UNAVAILABLE before it can do anything.
         expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'openapi', 'skills']));
 
-        // The end-to-end pack/install check runs `pnpm pack`, which takes the pnpm store lock and
-        // runs the full prepack, so it stays a separate release-time check instead of nesting a
-        // package-manager lifecycle inside the test runner.
+        // The end-to-end pack/install check runs `pnpm pack`, then installs the generated tarball in
+        // an otherwise empty production-only consumer project. It stays separate from the test runner
+        // because packing runs the full prepack and the production install uses pnpm's shared store.
         expect(existsSync(path.join(packageRoot, 'scripts/verify-pack.mjs'))).toBe(true);
         expect(manifest.scripts['verify:pack']).toContain('verify-pack.mjs');
+        const verifier = readFileSync(path.join(packageRoot, 'scripts/verify-pack.mjs'), 'utf8');
+        expect(verifier).toContain("['pnpm', 'install', '--prod', '--ignore-scripts', '--prefer-offline']");
+        expect(verifier).toContain("'node_modules', '.bin', 'modem'");
+        expect(verifier).toContain("'openapi/openapi.json'");
+        expect(verifier).toContain("'skills/modem-cli/SKILL.md'");
     });
 });

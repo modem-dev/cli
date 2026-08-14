@@ -4,6 +4,8 @@ import type { CliCommandDependencies } from './cli-dependencies.ts';
 import { CliExit } from './cli-errors.ts';
 import type { CliPathState } from './cli-io.ts';
 import { writeDiscoveryPayload } from './cli-output.ts';
+import { isProcessBackedCliIo } from './command-output.ts';
+import { assertNoSymlinkOrJunctionAncestors, pathsResolveToSameRealIdentity } from './fs-containment.ts';
 
 const MODEM_CLI_SKILL_PATH = path.resolve(import.meta.dirname, '../skills/modem-cli');
 type SkillInstallScope = 'project' | 'user';
@@ -103,7 +105,7 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         });
     }
     const state = await dependencies.io.inspectPath(installPath);
-    const status = classifySkillInstallState(installPath, state);
+    const status = await classifySkillInstallState(installPath, state, dependencies);
     // Only a link is ever replaced. A real file or directory is somebody else's content, and deleting
     // it to install a skill would be destructive well beyond what this command was asked to do.
     if (status === 'conflict') {
@@ -115,11 +117,19 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
     }
 
     if (status === 'missing' || status === 'stale_link') {
+        // Refuse linked parents before mkdir or destructive stale-link removal; final-leaf no-follow
+        // stays with the IO layer that creates/removes the install link itself.
+        if (isProcessBackedCliIo(dependencies.io)) {
+            await assertNoSymlinkOrJunctionAncestors(installPath, {
+                boundaryDirectory: skillInstallContainmentBoundary(options.scope, dependencies),
+            });
+        }
         try {
             if (status === 'stale_link') await dependencies.io.removeDirectoryLink(installPath);
             await dependencies.io.mkdir(path.dirname(installPath));
             await dependencies.io.symlinkDirectory(MODEM_CLI_SKILL_PATH, installPath);
         } catch (cause) {
+            if (cause instanceof CliExit) throw cause;
             throw new CliExit(`Bundled skill link could not be created: ${installPath}`, 1, {
                 code: 'CLI_SKILL_INSTALL_FAILED',
                 cause,
@@ -146,15 +156,31 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
 async function inspectSkillInstallation(scope: SkillInstallScope, host: SkillHost, dependencies: CliCommandDependencies) {
     const installPath = resolveSkillInstallPath(scope, dependencies, host);
     if (installPath === undefined) return { path: null, status: 'unavailable' };
-    return { path: installPath, status: classifySkillInstallState(installPath, await dependencies.io.inspectPath(installPath)) };
+    return {
+        path: installPath,
+        status: await classifySkillInstallState(installPath, await dependencies.io.inspectPath(installPath), dependencies),
+    };
 }
 
-/** Classifies missing, canonical, stale-symlink, and conflicting install states. */
-function classifySkillInstallState(installPath: string, state: CliPathState): 'missing' | 'linked' | 'stale_link' | 'conflict' {
+/**
+ * Classifies missing, canonical, stale-symlink, and conflicting install states.
+ *
+ * On a real filesystem the installed link is matched by resolved target identity, not by normalized
+ * link text — relative paths and alternate lexical spellings that denote the same directory count as
+ * linked. In-memory test doubles fall back to lexical comparison because they have no inodes.
+ */
+async function classifySkillInstallState(
+    installPath: string,
+    state: CliPathState,
+    dependencies: CliCommandDependencies,
+): Promise<'missing' | 'linked' | 'stale_link' | 'conflict'> {
     if (state.kind === 'missing') return 'missing';
     if (state.kind !== 'symlink') return 'conflict';
+    if (isProcessBackedCliIo(dependencies.io)) {
+        return (await pathsResolveToSameRealIdentity(installPath, MODEM_CLI_SKILL_PATH)) ? 'linked' : 'stale_link';
+    }
     const resolvedTarget = path.resolve(path.dirname(installPath), state.target);
-    return resolvedTarget === MODEM_CLI_SKILL_PATH ? 'linked' : 'stale_link';
+    return path.normalize(resolvedTarget) === path.normalize(MODEM_CLI_SKILL_PATH) ? 'linked' : 'stale_link';
 }
 
 /** Resolves one host's project or user installation path, or `undefined` when a user scope has no HOME. */
@@ -167,6 +193,18 @@ function resolveSkillInstallPath(
     if (scope === 'project') return path.join(dependencies.io.cwd(), hostDirectory, 'skills', 'modem-cli');
     const home = dependencies.io.env.HOME?.trim();
     return home ? path.join(home, hostDirectory, 'skills', 'modem-cli') : undefined;
+}
+
+/** Project installs stay under cwd; user installs stay under HOME — the portable ancestor walk stops there. */
+function skillInstallContainmentBoundary(scope: SkillInstallScope, dependencies: CliCommandDependencies): string {
+    if (scope === 'project') return dependencies.io.cwd();
+    const home = dependencies.io.env.HOME?.trim();
+    if (!home) {
+        throw new CliExit('HOME is required for user-scoped skill installation', 3, {
+            code: 'CLI_SKILL_HOME_REQUIRED',
+        });
+    }
+    return home;
 }
 
 /** Validates the two portable installation scopes. */
