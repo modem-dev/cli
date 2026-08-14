@@ -59,7 +59,9 @@ Send a lower-level authenticated request when a generated command is not suitabl
 modem api GET /topics --query limit=10
 ```
 
-Use `--json` or `--format pretty` when output must be machine-readable. Run `modem --help` for the complete command list.
+Use `--json` or `--format pretty` when output must be machine-readable. Mutation dry runs keep resolved payloads out of stdout recovery argv by using mode-`0600`, SHA-256-bound replay artifacts. Generated and raw mutations also bind retries to the organization returned by `GET /v1/whoami`; server-side revision preconditions are deferred, so `--plan` reports `concurrency_protection: "unavailable"`.
+
+Responses are capped at 16 MiB in memory and `--all` at 64 MiB across pages. Use `--output-file <new-path>` for large raw `GET`/`HEAD` exports; the CLI streams the response to a reserved mode-`0600` file and returns a digest receipt. Run `modem --help` for the complete command list.
 
 ## Install the bundled agent skill
 
@@ -83,7 +85,7 @@ Logout removes the local credential file only. Revoke the server-side key from t
 ## Publishing
 
 ```bash
-pnpm run verify:pack   # packs the tarball and runs the packed CLI end to end
+pnpm run verify:pack   # packs, installs into an empty production consumer, and runs the installed CLI
 pnpm run release:next
 ```
 

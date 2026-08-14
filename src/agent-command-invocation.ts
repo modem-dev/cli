@@ -2,11 +2,14 @@ import { InvalidArgumentError } from 'commander';
 import type { CliNextStep } from './cli-errors.ts';
 import type { CliOutputFormat } from './cli-output.ts';
 import type { AgentCommandDefinition } from './openapi-command-catalog.ts';
+import type { RecoveryInputReference } from './recovery-input.ts';
 
 /** Every option a generated resource command can accept, across read, mutation, and pagination variants. */
 export interface AgentCommandOptions {
     readonly input?: string;
+    readonly inputSha256?: string;
     readonly idempotencyKey?: string;
+    readonly expectedOrgId?: string;
     readonly idempotency?: boolean;
     readonly format?: CliOutputFormat;
     readonly dryRun?: boolean;
@@ -30,15 +33,21 @@ export function createAgentExecutionArgv(
     input: Record<string, unknown> | undefined,
     options: AgentCommandOptions,
     idempotencyKey: string | undefined,
+    recoveryInput?: RecoveryInputReference,
 ): readonly string[] {
     return [
         'modem',
         ...definition.command.split(' '),
         ...(pathId === undefined ? [] : [pathId]),
-        ...(input === undefined ? [] : ['--input', JSON.stringify(input)]),
+        ...(input === undefined
+            ? []
+            : recoveryInput === undefined
+              ? ['--input', JSON.stringify(input)]
+              : ['--input', recoveryInput.argument, '--input-sha256', recoveryInput.sha256]),
         ...(options.fields === undefined ? [] : ['--fields', options.fields.join(',')]),
         ...(options.includeUrl ? ['--include-url'] : []),
         ...(options.org === undefined ? [] : ['--org', options.org]),
+        ...(options.expectedOrgId === undefined ? [] : ['--expected-org-id', options.expectedOrgId]),
         ...(options.idempotency === false
             ? ['--no-idempotency']
             : idempotencyKey === undefined

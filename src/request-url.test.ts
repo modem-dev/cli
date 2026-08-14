@@ -17,6 +17,12 @@ describe('resolveApiRequestUrl', () => {
         );
     });
 
+    it('preserves encoded query bytes even while appending new query options', () => {
+        expect(
+            resolveApiRequestUrl(baseUrl, 'topics?separator=%252F&traversal=%252e%252e%252Fadmin', ['limit=10']).href,
+        ).toBe('https://api.test/api/v1/topics?separator=%252F&traversal=%252e%252e%252Fadmin&limit=10');
+    });
+
     it.each([
         'https://evil.test/path',
         '//evil.test/path',
@@ -26,10 +32,20 @@ describe('resolveApiRequestUrl', () => {
         '%252525252e%252525252e/admin',
         'topics%2f..%2fadmin',
         'topics#fragment',
+        'topics?value=#fragment',
         'topics%broken',
         'topics\\admin',
     ])('rejects path escape %s', (path) => {
         expect(() => resolveApiRequestUrl(baseUrl, path, [])).toThrow(/Request path/u);
+    });
+
+    it('rejects traversal that remains encoded after the decoding limit', () => {
+        let deeplyEncodedTraversal = '../admin';
+        for (let encodePass = 0; encodePass < 9; encodePass += 1) {
+            deeplyEncodedTraversal = encodeURIComponent(deeplyEncodedTraversal);
+        }
+
+        expect(() => resolveApiRequestUrl(baseUrl, deeplyEncodedTraversal, [])).toThrow(/exceeds 8/u);
     });
 
     it.each(['missing-equals', '=value'])('rejects malformed query entry %s', (queryEntry) => {

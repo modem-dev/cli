@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { createCliFailurePayload, CliExit } from './cli-errors.ts';
 import type { CliCommandResult, CliIo, CliRunCommandOptions } from './cli-io.ts';
 import type { CliHttpResponse } from './http-contracts.ts';
+import { renderTerminalSafeText } from './terminal-safe-text.ts';
 
 const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl']);
 
@@ -216,7 +217,10 @@ export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse,
     } else if ((format === 'json' || format === 'jsonl') && response.parsedBody !== undefined && response.parsedBody !== null) {
         body = JSON.stringify(response.parsedBody);
     }
-    if (body) io.writeStdout(`${body.replace(/(?:\r?\n)+$/u, '')}\n`);
+    if (body) {
+        const renderedBody = io.stdoutIsTTY ? renderTerminalSafeText(body, { preserveLineFeeds: true }) : body;
+        io.writeStdout(`${renderedBody.replace(/(?:\r?\n)+$/u, '')}\n`);
+    }
 
     const metadata = collectResponseMetadata(response.status, response.headers);
     if (metadata) io.writeStderr(`${decorateMetadata(io, metadata)}\n`);
@@ -236,12 +240,14 @@ export function applyJsonFormatAlias(actionCommand: Command): void {
 
 /** Writes one structured payload as a single JSON line, indented only when `pretty` was requested. */
 export function writeJsonPayload(io: CliIo, payload: unknown, format: CliOutputFormat | undefined): void {
-    io.writeStdout(`${JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined)}\n`);
+    const serialized = JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined);
+    io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
 }
 
 /** Writes a discovery payload, indenting for a human at a TTY unless compact output was requested. */
 export function writeDiscoveryPayload(io: CliIo, payload: unknown, compact = false): void {
-    io.writeStdout(`${JSON.stringify(payload, undefined, compact ? undefined : io.stdoutIsTTY ? 2 : undefined)}\n`);
+    const serialized = JSON.stringify(payload, undefined, compact ? undefined : io.stdoutIsTTY ? 2 : undefined);
+    io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
 }
 
 /** Validates the stable output format names accepted on the command line. */
@@ -278,12 +284,15 @@ export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFor
     }
     if (format === 'json' || format === 'pretty') {
         const payload = createCliFailurePayload(error);
-        io.writeStdout(`${JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined)}\n`);
+        const serialized = JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined);
+        io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
         if (metadata) io.writeStderr(`${decorateFailure(io, metadata)}\n`);
         return;
     }
 
-    const lines = [error.message, metadata, error.safeBody].filter((line): line is string => Boolean(line));
+    const lines = [error.message, metadata, error.safeBody]
+        .filter((line): line is string => Boolean(line))
+        .map((line) => renderTerminalSafeText(line, { preserveLineFeeds: true }));
     io.writeStderr(`${decorateFailure(io, lines.join('\n'))}\n`);
 }
 
@@ -299,8 +308,8 @@ function collectResponseMetadata(status: number, headers: Headers): string {
 /** Formats status and request-correlation metadata for stderr. */
 function formatResponseMetadata(status: number, requestId?: string, retryAfter?: string): string {
     const fields = [`Status: ${status}`];
-    if (requestId) fields.push(`Request-Id: ${requestId}`);
-    if (retryAfter) fields.push(`Retry-After: ${retryAfter}`);
+    if (requestId) fields.push(`Request-Id: ${renderTerminalSafeText(requestId)}`);
+    if (retryAfter) fields.push(`Retry-After: ${renderTerminalSafeText(retryAfter)}`);
     return fields.join('  ');
 }
 

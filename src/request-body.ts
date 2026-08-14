@@ -1,5 +1,6 @@
 import { CliExit } from './cli-errors.ts';
 import type { CliIo } from './cli-io.ts';
+import { assertRecoveryArtifactFresh, assertRecoveryInputSha256 } from './recovery-input.ts';
 
 /** Reads the single body source and validates JSON unless the user chose a content type. */
 export async function resolveApiRequestBody(
@@ -7,6 +8,7 @@ export async function resolveApiRequestBody(
     method: string,
     headers: Headers,
     io: CliIo,
+    expectedSha256?: string,
 ): Promise<string | undefined> {
     if (data === undefined) return undefined;
     if (method === 'GET' || method === 'HEAD') throw new CliExit(`${method} requests cannot include a body`, 3);
@@ -17,6 +19,7 @@ export async function resolveApiRequestBody(
     } else if (data.startsWith('@')) {
         const filePath = data.slice(1);
         if (!filePath) throw new CliExit('Body file path cannot be empty', 3);
+        await assertRecoveryArtifactFresh(io, filePath);
         try {
             body = await io.readFile(filePath);
         } catch {
@@ -25,6 +28,8 @@ export async function resolveApiRequestBody(
     } else {
         body = data;
     }
+
+    assertRecoveryInputSha256(body, expectedSha256, 'Request body');
 
     if (!headers.has('Content-Type')) {
         try {

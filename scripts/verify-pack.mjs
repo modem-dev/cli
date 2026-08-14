@@ -5,11 +5,12 @@
  * This is a release-time check rather than a unit test: it shells out to `pnpm pack`, which runs the
  * full `prepack` and takes the pnpm store lock, so it stays separate from the test suite. Run it
  * before `pnpm run release:next`; the two things it
- * catches are a published manifest npm cannot resolve, and a `files` list that omits an artifact the
- * CLI needs at runtime.
+ * catches are a published manifest pnpm cannot resolve, and a `files` list that omits an artifact the
+ * CLI needs at runtime. It installs the tarball in a separate consumer project instead of borrowing
+ * this checkout's node_modules, so missing production dependencies cannot be masked.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -35,8 +36,8 @@ try {
         .split('\n')
         .at(-1);
     execFileSync('tar', ['xzf', String(tarball)], { cwd: workspace });
-    const packageDirectory = path.join(workspace, 'package');
-    const manifest = JSON.parse(readFileSync(path.join(packageDirectory, 'package.json'), 'utf8'));
+    const packedPackageDirectory = path.join(workspace, 'package');
+    const manifest = JSON.parse(readFileSync(path.join(packedPackageDirectory, 'package.json'), 'utf8'));
 
     // Concrete registry specifiers keep both npm and pnpm publish paths installable. Catch any
     // workspace-only dependency protocol before it reaches a release.
@@ -45,15 +46,42 @@ try {
     );
     check(unresolved.length === 0, `published dependencies npm cannot install: ${unresolved.map(([name]) => name).join(', ')}`);
 
-    // Dependencies are linked rather than installed so this stays offline; what it proves is that the
-    // packed layout is self-sufficient, with no source checkout to fall back on.
-    symlinkSync(path.join(packageRoot, 'node_modules'), path.join(packageDirectory, 'node_modules'), 'junction');
+    // Use an empty consumer project and prefer pnpm's local store. This performs a real production-only
+    // install without borrowing the source checkout; a network-disabled runner still fails plainly if
+    // its store lacks a production dependency, rather than passing through a symlinked node_modules.
+    const consumerDirectory = path.join(workspace, 'consumer');
+    mkdirSync(consumerDirectory);
+    writeFileSync(
+        path.join(consumerDirectory, 'package.json'),
+        `${JSON.stringify({ private: true, dependencies: { [manifest.name]: `file:${tarball}` } }, null, 2)}\n`,
+    );
+    try {
+        execFileSync('corepack', ['pnpm', 'install', '--prod', '--ignore-scripts', '--prefer-offline'], {
+            cwd: consumerDirectory,
+            encoding: 'utf8',
+            stdio: 'pipe',
+        });
+    } catch (error) {
+        check(
+            false,
+            `clean production install of packed tarball failed (the consumer needs the pnpm store or registry):\n${error.stdout || error.stderr || error.message}`,
+        );
+    }
+    const packageDirectory = path.join(consumerDirectory, 'node_modules', manifest.name);
+    check(realpathSync(packageDirectory) !== realpathSync(packageRoot), 'consumer install resolved back to the source checkout');
+    for (const [assetName, assetPath] of [
+        ['CLI executable', 'dist/modem.js'],
+        ['OpenAPI catalog', 'openapi/openapi.json'],
+        ['agent skill', 'skills/modem-cli/SKILL.md'],
+    ]) {
+        check(existsSync(path.join(packageDirectory, assetPath)), `packed tarball did not ship the required ${assetName}: ${assetPath}`);
+    }
     // A packed CLI that cannot start is the failure this exists to find, so report it as one rather
     // than letting the spawn throw a stack trace over the actual diagnosis.
     const run = (arguments_) => {
         try {
-            return execFileSync(process.execPath, [path.join(packageDirectory, 'dist/modem.js'), ...arguments_], {
-                cwd: packageDirectory,
+            return execFileSync(path.join(consumerDirectory, 'node_modules', '.bin', 'modem'), arguments_, {
+                cwd: consumerDirectory,
                 encoding: 'utf8',
                 env: { ...process.env, HOME: workspace },
                 timeout: 60_000,

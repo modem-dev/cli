@@ -1,0 +1,101 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createProcessCliIo } from './cli-output.ts';
+import {
+    assertRecoveryInputSha256,
+    calculateRecoveryInputSha256,
+    createRecoveryInputReference,
+} from './recovery-input.ts';
+import { createTestCliIo } from './test-cli-io.ts';
+
+describe('recovery input references', () => {
+    it('binds an existing file by absolute path and digest without copying its contents', async () => {
+        const io = createTestCliIo({ cwd: '/workspace', files: { 'input.json': '{"token":"secret"}' } });
+        const contents = await io.readFile('input.json');
+
+        const reference = await createRecoveryInputReference(io, '@input.json', contents);
+
+        expect(reference).toEqual({
+            argument: '@/workspace/input.json',
+            sha256: calculateRecoveryInputSha256(contents),
+            storage: 'digest-bound-source',
+        });
+        expect(io.files.size).toBe(1);
+    });
+
+    it('materializes inline and stdin bytes in a private artifact instead of stdout argv', async () => {
+        const io = createTestCliIo({ env: { HOME: '/home/test' } });
+        const contents = '{"signed_url":"https://example.test/?token=secret"}';
+
+        const reference = await createRecoveryInputReference(io, '-', contents);
+
+        expect(reference.storage).toBe('secure-artifact');
+        expect(reference.argument).toMatch(/^@\/home\/test\/\.cache\/modem\/replay\/[0-9a-f]{64}\.json$/u);
+        expect(await io.readFile(reference.argument.slice(1))).toBe(contents);
+        expect(JSON.stringify(reference)).not.toContain('token=secret');
+    });
+
+    it('rejects changed bytes before replay execution', () => {
+        const reviewed = '{"name":"reviewed"}';
+        const expectedSha256 = calculateRecoveryInputSha256(reviewed);
+
+        expect(() => assertRecoveryInputSha256('{"name":"changed"}', expectedSha256, 'Request body')).toThrow(
+            expect.objectContaining({ code: 'CLI_RECOVERY_INPUT_CHANGED' }),
+        );
+    });
+
+    it('ignores cleanup races between concurrent replay artifact creators', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-recovery-race-'));
+        const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+        process.env.XDG_CACHE_HOME = root;
+        try {
+            const replayDirectory = path.join(root, 'modem', 'replay');
+            await mkdir(replayDirectory, { recursive: true });
+            const expiredAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1_000);
+            await Promise.all(
+                Array.from({ length: 32 }, async (_value, index) => {
+                    const expiredPath = path.join(replayDirectory, `expired-${index}.json`);
+                    await writeFile(expiredPath, '{}');
+                    await utimes(expiredPath, expiredAt, expiredAt);
+                }),
+            );
+            const io = createProcessCliIo(() => undefined);
+
+            const references = await Promise.all(
+                Array.from({ length: 16 }, (_value, index) =>
+                    createRecoveryInputReference(io, '-', JSON.stringify({ request: index })),
+                ),
+            );
+
+            expect(references).toHaveLength(16);
+            expect(references.every(({ storage }) => storage === 'secure-artifact')).toBe(true);
+        } finally {
+            if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+            else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('writes process-backed replay artifacts with mode 0600', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-recovery-'));
+        const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+        process.env.XDG_CACHE_HOME = root;
+        try {
+            const io = createProcessCliIo(() => undefined);
+            const reference = await createRecoveryInputReference(io, '{"secret":"value"}', '{"secret":"value"}');
+            const artifactPath = reference.argument.slice(1);
+
+            expect((await stat(artifactPath)).mode & 0o777).toBe(0o600);
+            expect(await readFile(artifactPath, 'utf8')).toBe('{"secret":"value"}');
+            await chmod(artifactPath, 0o644);
+            await createRecoveryInputReference(io, '{"secret":"value"}', '{"secret":"value"}');
+            expect((await stat(artifactPath)).mode & 0o777).toBe(0o600);
+            await writeFile(path.join(root, 'unrelated'), 'safe');
+        } finally {
+            if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+            else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+});
