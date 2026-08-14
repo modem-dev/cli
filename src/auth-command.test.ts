@@ -288,7 +288,8 @@ describe('modem auth login', () => {
             );
 
         expect(error).toBeInstanceOf(CliExit);
-        const cliError = error as CliExit;
+        if (!(error instanceof CliExit)) throw new Error('Expected login failure to be a CliExit');
+        const cliError = error;
         expect(cliError.message).not.toContain(VALID_API_KEY);
         expect(cliError.safeBody).not.toContain(VALID_API_KEY);
         expect(JSON.stringify(cliError.safeDetails)).not.toContain(VALID_API_KEY);

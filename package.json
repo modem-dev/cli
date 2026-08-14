@@ -35,6 +35,7 @@
         "format": "oxfmt .",
         "format:check": "oxfmt --check .",
         "lint": "oxlint .",
+        "lint:check": "oxfmt --check . && oxlint .",
         "prepack": "node scripts/build-package.mjs",
         "release:next": "pnpm run verify:pack && pnpm publish --tag next --access public",
         "test": "vitest --run",

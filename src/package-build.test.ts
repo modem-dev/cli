@@ -1,9 +1,21 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 
 const packageRoot = path.resolve(import.meta.dirname, '..');
 const builtExecutablePath = path.join(packageRoot, 'dist/modem.js');
+const packageManifestSchema = z.object({
+    version: z.string(),
+    files: z.array(z.string()),
+    dependencies: z.record(z.string(), z.string()),
+    scripts: z.record(z.string(), z.string()),
+});
+
+/** Parses the package manifest before build and publish tests inspect its fields. */
+function readPackageManifest() {
+    return packageManifestSchema.parse(JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')));
+}
 
 describe('published CLI executable', () => {
     // An esbuild bundle, against a 10s default hook budget on a runner already at ~18s for a pack.
@@ -16,7 +28,7 @@ describe('published CLI executable', () => {
     });
 
     it('runs the compiled node_modules-safe entrypoint at the package version', () => {
-        const packageMetadata = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as { version: string };
+        const packageMetadata = readPackageManifest();
         const stdout = execFileSync(process.execPath, [builtExecutablePath, '--version'], { cwd: packageRoot, encoding: 'utf8' });
 
         expect(stdout).toBe(`${packageMetadata.version}\n`);
@@ -25,10 +37,7 @@ describe('published CLI executable', () => {
 
 describe('publishable package', () => {
     it('uses registry versions that npm and pnpm can both publish', () => {
-        const manifest = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
-            readonly dependencies: Readonly<Record<string, string>>;
-            readonly scripts: Readonly<Record<string, string>>;
-        };
+        const manifest = readPackageManifest();
 
         expect(Object.values(manifest.dependencies)).not.toContainEqual(expect.stringMatching(/^(?:catalog|workspace):/));
         expect(manifest.scripts.prepublishOnly).toBeUndefined();
@@ -36,10 +45,7 @@ describe('publishable package', () => {
     });
 
     it('ships every artifact the packed CLI needs at runtime, and verifies a clean consumer install', () => {
-        const manifest = JSON.parse(readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
-            readonly files: readonly string[];
-            readonly scripts: Readonly<Record<string, string>>;
-        };
+        const manifest = readPackageManifest();
         // An installed copy has no source checkout: the bundled entrypoint, the OpenAPI
         // artifact its resource commands are derived from, and the agent skill all have to be in
         // `files`, or the CLI exits CLI_CATALOG_UNAVAILABLE before it can do anything.

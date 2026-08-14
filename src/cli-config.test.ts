@@ -53,7 +53,13 @@ describe('resolveCliCredential', () => {
             files: contents === undefined ? {} : { [TEST_CLI_CREDENTIAL_PATH]: contents },
         });
 
-        const failure = await resolveCliCredential(io).catch((error: unknown) => error);
+        let failure: CliExit | undefined;
+        try {
+            await resolveCliCredential(io);
+        } catch (cause) {
+            if (!(cause instanceof CliExit)) throw cause;
+            failure = cause;
+        }
 
         expect(failure).toBeInstanceOf(CliExit);
         expect(failure).toMatchObject({

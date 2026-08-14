@@ -2,7 +2,7 @@
     "$schema": "./node_modules/oxfmt/configuration_schema.json",
     "useTabs": false,
     "tabWidth": 4,
-    "printWidth": 120,
+    "printWidth": 140,
     "singleQuote": true,
     "jsxSingleQuote": false,
     "quoteProps": "as-needed",
