@@ -1,45 +1,53 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import { deriveAgentCommandHelpSummary, getAgentCatalogProvenance, loadAgentCommandDefinitions } from './openapi-command-catalog.ts';
 
 const bundledOpenApiPath = path.resolve(import.meta.dirname, '../openapi/openapi.json');
 const publicOperationMethods = new Set(['get', 'post', 'put', 'patch', 'delete']);
+const bundledOpenApiDocumentSchema = z.object({
+    paths: z.record(
+        z.string(),
+        z.record(
+            z.string(),
+            z
+                .object({
+                    operationId: z.string().optional(),
+                    parameters: z
+                        .array(
+                            z.object({
+                                name: z.string().optional(),
+                                schema: z.object({ description: z.string().optional() }).optional(),
+                            }),
+                        )
+                        .optional(),
+                })
+                .passthrough(),
+        ),
+    ),
+});
+const packageManifestSchema = z.object({ files: z.array(z.string()) });
 
-interface BundledOpenApiDocument {
-    readonly paths: Readonly<
-        Record<
-            string,
-            Readonly<
-                Record<
-                    string,
-                    {
-                        readonly operationId?: unknown;
-                        readonly parameters?: readonly {
-                            readonly name?: unknown;
-                            readonly schema?: { readonly description?: unknown };
-                        }[];
-                    }
-                >
-            >
-        >
-    >;
+/** Parses the committed OpenAPI fixture before tests inspect its public operation metadata. */
+function readBundledOpenApiDocument() {
+    return bundledOpenApiDocumentSchema.parse(JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')));
 }
 
 /** Reads the committed public operation ids in document order for catalog parity assertions. */
 function readBundledOperationIds(): readonly string[] {
-    const document = JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')) as BundledOpenApiDocument;
+    const document = readBundledOpenApiDocument();
     return Object.values(document.paths).flatMap((pathItem) =>
         Object.entries(pathItem)
             .filter(([method]) => publicOperationMethods.has(method))
             .map(([, operation]) => operation.operationId)
-            .filter((operationId): operationId is string => typeof operationId === 'string'),
+            .filter((operationId) => operationId !== undefined),
     );
 }
 
 describe('bundled CLI OpenAPI command catalog', () => {
     it('commits a non-empty document whose public operations all have operation ids', () => {
-        const document = JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')) as BundledOpenApiDocument;
+        const document = readBundledOpenApiDocument();
         const operations = Object.values(document.paths).flatMap((pathItem) =>
             Object.entries(pathItem)
                 .filter(([method]) => publicOperationMethods.has(method))
@@ -47,11 +55,11 @@ describe('bundled CLI OpenAPI command catalog', () => {
         );
 
         expect(operations.length).toBeGreaterThan(0);
-        expect(operations.every(({ operationId }) => typeof operationId === 'string')).toBe(true);
+        expect(operations.every(({ operationId }) => operationId !== undefined)).toBe(true);
     });
 
     it('keeps the topic view parameter description suitable for a public artifact', () => {
-        const document = JSON.parse(readFileSync(bundledOpenApiPath, 'utf8')) as BundledOpenApiDocument;
+        const document = readBundledOpenApiDocument();
         const topicListOperation = document.paths['/topics']?.get;
         const topicViewParameter = topicListOperation?.parameters?.find(({ name }) => name === 'view');
 
@@ -59,9 +67,9 @@ describe('bundled CLI OpenAPI command catalog', () => {
     });
 
     it('ships the committed artifact in the published package', () => {
-        const manifest = JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8')) as {
-            readonly files: readonly string[];
-        };
+        const manifest = packageManifestSchema.parse(
+            JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../package.json'), 'utf8')),
+        );
 
         expect(manifest.files).toContain('openapi');
     });

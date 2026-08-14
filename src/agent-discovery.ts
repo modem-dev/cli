@@ -1,5 +1,11 @@
 import type { Command } from 'commander';
-import { parseFieldList } from './agent-command-invocation.ts';
+import {
+    agentJsonValueSchema,
+    defineAgentJsonOwnField,
+    parseFieldList,
+    type AgentJsonObject,
+    type AgentJsonValue,
+} from './agent-command-invocation.ts';
 import { getAgentResponseFieldNames, getSchemaPropertyNames, supportsDashboardUrl } from './agent-response.ts';
 import type { CliCommandDependencies } from './cli-dependencies.ts';
 import { CliExit } from './cli-errors.ts';
@@ -97,19 +103,22 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
 }
 
 /** Builds the requested description variant: input-construction metadata, a compact index, or the full schemas. */
-function describeCommand(definition: AgentCommandDefinition, options: DescribeCommandOptions): Record<string, unknown> {
+function describeCommand(definition: AgentCommandDefinition, options: DescribeCommandOptions): AgentJsonObject {
     const identity = {
         ...describeCommandIdentity(definition),
-        provenance: getAgentCatalogProvenance(),
+        provenance: parseCatalogJsonValue(definition, getAgentCatalogProvenance()),
         capabilities: getAgentCommandCapabilities(definition),
     };
     if (options.inputOnly) {
         return {
             ...identity,
-            path_parameters: definition.pathParameters,
+            path_parameters: definition.pathParameters.map(({ name, schema }) => ({
+                name,
+                schema: parseCatalogJsonValue(definition, schema),
+            })),
             input_destination: definition.inputDestination,
             input_required: definition.inputRequired,
-            input_schema: definition.inputSchema,
+            input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
         };
     }
     const common = {
@@ -131,10 +140,13 @@ function describeCommand(definition: AgentCommandDefinition, options: DescribeCo
           }
         : {
               ...common,
-              path_parameters: definition.pathParameters,
-              input_schema: definition.inputSchema,
-              output_schema: definition.outputSchema,
-              examples: definition.examples,
+              path_parameters: definition.pathParameters.map(({ name, schema }) => ({
+                  name,
+                  schema: parseCatalogJsonValue(definition, schema),
+              })),
+              input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
+              output_schema: parseCatalogJsonValue(definition, definition.outputSchema),
+              examples: parseCatalogJsonValue(definition, definition.examples),
           };
 }
 
@@ -163,16 +175,28 @@ export function getAgentCommandCapabilities(definition: AgentCommandDefinition):
 }
 
 /** Projects a command description while rejecting typos instead of silently returning incomplete metadata. */
-function projectDescriptionFields(description: Record<string, unknown>, fields: readonly string[] | undefined): Record<string, unknown> {
+function projectDescriptionFields(description: AgentJsonObject, fields: readonly string[] | undefined): AgentJsonObject {
     if (fields === undefined) return description;
-    const unknownFields = fields.filter((field) => !(field in description));
+    const unknownFields = fields.filter((field) => !Object.hasOwn(description, field));
     if (unknownFields.length > 0) {
         throw new CliExit(`Unknown describe field${unknownFields.length === 1 ? '' : 's'}: ${unknownFields.join(', ')}`, 3, {
             code: 'CLI_DESCRIBE_FIELD_UNKNOWN',
             safeDetails: { fields: Object.keys(description) },
         });
     }
-    return Object.fromEntries(fields.map((field) => [field, description[field]]));
+    const projection: { [field: string]: AgentJsonValue } = {};
+    for (const field of fields) {
+        const value = description[field];
+        if (Object.hasOwn(description, field) && value !== undefined) defineAgentJsonOwnField(projection, field, value);
+    }
+    return projection;
+}
+
+/** Parses catalog-owned OpenAPI values before they enter generated command discovery output. */
+function parseCatalogJsonValue(definition: AgentCommandDefinition, value: AgentCommandDefinition['inputSchema']): AgentJsonValue {
+    const result = agentJsonValueSchema.safeParse(value);
+    if (result.success) return result.data;
+    throw new CliExit(`Bundled schema is invalid for ${definition.command}`, 1, { code: 'CLI_CATALOG_INVALID' });
 }
 
 /** Filters discovery by an exact root resource and reports valid roots on mistakes. */

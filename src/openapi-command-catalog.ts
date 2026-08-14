@@ -94,7 +94,7 @@ interface CommandOverlay {
     readonly examples?: readonly AgentCommandExample[];
 }
 
-const COMMAND_OVERLAY: Readonly<Record<string, CommandOverlay>> = {
+const COMMAND_OVERLAY = {
     'companies.createCompanies': {
         argv: ['companies', 'create'],
         examples: [
@@ -188,7 +188,8 @@ const COMMAND_OVERLAY: Readonly<Record<string, CommandOverlay>> = {
             },
         ],
     },
-};
+} satisfies Readonly<Record<string, CommandOverlay>>;
+const commandOverlayByOperationId = new Map<string, CommandOverlay>(Object.entries(COMMAND_OVERLAY));
 
 /** The committed OpenAPI source of truth read by checkouts and published installs. */
 const BUNDLED_OPENAPI_PATH = path.resolve(import.meta.dirname, '../openapi/openapi.json');
@@ -272,7 +273,7 @@ function createAgentCommandDefinition(
     method: AgentCommandMethod,
     operation: z.infer<typeof openApiOperationSchema>,
 ): AgentCommandDefinition {
-    const overlay = COMMAND_OVERLAY[operation.operationId];
+    const overlay = commandOverlayByOperationId.get(operation.operationId);
     const commandArgv = overlay?.argv ?? deriveCommandArgv(operation.operationId, pathname);
     const resource = commandArgv[0];
     if (resource === undefined) {
@@ -289,12 +290,13 @@ function createAgentCommandDefinition(
     const inputDestination = requestSchema !== undefined ? 'body' : queryParameters.length > 0 ? 'query' : 'none';
     const inputSchema = requestSchema ?? createQueryInputSchema(queryParameters);
     const outputSchema = operation.responses['200']?.content?.['application/json']?.schema ?? null;
+    const outputSchemaResult = unknownRecordSchema.safeParse(outputSchema);
     const sideEffect = method === 'GET' ? 'none' : 'mutation';
     const description = operation.description || operation.summary || operation.operationId;
 
-    return {
+    const definition = {
         resource,
-        ...(commandArgv[1] === undefined ? {} : { action: commandArgv[1] }),
+        action: commandArgv[1],
         command: commandArgv.join(' '),
         argv: ['modem', ...commandArgv],
         operationId: operation.operationId,
@@ -309,9 +311,12 @@ function createAgentCommandDefinition(
         outputSchema,
         sideEffect,
         idempotency: sideEffect === 'mutation' ? 'optional' : 'unsupported',
-        paginated: isPaginatedOperation(queryParameters, outputSchema),
+        paginated: outputSchemaResult.success && isPaginatedOperation(queryParameters, outputSchemaResult.data),
         examples: overlay?.examples ?? [],
-    };
+    } satisfies AgentCommandDefinition;
+    if (definition.action !== undefined) return definition;
+    const { action: _omittedAction, ...definitionWithoutAction } = definition;
+    return definitionWithoutAction;
 }
 
 /**
@@ -341,25 +346,30 @@ function deriveCommandArgv(operationId: string, pathname: string): readonly stri
 }
 
 /** Builds one JSON object schema from OpenAPI query parameters. */
-function createQueryInputSchema(parameters: readonly OpenApiParameter[]): unknown {
+function createQueryInputSchema(parameters: readonly OpenApiParameter[]) {
     if (parameters.length === 0) return { type: 'object', properties: {}, additionalProperties: false };
     const properties = Object.fromEntries(parameters.map((parameter) => [parameter.name, parameter.schema]));
     const required = parameters.filter((parameter) => parameter.required === true).map((parameter) => parameter.name);
+    if (required.length === 0) {
+        return {
+            type: 'object',
+            properties,
+            additionalProperties: false,
+        };
+    }
     return {
         type: 'object',
         properties,
-        ...(required.length === 0 ? {} : { required }),
+        required,
         additionalProperties: false,
     };
 }
 
 /** Detects the uniform public list envelope and page controls without a manual endpoint list. */
-function isPaginatedOperation(parameters: readonly OpenApiParameter[], outputSchema: unknown): boolean {
+function isPaginatedOperation(parameters: readonly OpenApiParameter[], outputSchema: z.output<typeof unknownRecordSchema>): boolean {
     const queryNames = new Set(parameters.filter((parameter) => parameter.in === 'query').map((parameter) => parameter.name));
     if (!queryNames.has('page') || !queryNames.has('limit')) return false;
-    const outputResult = unknownRecordSchema.safeParse(outputSchema);
-    if (!outputResult.success) return false;
-    const propertiesResult = unknownRecordSchema.safeParse(outputResult.data.properties);
+    const propertiesResult = unknownRecordSchema.safeParse(outputSchema.properties);
     if (!propertiesResult.success) return false;
     return ['data', 'totalCount', 'page', 'limit'].every((field) => field in propertiesResult.data);
 }

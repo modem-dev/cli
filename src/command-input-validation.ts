@@ -1,11 +1,11 @@
 import addFormats from 'ajv-formats';
 import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020.js';
 import { z } from 'zod';
+import { agentJsonObjectSchema, agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
 import { CliExit, type CliFieldIssue } from './cli-errors.ts';
 import type { AgentCommandDefinition } from './openapi-command-catalog.ts';
 
-const jsonSchemaObject = z.record(z.string(), z.unknown());
-const unknownArraySchema = z.array(z.unknown());
+const agentJsonArraySchema = z.array(agentJsonValueSchema);
 const validatorsByOperation = new Map<string, ValidateFunction>();
 const pathValidatorsByOperation = new Map<string, ValidateFunction>();
 const ajv = new Ajv2020({
@@ -21,7 +21,7 @@ addFormats(ajv, {
 });
 
 /** Validates command input against the exact JSON Schema bundled from the public OpenAPI document. */
-export function assertAgentCommandInput(definition: AgentCommandDefinition, input: Record<string, unknown> | undefined): void {
+export function assertAgentCommandInput(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): void {
     const validator = getCommandInputValidator(definition);
     const candidate = input ?? {};
     const schemaValid = validator(candidate);
@@ -83,13 +83,13 @@ function getCommandInputValidator(definition: AgentCommandDefinition): ValidateF
     const cached = validatorsByOperation.get(definition.operationId);
     if (cached !== undefined) return cached;
 
-    const schemaResult = jsonSchemaObject.safeParse(definition.inputSchema);
+    const schemaResult = agentJsonObjectSchema.safeParse(definition.inputSchema);
     if (!schemaResult.success) {
         throw new CliExit(`Bundled input schema is invalid for ${definition.command}`, 1, {
             code: 'CLI_CATALOG_INVALID',
         });
     }
-    const closedSchemaResult = jsonSchemaObject.safeParse(closeGeneratedMutationObjectSchemas(schemaResult.data));
+    const closedSchemaResult = agentJsonObjectSchema.safeParse(closeGeneratedMutationObjectSchemas(schemaResult.data));
     const validationSchema =
         definition.sideEffect === 'mutation' && closedSchemaResult.success ? closedSchemaResult.data : schemaResult.data;
     const validator = ajv.compile(validationSchema);
@@ -98,12 +98,16 @@ function getCommandInputValidator(definition: AgentCommandDefinition): ValidateF
 }
 
 /** Compiles and caches one positional path validator per stable OpenAPI operation id. */
-function getCommandPathValidator(definition: AgentCommandDefinition, parameterName: string, schema: unknown): ValidateFunction {
+function getCommandPathValidator(
+    definition: AgentCommandDefinition,
+    parameterName: string,
+    schema: AgentCommandDefinition['inputSchema'],
+): ValidateFunction {
     const cacheKey = `${definition.operationId}:${parameterName}`;
     const cached = pathValidatorsByOperation.get(cacheKey);
     if (cached !== undefined) return cached;
 
-    const schemaResult = jsonSchemaObject.safeParse(schema);
+    const schemaResult = agentJsonObjectSchema.safeParse(schema);
     if (!schemaResult.success) {
         throw new CliExit(`Bundled path schema is invalid for ${definition.command}`, 1, {
             code: 'CLI_CATALOG_INVALID',
@@ -116,9 +120,13 @@ function getCommandPathValidator(definition: AgentCommandDefinition, parameterNa
 
 /** Converts Ajv's pointer and keyword metadata into a stable field issue. */
 function toCliFieldIssue(issue: ErrorObject): CliFieldIssue {
-    const propertyName = issue.keyword === 'additionalProperties' ? issue.params.additionalProperty : undefined;
-    const missingProperty = issue.keyword === 'required' ? issue.params.missingProperty : undefined;
-    const suffix = typeof propertyName === 'string' ? `/${propertyName}` : typeof missingProperty === 'string' ? `/${missingProperty}` : '';
+    const propertyNameResult = z.string().safeParse(issue.keyword === 'additionalProperties' ? issue.params.additionalProperty : undefined);
+    const missingPropertyResult = z.string().safeParse(issue.keyword === 'required' ? issue.params.missingProperty : undefined);
+    const suffix = propertyNameResult.success
+        ? `/${propertyNameResult.data}`
+        : missingPropertyResult.success
+          ? `/${missingPropertyResult.data}`
+          : '';
     return {
         path: `${issue.instancePath}${suffix}` || '/',
         message: issue.message ?? 'Invalid value',
@@ -130,22 +138,22 @@ function toCliFieldIssue(issue: ErrorObject): CliFieldIssue {
  * Closes every generated mutation object that declares properties. Zod's OpenAPI conversion can temporarily omit
  * `additionalProperties: false`; mutation commands must still reject misspelled fields instead of silently dropping them.
  */
-function closeGeneratedMutationObjectSchemas(value: unknown): unknown {
-    const arrayResult = unknownArraySchema.safeParse(value);
+function closeGeneratedMutationObjectSchemas(value: AgentJsonValue): AgentJsonValue {
+    const arrayResult = agentJsonArraySchema.safeParse(value);
     if (arrayResult.success) return arrayResult.data.map(closeGeneratedMutationObjectSchemas);
 
-    const recordResult = jsonSchemaObject.safeParse(value);
+    const recordResult = agentJsonObjectSchema.safeParse(value);
     if (!recordResult.success) return value;
     const transformed = Object.fromEntries(
         Object.entries(recordResult.data).map(([key, nestedValue]) => [key, closeGeneratedMutationObjectSchemas(nestedValue)]),
     );
-    const propertiesResult = jsonSchemaObject.safeParse(recordResult.data.properties);
+    const propertiesResult = agentJsonObjectSchema.safeParse(recordResult.data.properties);
     if (recordResult.data.type === 'object' && propertiesResult.success) transformed.additionalProperties = false;
     return transformed;
 }
 
 /** Returns operation-level mutation safety issues that remain enforced when a generated schema is temporarily permissive. */
-export function collectAgentOperationSemanticIssues(operationId: string, input: Record<string, unknown>): readonly CliFieldIssue[] {
+export function collectAgentOperationSemanticIssues(operationId: string, input: AgentJsonObject): readonly CliFieldIssue[] {
     const issues: CliFieldIssue[] = [];
 
     if (['companies.update', 'people.update', 'topics.update'].includes(operationId) && !hasEffectiveMutationField(input)) {
@@ -181,10 +189,10 @@ export function collectAgentOperationSemanticIssues(operationId: string, input: 
     }
 
     if (operationId === 'identities.identify') {
-        const identificationsResult = unknownArraySchema.safeParse(input.identifications);
+        const identificationsResult = agentJsonArraySchema.safeParse(input.identifications);
         for (const [index, identification] of (identificationsResult.success ? identificationsResult.data : []).entries()) {
-            const identificationResult = jsonSchemaObject.safeParse(identification);
-            if (!identificationResult.success || !hasEffectiveMutationField(identificationResult.data)) {
+            const identificationResult = agentJsonObjectSchema.safeParse(identification);
+            if (!identificationResult.success || !hasEffectiveIdentificationSignal(identificationResult.data)) {
                 issues.push({
                     path: `/identifications/${index}`,
                     message: 'An identification must contain a non-empty person or company block',
@@ -192,6 +200,11 @@ export function collectAgentOperationSemanticIssues(operationId: string, input: 
                 });
             }
         }
+    }
+
+    const createIdentityFields = getCreateOperationIdentityFields(operationId);
+    if (createIdentityFields !== undefined) {
+        collectDuplicateCreateIdentifierIssues(input, createIdentityFields, issues);
     }
 
     const mergeFields = getMergeOperationFields(operationId);
@@ -202,11 +215,32 @@ export function collectAgentOperationSemanticIssues(operationId: string, input: 
     return issues;
 }
 
+/** Requires a non-empty person or company signal; empty helper arrays such as `overwrite` do not identify anything. */
+function hasEffectiveIdentificationSignal(identification: AgentJsonObject): boolean {
+    return ['person', 'company'].some((field) => {
+        const blockResult = agentJsonObjectSchema.safeParse(identification[field]);
+        return blockResult.success && Object.values(blockResult.data).some(hasEffectiveIdentificationValue);
+    });
+}
+
+/** Treats empty arrays and empty nested objects as ineffective only at the identify semantic boundary. */
+function hasEffectiveIdentificationValue(value: AgentJsonValue): boolean {
+    if (Array.isArray(value)) return value.length > 0;
+    const recordResult = agentJsonObjectSchema.safeParse(value);
+    if (!recordResult.success) return true;
+    return Object.values(recordResult.data).some(hasEffectiveIdentificationValue);
+}
+
 /** Reports bulk update rows that identify a record without changing any field. */
-function collectEmptyBulkItemIssues(items: unknown, identifierField: string, pathPrefix: string, issues: CliFieldIssue[]): void {
-    const itemsResult = unknownArraySchema.safeParse(items);
+function collectEmptyBulkItemIssues(
+    items: AgentJsonValue | undefined,
+    identifierField: string,
+    pathPrefix: string,
+    issues: CliFieldIssue[],
+): void {
+    const itemsResult = agentJsonArraySchema.safeParse(items);
     for (const [index, item] of (itemsResult.success ? itemsResult.data : []).entries()) {
-        const itemResult = jsonSchemaObject.safeParse(item);
+        const itemResult = agentJsonObjectSchema.safeParse(item);
         if (itemResult.success && hasEffectiveMutationField(itemResult.data, new Set([identifierField]))) continue;
         issues.push({
             path: `${pathPrefix}/${index}`,
@@ -217,16 +251,66 @@ function collectEmptyBulkItemIssues(items: unknown, identifierField: string, pat
 }
 
 /** Returns whether an update object contains a primitive, array, or non-empty nested object outside ignored fields. */
-function hasEffectiveMutationField(input: Record<string, unknown>, ignoredFields: ReadonlySet<string> = new Set()): boolean {
+function hasEffectiveMutationField(input: AgentJsonObject, ignoredFields: ReadonlySet<string> = new Set()): boolean {
     return Object.entries(input).some(([field, value]) => !ignoredFields.has(field) && hasEffectiveMutationValue(value));
 }
 
 /** Treats null, false, and empty arrays as intentional mutations while rejecting empty nested objects. */
-function hasEffectiveMutationValue(value: unknown): boolean {
+function hasEffectiveMutationValue(value: AgentJsonValue): boolean {
     if (Array.isArray(value)) return true;
-    const recordResult = jsonSchemaObject.safeParse(value);
+    const recordResult = agentJsonObjectSchema.safeParse(value);
     if (!recordResult.success) return true;
     return Object.values(recordResult.data).some(hasEffectiveMutationValue);
+}
+
+interface CreateOperationIdentityFields {
+    readonly collectionField: string;
+    readonly identifierFields: readonly string[];
+}
+
+/** Maps batch create operations onto the stable identifiers required to bind their response rows. */
+function getCreateOperationIdentityFields(operationId: string): CreateOperationIdentityFields | undefined {
+    switch (operationId) {
+        case 'companies.createCompanies':
+            return { collectionField: 'companies', identifierFields: ['domain', 'name'] };
+        case 'people.createPeople':
+            return { collectionField: 'people', identifierFields: ['displayName'] };
+        default:
+            return undefined;
+    }
+}
+
+/** Rejects duplicate create identifiers before the server applies a batch that cannot be safely rebound for recovery. */
+function collectDuplicateCreateIdentifierIssues(
+    input: AgentJsonObject,
+    fields: CreateOperationIdentityFields,
+    issues: CliFieldIssue[],
+): void {
+    const itemsResult = agentJsonArraySchema.safeParse(input[fields.collectionField]);
+    if (!itemsResult.success) return;
+
+    const firstIndexByIdentifier = new Map<string, number>();
+    for (const [index, item] of itemsResult.data.entries()) {
+        const itemResult = agentJsonObjectSchema.safeParse(item);
+        if (!itemResult.success) continue;
+        const identifiersResult = z.array(z.string()).safeParse(fields.identifierFields.map((field) => itemResult.data[field]));
+        if (!identifiersResult.success) continue;
+
+        const identifierKey = JSON.stringify(identifiersResult.data);
+        const firstIndex = firstIndexByIdentifier.get(identifierKey);
+        if (firstIndex === undefined) {
+            firstIndexByIdentifier.set(identifierKey, index);
+            continue;
+        }
+
+        const identifierDescription =
+            fields.identifierFields.length === 1 ? fields.identifierFields[0] : `${fields.identifierFields.join(' and ')} tuple`;
+        issues.push({
+            path: `/${fields.collectionField}/${index}`,
+            message: `Create entries must use a unique ${identifierDescription}; duplicates /${fields.collectionField}/${firstIndex}`,
+            code: 'duplicate_create_identifier',
+        });
+    }
 }
 
 /** Maps the three canonical merge operations onto their resource-specific identifier fields. */
@@ -244,12 +328,7 @@ function getMergeOperationFields(operationId: string): { readonly sourceField: s
 }
 
 /** Rejects duplicate merge sources and target/source overlap before an irreversible mutation is sent. */
-function collectMergeIdentifierIssues(
-    input: Record<string, unknown>,
-    sourceField: string,
-    targetField: string,
-    issues: CliFieldIssue[],
-): void {
+function collectMergeIdentifierIssues(input: AgentJsonObject, sourceField: string, targetField: string, issues: CliFieldIssue[]): void {
     const sourcesResult = z.array(z.string()).safeParse(input[sourceField]);
     if (!sourcesResult.success) return;
     const sources = sourcesResult.data;
@@ -260,7 +339,8 @@ function collectMergeIdentifierIssues(
             code: 'duplicate_merge_source',
         });
     }
-    if (typeof input[targetField] === 'string' && sources.includes(input[targetField])) {
+    const targetResult = z.string().safeParse(input[targetField]);
+    if (targetResult.success && sources.includes(targetResult.data)) {
         issues.push({
             path: `/${sourceField}`,
             message: `Merge sources must not include ${targetField}`,

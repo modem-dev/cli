@@ -1,5 +1,11 @@
+import { z } from 'zod';
+import {
+    agentJsonObjectSchema as testAgentJsonObjectSchema,
+    agentJsonValueSchema as testAgentJsonValueSchema,
+} from './agent-command-invocation.ts';
 import { addAllPagesResponseBytes } from './agent-commands.ts';
 import { createModemCliCommand } from './api-command.ts';
+import { MAX_REQUEST_INPUT_BYTES } from './bounded-text-input.ts';
 import type { CliCommandDependencies } from './cli-dependencies.ts';
 import { CliExit } from './cli-errors.ts';
 import { writeCliFailure } from './cli-output.ts';
@@ -10,6 +16,19 @@ import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, type T
 interface CapturedRequest {
     readonly url: string;
     readonly init?: RequestInit;
+}
+
+const testNextStepSchema = z.object({ action: z.string(), argv: z.array(z.string()) });
+
+/** Parses emitted command JSON through the fields each test consumes. */
+function parseTestJson<Output>(serialized: string, schema: z.ZodType<Output>): Output {
+    return schema.parse(JSON.parse(serialized));
+}
+
+/** Returns a caught CLI exit after checking the runtime error class. */
+function requireCliExit(cause: unknown): CliExit {
+    if (cause instanceof CliExit) return cause;
+    throw new Error('Expected command to throw CliExit', { cause });
 }
 
 /** Creates the public command tree with the production mutation organization preflight. */
@@ -27,9 +46,22 @@ function createAgentTestCommand(io: TestCliIo, fetchImplementation: CliFetch) {
 describe('Modem agent-first commands', () => {
     it('enforces one aggregate byte budget across all pagination pages', () => {
         expect(addAllPagesResponseBytes(40, 20, 64)).toBe(60);
-        expect(() => addAllPagesResponseBytes(60, 5, 64)).toThrow(
-            expect.objectContaining({ code: 'CLI_PAGINATION_RESPONSE_TOO_LARGE' }),
-        );
+        expect(() => addAllPagesResponseBytes(60, 5, 64)).toThrow(expect.objectContaining({ code: 'CLI_PAGINATION_RESPONSE_TOO_LARGE' }));
+    });
+
+    it('rejects an over-limit generated @file before authentication or fetch', async () => {
+        const io = createTestCliIo({ files: { 'oversized.json': 'a'.repeat(MAX_REQUEST_INPUT_BYTES + 1) } });
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(command.parseAsync(['node', 'modem', 'topics', 'list', '--input', '@oversized.json'])).rejects.toMatchObject({
+            code: 'CLI_REQUEST_INPUT_TOO_LARGE',
+            exitCode: 3,
+        } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
     });
 
     it('serializes schema-valid list primitives, arrays, and nested objects into query entries', async () => {
@@ -127,14 +159,24 @@ describe('Modem agent-first commands', () => {
         await command.parseAsync(['node', 'modem', 'commands', 'topics']);
 
         const rawOutput = io.stdout.join('');
-        const discovery = JSON.parse(rawOutput) as {
-            provenance: { source: string; sha256: string };
-            capabilities: {
-                topic_shortcuts: { command: string; canonical_operation_id?: string; client_side?: boolean; argv: string[] }[];
-            };
-            commands: unknown[];
-        };
-        expect(rawOutput).toBe(`${JSON.stringify(discovery)}\n`);
+        const rawDiscovery = parseTestJson(rawOutput, testAgentJsonObjectSchema);
+        const discovery = z
+            .object({
+                provenance: z.object({ source: z.string(), sha256: z.string() }),
+                capabilities: z.object({
+                    topic_shortcuts: z.array(
+                        z.object({
+                            command: z.string(),
+                            canonical_operation_id: z.string().optional(),
+                            client_side: z.boolean().optional(),
+                            argv: z.array(z.string()),
+                        }),
+                    ),
+                }),
+                commands: z.array(testAgentJsonValueSchema),
+            })
+            .parse(rawDiscovery);
+        expect(rawOutput).toBe(`${JSON.stringify(rawDiscovery)}\n`);
         expect(fetchCalls).toBe(0);
         expect(discovery.provenance).toMatchObject({ source: 'bundled_openapi', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
         expect(discovery.capabilities.topic_shortcuts).toContainEqual({
@@ -179,15 +221,18 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'describe', 'topics', 'update']);
 
-        const description = JSON.parse(io.stdout.join('')) as {
-            operation_id: string;
-            path_parameters: { name: string }[];
-            input_schema: { properties: Record<string, unknown> };
-            output_schema: unknown;
-            examples: { argv: string[] }[];
-            provenance: { artifact: string };
-            capabilities: string[];
-        };
+        const description = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                operation_id: z.string(),
+                path_parameters: z.array(z.object({ name: z.string() })),
+                input_schema: z.object({ properties: testAgentJsonObjectSchema }),
+                output_schema: testAgentJsonValueSchema,
+                examples: z.array(z.object({ argv: z.array(z.string()) })),
+                provenance: z.object({ artifact: z.string() }),
+                capabilities: z.array(z.string()),
+            }),
+        );
         expect(fetchCalls).toBe(0);
         expect(description.operation_id).toBe('topics.update');
         expect(description.path_parameters).toEqual([expect.objectContaining({ name: 'topicId' })]);
@@ -201,9 +246,10 @@ describe('Modem agent-first commands', () => {
     it('keeps full identify prose in discovery while exposing a separate help summary', async () => {
         const commandsIo = createTestCliIo();
         await createAgentTestCommand(commandsIo, async () => new Response()).parseAsync(['node', 'modem', 'commands']);
-        const discovery = JSON.parse(commandsIo.stdout.join('')) as {
-            commands: { command: string; description: string; help_summary: string }[];
-        };
+        const discovery = parseTestJson(
+            commandsIo.stdout.join(''),
+            z.object({ commands: z.array(z.object({ command: z.string(), description: z.string(), help_summary: z.string() })) }),
+        );
         const identify = discovery.commands.find(({ command }) => command === 'identify');
         expect(identify).toMatchObject({
             help_summary: 'Link external records to people and companies',
@@ -219,7 +265,7 @@ describe('Modem agent-first commands', () => {
             'identify',
             '--input-only',
         ]);
-        const description = JSON.parse(describeIo.stdout.join('')) as { description: string; help_summary: string };
+        const description = parseTestJson(describeIo.stdout.join(''), z.object({ description: z.string(), help_summary: z.string() }));
         expect(description.help_summary).toBe('Link external records to people and companies');
         expect(description.description).toBe(identify?.description);
     });
@@ -245,11 +291,14 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
-        const plan = JSON.parse(io.stdout.join('')) as {
-            sent: boolean;
-            request: { url: string; headers: Record<string, string>; body: unknown };
-            next_steps: { argv: string[] }[];
-        };
+        const plan = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                sent: z.boolean(),
+                request: z.object({ url: z.string(), headers: z.record(z.string(), z.string()), body: testAgentJsonValueSchema }),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
         expect(fetchCalls).toBe(0);
         expect(plan.sent).toBe(false);
         expect(plan.request.url).toBe('https://api.modem.dev/v1/topics/11111111-1111-4111-8111-111111111111');
@@ -292,7 +341,7 @@ describe('Modem agent-first commands', () => {
             'topic.json',
         ]);
 
-        const plan = JSON.parse(io.stdout.join('')) as { next_steps: { argv: string[] }[] };
+        const plan = parseTestJson(io.stdout.join(''), z.object({ next_steps: z.array(testNextStepSchema) }));
         expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--no-idempotency', '--output-file', 'topic.json']));
         expect(plan.next_steps[0]?.argv).not.toContain('--idempotency-key');
     });
@@ -317,7 +366,7 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
-        const plan = JSON.parse(io.stdout.join('')) as { next_steps: { argv: string[] }[] };
+        const plan = parseTestJson(io.stdout.join(''), z.object({ next_steps: z.array(testNextStepSchema) }));
         const argv = plan.next_steps[0]?.argv ?? [];
         expect(argv[argv.indexOf('--input') + 1]).toMatch(/^@/u);
         expect(argv).toContain('--input-sha256');
@@ -354,13 +403,18 @@ describe('Modem agent-first commands', () => {
         expect(requests).toHaveLength(1);
         expect(requests[0]?.init?.method).toBe('GET');
         expect(requests[0]?.init?.body).toBeUndefined();
-        const plan = JSON.parse(io.stdout.join('')) as {
-            plan: boolean;
-            sent: boolean;
-            requested_changes: unknown;
-            diff: Record<string, unknown>;
-            next_steps: { argv: string[] }[];
-        };
+        const plan = parseTestJson(
+            io.stdout.join(''),
+            z
+                .object({
+                    plan: z.boolean(),
+                    sent: z.boolean(),
+                    requested_changes: testAgentJsonValueSchema,
+                    diff: testAgentJsonObjectSchema,
+                    next_steps: z.array(testNextStepSchema),
+                })
+                .passthrough(),
+        );
         expect(plan).toMatchObject({
             plan: true,
             sent: false,
@@ -408,10 +462,10 @@ describe('Modem agent-first commands', () => {
 
         expect(requests).toHaveLength(1);
         expect(requests[0]?.init?.method).toBe('GET');
-        const written = JSON.parse(io.files.get('/workspace/plan.json') ?? '{}') as {
-            plan: boolean;
-            next_steps: { action: string; argv: string[] }[];
-        };
+        const written = parseTestJson(
+            io.files.get('/workspace/plan.json') ?? '{}',
+            z.object({ plan: z.boolean(), next_steps: z.array(testNextStepSchema) }),
+        );
         expect(written.plan).toBe(true);
 
         // Following the advertised command must not deterministically fail on the file the plan just wrote.
@@ -446,7 +500,7 @@ describe('Modem agent-first commands', () => {
         ]);
 
         expect(fetchCalls).toBe(0);
-        const plan = JSON.parse(io.stdout.join('')) as { dry_run: boolean; next_steps: { argv: string[] }[] };
+        const plan = parseTestJson(io.stdout.join(''), z.object({ dry_run: z.boolean(), next_steps: z.array(testNextStepSchema) }));
         expect(plan.dry_run).toBe(true);
         // The dry run never touched the file, so the replay keeps the destination the caller asked for.
         expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--output-file', 'topic.json']));
@@ -485,7 +539,7 @@ describe('Modem agent-first commands', () => {
             await command.parseAsync(['node', 'modem', resource, 'update', resourceId, '--input', input, '--plan', '--format', 'json']);
 
             expect(methods).toEqual(['GET']);
-            const plan = JSON.parse(io.stdout.join('')) as { diff: Record<string, unknown> };
+            const plan = parseTestJson(io.stdout.join(''), z.object({ diff: testAgentJsonObjectSchema }));
             expect(plan.diff[field]).toMatchObject({ before, requested, changed: true });
         },
     );
@@ -589,6 +643,16 @@ describe('Modem agent-first commands', () => {
             issueCode: 'empty_identification',
         },
         {
+            name: 'identification with only empty company domains',
+            argv: ['identify', '--input', '{"identifications":[{"company":{"domains":[]}}]}'],
+            issueCode: 'empty_identification',
+        },
+        {
+            name: 'identification with only empty person overwrite fields',
+            argv: ['identify', '--input', '{"identifications":[{"person":{"overwrite":[]}}]}'],
+            issueCode: 'empty_identification',
+        },
+        {
             name: 'duplicate merge sources',
             argv: ['companies', 'merge', '--input', '{"targetCompanyId":"1","sourceCompanyIds":["2","2"]}'],
             issueCode: 'duplicate_merge_source',
@@ -630,11 +694,54 @@ describe('Modem agent-first commands', () => {
     });
 
     it.each([
+        {
+            resource: 'companies',
+            input: {
+                companies: [
+                    { domain: 'duplicate.example', name: 'Duplicate Company' },
+                    { domain: 'duplicate.example', name: 'Duplicate Company' },
+                ],
+            },
+            duplicateIssue: {
+                path: '/companies/1',
+                message: 'Create entries must use a unique domain and name tuple; duplicates /companies/0',
+                code: 'duplicate_create_identifier',
+            },
+        },
+        {
+            resource: 'people',
+            input: {
+                people: [{ displayName: 'Duplicate Person' }, { displayName: 'Duplicate Person' }],
+            },
+            duplicateIssue: {
+                path: '/people/1',
+                message: 'Create entries must use a unique displayName; duplicates /people/0',
+                code: 'duplicate_create_identifier',
+            },
+        },
+    ])('rejects duplicate $resource create identifiers before fetch', async ({ resource, input, duplicateIssue }) => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(command.parseAsync(['node', 'modem', resource, 'create', '--input', JSON.stringify(input)])).rejects.toMatchObject({
+            code: 'CLI_INPUT_VALIDATION_FAILED',
+            exitCode: 3,
+            fieldIssues: [duplicateIssue],
+        } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
+    });
+
+    it.each([
         ['companies.update', {}, 'empty_update'],
         ['people.bulkUpdate', { people: [{ personId: '123' }] }, 'empty_bulk_item'],
         ['topics.bulkUpdate', { topicIds: ['11111111-1111-4111-8111-111111111111'] }, 'empty_bulk_update'],
         ['topics.update', { archived: false, archivedReason: 'duplicate' }, 'archived_reason_requires_archive'],
         ['identities.identify', { identifications: [{}] }, 'empty_identification'],
+        ['identities.identify', { identifications: [{ company: { domains: [] } }] }, 'empty_identification'],
         ['companies.merge', { targetCompanyId: '1', sourceCompanyIds: ['2', '2'] }, 'duplicate_merge_source'],
         [
             'topics.merge',
@@ -645,8 +752,17 @@ describe('Modem agent-first commands', () => {
             'merge_target_overlap',
         ],
     ])('keeps the %s semantic safety net independent of generated-schema strictness', (operationId, input, issueCode) => {
-        expect(collectAgentOperationSemanticIssues(operationId, input as Record<string, unknown>)).toEqual(
+        expect(collectAgentOperationSemanticIssues(operationId, testAgentJsonObjectSchema.parse(input))).toEqual(
             expect.arrayContaining([expect.objectContaining({ code: issueCode })]),
+        );
+    });
+
+    it.each([
+        ['companies.createCompanies', { companies: [{ domain: 'same.example' }, { domain: 'same.example' }] }],
+        ['people.createPeople', { people: [{ displayName: 123 }, { displayName: 123 }] }],
+    ])('leaves invalid %s identifier fields to schema validation', (operationId, input) => {
+        expect(collectAgentOperationSemanticIssues(operationId, testAgentJsonObjectSchema.parse(input))).not.toEqual(
+            expect.arrayContaining([expect.objectContaining({ code: 'duplicate_create_identifier' })]),
         );
     });
 
@@ -670,10 +786,13 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
-        const plan = JSON.parse(dryRunIo.stdout.join('')) as {
-            request: { body: unknown; headers: Record<string, string> };
-            next_steps: { argv: string[] }[];
-        };
+        const plan = parseTestJson(
+            dryRunIo.stdout.join(''),
+            z.object({
+                request: z.object({ body: testAgentJsonValueSchema, headers: z.record(z.string(), z.string()) }),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
         expect(plan.request.body).toEqual({ archived: true, archivedReason: 'duplicate' });
         expect(plan.request.headers).toHaveProperty('idempotency-key');
         expect(plan.next_steps[0]?.argv.slice(0, 4)).toEqual(['modem', 'topics', 'update', topicId]);
@@ -924,13 +1043,16 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'people', 'get-history', '123', '--fields', 'history', '--format', 'json']);
 
-        const payload = JSON.parse(io.stdout.join('')) as {
-            history: unknown[];
-            truncated: boolean;
-            returned_count: number;
-            total_count: number;
-            next_steps: { action: string; argv: string[] }[];
-        };
+        const payload = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                history: z.array(testAgentJsonValueSchema),
+                truncated: z.boolean(),
+                returned_count: z.number(),
+                total_count: z.number(),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
         expect(payload).toMatchObject({
             history: [{ id: 'history-1', operation: 'UPDATE' }],
             truncated: true,
@@ -953,7 +1075,10 @@ describe('Modem agent-first commands', () => {
             }),
         );
         await maxCommand.parseAsync(['node', 'modem', 'people', 'get-history', '123', '--input', '{"limit":50}', '--format', 'json']);
-        const maxPayload = JSON.parse(maxIo.stdout.join('')) as { truncated: boolean; next_steps: unknown[] };
+        const maxPayload = parseTestJson(
+            maxIo.stdout.join(''),
+            z.object({ truncated: z.boolean(), next_steps: z.array(testAgentJsonValueSchema) }),
+        );
         expect(maxPayload.truncated).toBe(true);
         expect(maxPayload.next_steps).toEqual([]);
     });
@@ -974,15 +1099,29 @@ describe('Modem agent-first commands', () => {
         expect(io.stdout.join('')).toBe('{"name":"One"}\n{"name":"Two"}\n');
     });
 
+    it('makes streamed JSONL terminal-safe while preserving the U+009B value', async () => {
+        const io = createAuthenticatedTestCliIo({ stdoutIsTTY: true });
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({ data: [{ id: '1', name: '\u009B' }], totalCount: 1, page: 1, limit: 1 }),
+        );
+
+        await command.parseAsync(['node', 'modem', 'companies', 'list', '--all', '--limit', '1', '--format', 'jsonl']);
+
+        const line = io.stdout.join('');
+        expect(line).not.toContain('\u009B');
+        expect(line).toContain('\\u009b');
+        expect(JSON.parse(line)).toMatchObject({ name: '\u009B' });
+    });
+
     it('streams every item when a page is shorter than limit, matching the non-streaming path exactly', async () => {
         // The API computes totalCount and the page rows in two unsynchronised queries, so a short first
         // page is real. Deriving progress from (page-1)*limit made --all stop early for jsonl only.
-        const pages: Record<string, unknown> = {
-            '1': { data: [{ id: '1' }], totalCount: 4, page: 1, limit: 2 },
-            '2': { data: [{ id: '2' }, { id: '3' }], totalCount: 4, page: 2, limit: 2 },
-            '3': { data: [{ id: '4' }], totalCount: 4, page: 3, limit: 2 },
-        };
-        const respond = async (input: unknown) => Response.json(pages[new URL(String(input)).searchParams.get('page') ?? '1']);
+        const pages = new Map([
+            ['1', { data: [{ id: '1' }], totalCount: 4, page: 1, limit: 2 }],
+            ['2', { data: [{ id: '2' }, { id: '3' }], totalCount: 4, page: 2, limit: 2 }],
+            ['3', { data: [{ id: '4' }], totalCount: 4, page: 3, limit: 2 }],
+        ]);
+        const respond: CliFetch = async (input) => Response.json(pages.get(new URL(String(input)).searchParams.get('page') ?? '1'));
 
         const jsonLinesIo = createAuthenticatedTestCliIo();
         await createAgentTestCommand(jsonLinesIo, respond).parseAsync([
@@ -1019,7 +1158,7 @@ describe('Modem agent-first commands', () => {
             .trim()
             .split('\n')
             .map((line) => JSON.parse(line));
-        const collected = (JSON.parse(jsonIo.stdout.join('')) as { data: unknown[] }).data;
+        const collected = parseTestJson(jsonIo.stdout.join(''), z.object({ data: z.array(testAgentJsonValueSchema) })).data;
         expect(streamed).toEqual([{ id: '1' }, { id: '2' }, { id: '3' }, { id: '4' }]);
         expect(streamed).toEqual(collected);
     });
@@ -1040,13 +1179,13 @@ describe('Modem agent-first commands', () => {
             error = caught;
         }
         expect(error).toBeInstanceOf(CliExit);
-        writeCliFailure(io, error as CliExit, 'jsonl');
+        writeCliFailure(io, requireCliExit(error), 'jsonl');
 
         expect(io.stdout.join('')).toBe('{"id":"1"}\n');
-        const stderrFailure = JSON.parse(io.stderr.find((line) => line.startsWith('{')) ?? '{}') as {
-            ok: boolean;
-            error: { code: string };
-        };
+        const stderrFailure = parseTestJson(
+            io.stderr.find((line) => line.startsWith('{')) ?? '{}',
+            z.object({ ok: z.boolean(), error: z.object({ code: z.string() }) }),
+        );
         expect(stderrFailure).toMatchObject({ ok: false, error: { code: 'UPSTREAM_FAILED' } });
     });
 
@@ -1085,16 +1224,19 @@ describe('Modem agent-first commands', () => {
         } satisfies Partial<CliExit>);
 
         // Exactly what the bootstrap does with a caught CliExit, so this asserts on emitted bytes.
-        writeCliFailure(io, error as CliExit, 'json');
-        const payload = JSON.parse(io.stdout.join('')) as {
-            results: unknown[];
-            batch_summary: {
-                success_count: number;
-                failure_count: number;
-                failed_identifiers: { index: number; field: string; value: string }[];
-            };
-            next_steps: { action: string; argv: string[] }[];
-        };
+        writeCliFailure(io, requireCliExit(error), 'json');
+        const payload = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                results: z.array(testAgentJsonValueSchema),
+                batch_summary: z.object({
+                    success_count: z.number(),
+                    failure_count: z.number(),
+                    failed_identifiers: z.array(z.object({ index: z.number(), field: z.string(), value: z.string() })),
+                }),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
         expect(payload.results).toHaveLength(2);
         expect(payload.batch_summary).toEqual({
             success_count: 1,
@@ -1142,10 +1284,10 @@ describe('Modem agent-first commands', () => {
             error = caught;
         }
         expect(error).toMatchObject({ code: 'CLI_BATCH_PARTIAL_FAILURE', outputAlreadyWritten: true } satisfies Partial<CliExit>);
-        writeCliFailure(io, error as CliExit, 'json');
+        writeCliFailure(io, requireCliExit(error), 'json');
 
         // A caller reading only stdout still gets the retry, without opening the artifact.
-        const receipt = JSON.parse(io.stdout.join('')) as { path: string; next_steps: { action: string; argv: string[] }[] };
+        const receipt = parseTestJson(io.stdout.join(''), z.object({ path: z.string(), next_steps: z.array(testNextStepSchema) }));
         expect(receipt.next_steps.map(({ action }) => action)).toEqual(['read_output_artifact', 'retry_failed_items']);
         const receiptRetryArgv = receipt.next_steps[1]?.argv ?? [];
         expect(receiptRetryArgv).not.toContain('--output-file');
@@ -1155,10 +1297,13 @@ describe('Modem agent-first commands', () => {
             people: [{ personId: '202', displayName: 'Missing' }],
         });
 
-        const written = JSON.parse(io.files.get('/workspace/batch.json') ?? '{}') as {
-            batch_summary: { failure_count: number };
-            next_steps: { action: string }[];
-        };
+        const written = parseTestJson(
+            io.files.get('/workspace/batch.json') ?? '{}',
+            z.object({
+                batch_summary: z.object({ failure_count: z.number() }),
+                next_steps: z.array(z.object({ action: z.string() })),
+            }),
+        );
         expect(written.batch_summary.failure_count).toBe(1);
         expect(written.next_steps.map(({ action }) => action)).toEqual(['retry_failed_items']);
     });
@@ -1218,16 +1363,19 @@ describe('Modem agent-first commands', () => {
                 exitCode: 1,
                 nextSteps: [expect.objectContaining({ action: 'retry_failed_items' })],
             } satisfies Partial<CliExit>);
-            const payload = JSON.parse(io.stdout.join('')) as {
-                mergedCount: number;
-                results: unknown[];
-                batch_summary: { failed_identifiers: unknown[] };
-            };
+            const payload = parseTestJson(
+                io.stdout.join(''),
+                z.object({
+                    mergedCount: z.number(),
+                    results: z.array(testAgentJsonValueSchema),
+                    batch_summary: z.object({ failed_identifiers: z.array(testAgentJsonValueSchema) }),
+                }),
+            );
             expect(payload.mergedCount).toBe(1);
             expect(payload.results).toEqual(results);
             expect(payload.batch_summary.failed_identifiers).toEqual(expectedIdentifiers);
 
-            const retryArgv = (error as CliExit).nextSteps[0]?.argv ?? [];
+            const retryArgv = requireCliExit(error).nextSteps[0]?.argv ?? [];
             const retryInputReference = retryArgv[retryArgv.indexOf('--input') + 1] ?? '';
             expect(retryInputReference).toMatch(/^@/u);
             expect(JSON.parse(await io.readFile(retryInputReference.slice(1)))).toEqual(expectedRetryInput);
@@ -1265,7 +1413,7 @@ describe('Modem agent-first commands', () => {
             idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/),
             nextSteps: expect.arrayContaining([expect.objectContaining({ action: 'retry_request' })]),
         } satisfies Partial<CliExit>);
-        const cliError = error as CliExit;
+        const cliError = requireCliExit(error);
         const retryArgv = cliError.nextSteps[0]?.argv ?? [];
         expect(retryArgv.slice(0, 4)).toEqual(['modem', 'topics', 'update', '11111111-1111-4111-8111-111111111111']);
         expect(retryArgv[retryArgv.indexOf('--idempotency-key') + 1]).toBe(cliError.idempotencyKey);
@@ -1285,7 +1433,7 @@ describe('Modem agent-first commands', () => {
             'update',
             '--compact',
         ]);
-        const compact = JSON.parse(compactIo.stdout.join('')) as Record<string, unknown>;
+        const compact = parseTestJson(compactIo.stdout.join(''), testAgentJsonObjectSchema);
         expect(compact).toMatchObject({
             command: 'topics update',
             input_fields: expect.arrayContaining(['archived', 'priority']),
@@ -1303,7 +1451,7 @@ describe('Modem agent-first commands', () => {
             '--fields',
             'command,input_schema',
         ]);
-        expect(Object.keys(JSON.parse(inputIo.stdout.join('')) as object)).toEqual(['command', 'input_schema']);
+        expect(Object.keys(parseTestJson(inputIo.stdout.join(''), testAgentJsonObjectSchema))).toEqual(['command', 'input_schema']);
     });
 
     it('writes explicit output files and returns a compact integrity receipt', async () => {
@@ -1312,17 +1460,20 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'people', 'list', '--output-file', 'people.json', '--format', 'json']);
 
-        const receipt = JSON.parse(io.stdout.join('')) as {
-            path: string;
-            item_count: number;
-            total_count: number;
-            page: number;
-            limit: number;
-            pages_fetched: number;
-            complete: boolean;
-            sha256: string;
-            next_steps: unknown[];
-        };
+        const receipt = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                path: z.string(),
+                item_count: z.number(),
+                total_count: z.number(),
+                page: z.number(),
+                limit: z.number(),
+                pages_fetched: z.number(),
+                complete: z.boolean(),
+                sha256: z.string(),
+                next_steps: z.array(testAgentJsonValueSchema),
+            }),
+        );
         expect(receipt.path).toBe('/workspace/people.json');
         expect(receipt).toMatchObject({
             item_count: 1,
@@ -1455,11 +1606,18 @@ describe('Modem agent-first commands', () => {
             outputAlreadyWritten: false,
         } satisfies Partial<CliExit>);
 
-        writeCliFailure(io, error as CliExit, 'json');
-        const failure = JSON.parse(io.stdout.join('')) as {
-            error: { code: string; idempotency_key?: string; details?: Record<string, unknown> };
-            next_steps: { action: string; argv: string[] }[];
-        };
+        writeCliFailure(io, requireCliExit(error), 'json');
+        const failure = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                error: z.object({
+                    code: z.string(),
+                    idempotency_key: z.string().optional(),
+                    details: testAgentJsonObjectSchema.optional(),
+                }),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
         expect(failure.error.idempotency_key).toBe('agent-retry-1');
         expect(failure.error.details).toMatchObject({
             path: '/workspace/update.json',
@@ -1480,7 +1638,7 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'companies', 'get', '101', '--format', 'json']);
 
-        const receipt = JSON.parse(io.stdout.join('')) as { path: string; automatic: boolean; byte_count: number };
+        const receipt = parseTestJson(io.stdout.join(''), z.object({ path: z.string(), automatic: z.boolean(), byte_count: z.number() }));
         expect(receipt.automatic).toBe(true);
         expect(receipt.path).toMatch(/^\/home\/test\/\.cache\/modem\/artifacts\/[a-f0-9]{64}\.json$/);
         expect(receipt.byte_count).toBeGreaterThan(10);
@@ -1501,12 +1659,175 @@ describe('Modem agent-first commands', () => {
         expect(fetchCalls).toBe(0);
     });
 
+    it.each([
+        ['non-JSON', 'private response text', 'text/plain'],
+        ['malformed JSON', '{"private":', 'application/json'],
+        ['empty JSON', '', 'application/json'],
+    ])('rejects a generated 2xx %s response without bypassing protected output', async (_name, body, contentType) => {
+        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '8' } });
+        const command = createAgentTestCommand(
+            io,
+            async () => new Response(body === '' ? null : body, { status: 200, headers: { 'Content-Type': contentType } }),
+        );
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'companies', 'get', '101', '--output-file', 'response.json', '--format', 'json']),
+        ).rejects.toMatchObject({ code: 'CLI_RESPONSE_INVALID', exitCode: 1 } satisfies Partial<CliExit>);
+        expect(io.stdout.join('')).toBe('');
+        expect(io.files.has('/workspace/response.json')).toBe(false);
+    });
+
+    it('classifies a malformed 2xx mutation response as applied and retains the original replay key', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(
+            io,
+            async () => new Response('{"credential":"must-not-escape"', { headers: { 'Content-Type': 'application/json' } }),
+        );
+
+        let error: unknown;
+        try {
+            await command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                '--idempotency-key',
+                'malformed-response-key',
+                '--format',
+                'json',
+            ]);
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            code: 'CLI_RESPONSE_INVALID',
+            idempotencyKey: 'malformed-response-key',
+            safeDetails: expect.objectContaining({
+                request_outcome: 'applied',
+                request_status: 200,
+                idempotency_key: 'malformed-response-key',
+                body_omitted: true,
+            }),
+        } satisfies Partial<CliExit>);
+        const cliError = requireCliExit(error);
+        expect(cliError.nextSteps[0]).toMatchObject({
+            action: 'replay_request',
+            argv: expect.arrayContaining(['--idempotency-key', 'malformed-response-key']),
+        });
+        expect(JSON.stringify(cliError.safeDetails)).not.toContain('must-not-escape');
+    });
+
+    it.each([
+        {
+            name: 'short result array',
+            results: [{ personId: '101', success: true }],
+            reason: 'result_cardinality_mismatch',
+        },
+        {
+            name: 'reordered result identifiers',
+            results: [
+                { personId: '202', success: false },
+                { personId: '101', success: true },
+            ],
+            reason: 'result_identifier_mismatch',
+        },
+    ])('suppresses failed-subset recovery for a $name', async ({ results, reason }) => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => Response.json({ results }));
+
+        let error: unknown;
+        try {
+            await command.parseAsync([
+                'node',
+                'modem',
+                'people',
+                'bulk-update',
+                '--input',
+                '{"people":[{"personId":"101","isVip":true},{"personId":"202","displayName":"Missing"}]}',
+                '--idempotency-key',
+                'batch-binding-key',
+                '--format',
+                'json',
+            ]);
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
+            idempotencyKey: 'batch-binding-key',
+            safeDetails: expect.objectContaining({
+                request_outcome: 'applied',
+                batch_item_outcome: 'indeterminate',
+                binding_reason: reason,
+                idempotency_key: 'batch-binding-key',
+            }),
+        } satisfies Partial<CliExit>);
+        const cliError = requireCliExit(error);
+        expect(cliError.nextSteps.map(({ action }) => action)).toContain('replay_request');
+        expect(cliError.nextSteps.map(({ action }) => action)).not.toContain('retry_failed_items');
+        expect(io.stdout.join('')).toBe('');
+    });
+
+    it('suppresses merge subset recovery when a returned source identifier was not in the request', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({
+                mergedCount: 1,
+                results: [
+                    { companyId: '101', success: true },
+                    { companyId: '999', success: false },
+                ],
+            }),
+        );
+
+        let error: unknown;
+        try {
+            await command.parseAsync([
+                'node',
+                'modem',
+                'companies',
+                'merge',
+                '--input',
+                '{"targetCompanyId":"100","sourceCompanyIds":["101","102"]}',
+                '--idempotency-key',
+                'merge-binding-key',
+            ]);
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
+            safeDetails: expect.objectContaining({
+                request_outcome: 'applied',
+                batch_item_outcome: 'indeterminate',
+                binding_reason: 'merge_result_identifier_mismatch',
+            }),
+        } satisfies Partial<CliExit>);
+        expect(requireCliExit(error).nextSteps.map(({ action }) => action)).not.toContain('retry_failed_items');
+    });
+
+    it('rejects inherited description field names instead of projecting prototype properties', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'describe', 'topics', 'update', '--fields', 'constructor']),
+        ).rejects.toMatchObject({ code: 'CLI_DESCRIBE_FIELD_UNKNOWN', exitCode: 3 } satisfies Partial<CliExit>);
+        expect(io.stdout.join('')).toBe('');
+    });
+
     it('keeps the generated command catalog complete against the bundled OpenAPI artifact', async () => {
         const io = createTestCliIo();
         const command = createAgentTestCommand(io, async () => new Response());
         await command.parseAsync(['node', 'modem', 'commands']);
 
-        const discovery = JSON.parse(io.stdout.join('')) as { commands: { command: string }[] };
+        const discovery = parseTestJson(io.stdout.join(''), z.object({ commands: z.array(z.object({ command: z.string() })) }));
         const catalog = discovery.commands;
         expect(catalog.map(({ command: commandName }) => commandName)).toEqual([
             'channels list',
