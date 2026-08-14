@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { assertTextWithinReadLimit } from './bounded-text-input.ts';
 import type { CliCommandResult, CliIo } from './cli-io.ts';
 
 /** `HOME` shared by tests that need a stored credential to already exist on disk. */
@@ -86,14 +87,14 @@ export function createTestCliIo(
             if (secret === undefined) throw new Error(`Test secret prompt has no queued answer: ${prompt}`);
             return secret;
         },
-        readFile: async (filePath) => {
+        readFile: async (filePath, readOptions) => {
             const contents = files.get(normalizeTestPath(filePath, currentDirectory));
             if (contents === undefined) throw new Error(`Test file missing: ${filePath}`);
-            return contents;
+            return assertTextWithinReadLimit(contents, readOptions);
         },
-        readStdin: async () => {
+        readStdin: async (readOptions) => {
             stdinReads.count += 1;
-            return options.stdin ?? '';
+            return assertTextWithinReadLimit(options.stdin ?? '', readOptions);
         },
         removeFile: async (filePath) => {
             files.delete(normalizeTestPath(filePath, currentDirectory));

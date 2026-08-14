@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { MAX_REQUEST_INPUT_BYTES } from './bounded-text-input.ts';
 import { createProcessCliIo } from './cli-output.ts';
 import { calculateRecoveryInputSha256, RECOVERY_ARTIFACT_RETENTION_MS } from './recovery-input.ts';
 import { resolveApiRequestBody } from './request-body.ts';
@@ -13,6 +14,17 @@ describe('resolveApiRequestBody', () => {
         await expect(resolveApiRequestBody('{"literal":true}', 'POST', new Headers(), io)).resolves.toBe('{"literal":true}');
         await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io)).resolves.toBe('{ "file": true }\n');
         await expect(resolveApiRequestBody('-', 'POST', new Headers(), io)).resolves.toBe('{"stdin":true}\n');
+    });
+
+    it('accepts exact-limit raw stdin and rejects the next byte', async () => {
+        const exactBody = 'a'.repeat(MAX_REQUEST_INPUT_BYTES);
+        const headers = new Headers({ 'Content-Type': 'text/plain' });
+
+        await expect(resolveApiRequestBody('-', 'POST', headers, createTestCliIo({ stdin: exactBody }))).resolves.toBe(exactBody);
+        await expect(resolveApiRequestBody('-', 'POST', headers, createTestCliIo({ stdin: `${exactBody}a` }))).rejects.toMatchObject({
+            code: 'CLI_REQUEST_INPUT_TOO_LARGE',
+            exitCode: 3,
+        });
     });
 
     it('sets JSON content type only for validated implicit JSON', async () => {
@@ -29,9 +41,7 @@ describe('resolveApiRequestBody', () => {
         const io = createTestCliIo({ files: { 'body.json': '{"reviewed":true}' } });
         const expectedSha256 = calculateRecoveryInputSha256('{"reviewed":true}');
 
-        await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io, expectedSha256)).resolves.toBe(
-            '{"reviewed":true}',
-        );
+        await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io, expectedSha256)).resolves.toBe('{"reviewed":true}');
         io.files.set('/workspace/body.json', '{"changed":true}');
         await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io, expectedSha256)).rejects.toMatchObject({
             code: 'CLI_RECOVERY_INPUT_CHANGED',
@@ -51,11 +61,38 @@ describe('resolveApiRequestBody', () => {
             await utimes(artifactPath, expiredAt, expiredAt);
 
             await expect(
-                resolveApiRequestBody(`@${artifactPath}`, 'POST', new Headers(), createProcessCliIo(() => undefined)),
+                resolveApiRequestBody(
+                    `@${artifactPath}`,
+                    'POST',
+                    new Headers(),
+                    createProcessCliIo(() => undefined),
+                ),
             ).rejects.toMatchObject({ code: 'CLI_RECOVERY_ARTIFACT_EXPIRED', exitCode: 3 });
         } finally {
             if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
             else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('preserves real process-IO refusals for unsuitable body files', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-body-file-'));
+        const targetPath = path.join(root, 'target.json');
+        const linkPath = path.join(root, 'link.json');
+        const io = createProcessCliIo(() => undefined);
+        try {
+            await writeFile(targetPath, '{}');
+            await symlink(targetPath, linkPath);
+
+            await expect(resolveApiRequestBody(`@${linkPath}`, 'POST', new Headers(), io)).rejects.toMatchObject({
+                code: 'CLI_REQUEST_INPUT_SYMLINK_REJECTED',
+                exitCode: 3,
+            });
+            await expect(resolveApiRequestBody(`@${root}`, 'POST', new Headers(), io)).rejects.toMatchObject({
+                code: 'CLI_REQUEST_INPUT_NOT_REGULAR_FILE',
+                exitCode: 3,
+            });
+        } finally {
             await rm(root, { recursive: true, force: true });
         }
     });

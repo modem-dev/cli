@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CliExit } from './cli-errors.ts';
-import { createProcessCliIo, directoryLinkType, writeCliFailure, writeSuccessfulCliResponse } from './cli-output.ts';
+import { createCommanderOutput, createProcessCliIo, directoryLinkType, writeCliFailure, writeSuccessfulCliResponse } from './cli-output.ts';
 import { createTestCliIo } from './test-cli-io.ts';
 
 describe('CLI output', () => {
@@ -142,6 +142,22 @@ describe('CLI output', () => {
         });
     });
 
+    it('sanitizes JSONL failures only for a stderr TTY and preserves the U+009B value', () => {
+        const error = new CliExit('later page failed: \u009B', 1, { code: 'CLI_PAGE_FAILED' });
+        const ttyIo = createTestCliIo({ stderrIsTTY: true });
+        writeCliFailure(ttyIo, error, 'jsonl');
+        const ttyLine = ttyIo.stderr.join('');
+        expect(ttyLine).not.toContain('\u009B');
+        expect(ttyLine).toContain('\\u009b');
+        expect(JSON.parse(ttyLine)).toMatchObject({ error: { message: 'later page failed: \u009B' } });
+
+        const pipedIo = createTestCliIo();
+        writeCliFailure(pipedIo, error, 'jsonl');
+        const pipedLine = pipedIo.stderr.join('');
+        expect(pipedLine).toContain('\u009B');
+        expect(JSON.parse(pipedLine)).toMatchObject({ error: { message: 'later page failed: \u009B' } });
+    });
+
     it('does not append a second failure envelope after a partial result payload was already written', () => {
         const io = createTestCliIo();
         io.writeStdout('{"results":[{"success":false}]}');
@@ -188,6 +204,28 @@ describe('CLI output', () => {
         const pipedIo = createTestCliIo();
         writeSuccessfulCliResponse(pipedIo, response, 'json');
         expect(pipedIo.stderr.join('')).not.toContain('\u001B[');
+    });
+
+    it('makes hostile Commander diagnostics inert only on an interactive terminal', () => {
+        const hostileDiagnostic = 'unknown command "bad\u001B]52;c;Y2xpcGJvYXJk\u0007\r\b\u009B"\n';
+        const ttyIo = createTestCliIo({ stderrIsTTY: true });
+        const ttyOutput = createCommanderOutput(ttyIo);
+        if (ttyOutput.outputError === undefined || ttyOutput.writeErr === undefined) throw new Error('Commander output hooks are required');
+        ttyOutput.outputError(hostileDiagnostic, ttyOutput.writeErr);
+        expect(ttyIo.stderr.join('')).not.toContain('\u001B');
+        expect(ttyIo.stderr.join('')).not.toContain('\r');
+        expect(ttyIo.stderr.join('')).not.toContain('\b');
+        expect(ttyIo.stderr.join('')).not.toContain('\u009B');
+        expect(ttyIo.stderr.join('')).toContain('\\u001b]52');
+        expect(ttyIo.stderr.join('')).toContain('\\u000d\\u0008\\u009b');
+
+        const pipedIo = createTestCliIo();
+        const pipedOutput = createCommanderOutput(pipedIo);
+        if (pipedOutput.outputError === undefined || pipedOutput.writeErr === undefined) {
+            throw new Error('Commander output hooks are required');
+        }
+        pipedOutput.outputError(hostileDiagnostic, pipedOutput.writeErr);
+        expect(pipedIo.stderr.join('')).toBe(hostileDiagnostic);
     });
 });
 
