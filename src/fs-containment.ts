@@ -26,10 +26,7 @@ export interface FsAncestorContainmentOptions {
  * a symlink between this walk and the subsequent mkdir/open/link. Portable hardening cannot close
  * that race without platform-specific `openat2`-style resolution; document and accept it.
  */
-export async function assertNoSymlinkOrJunctionAncestors(
-    targetPath: string,
-    options: FsAncestorContainmentOptions,
-): Promise<void> {
+export async function assertNoSymlinkOrJunctionAncestors(targetPath: string, options: FsAncestorContainmentOptions): Promise<void> {
     const boundary = path.resolve(options.boundaryDirectory);
     let current = path.resolve(path.dirname(targetPath));
 
@@ -50,10 +47,10 @@ export async function assertNoSymlinkOrJunctionAncestors(
                     safeDetails: { path: targetPath, ancestor: current, boundary },
                 });
             }
-        } catch (error) {
-            if (error instanceof CliExit) throw error;
+        } catch (cause) {
+            if (cause instanceof CliExit) throw cause;
             // Missing parents are created later as real directories; only existing ancestors can sneak a link in.
-            if (!isNodeErrorCode(error, 'ENOENT')) throw error;
+            if (!isNodeErrorCode(cause, 'ENOENT')) throw cause;
         }
 
         if (current === boundary) return;
@@ -78,8 +75,8 @@ export async function pathsResolveToSameRealIdentity(candidatePath: string, expe
 }
 
 /** Narrows filesystem failures by their stable Node error code without importing the output layer. */
-function isNodeErrorCode(error: unknown, code: string): error is NodeJS.ErrnoException {
-    return error instanceof Error && 'code' in error && error.code === code;
+function isNodeErrorCode(cause: unknown, code: string): cause is NodeJS.ErrnoException {
+    return cause instanceof Error && 'code' in cause && cause.code === code;
 }
 
 /** True when `candidate` is `boundary` or a path beneath it (lexical, after resolve). */

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
+import { z } from 'zod';
 import type { CliCommandDependencies } from './cli-dependencies.ts';
 import { CliExit } from './cli-errors.ts';
 import type { CliPathState } from './cli-io.ts';
@@ -9,14 +10,16 @@ import { assertNoSymlinkOrJunctionAncestors, pathsResolveToSameRealIdentity } fr
 
 const MODEM_CLI_SKILL_PATH = path.resolve(import.meta.dirname, '../skills/modem-cli');
 type SkillInstallScope = 'project' | 'user';
+const skillHosts = ['agents', 'claude', 'codex', 'cursor', 'gemini'] as const;
+type SkillHost = (typeof skillHosts)[number];
+const skillHostSchema = z.enum(skillHosts);
 const skillHostDirectoryNames = {
     agents: '.agents',
     claude: '.claude',
     codex: '.codex',
     cursor: '.cursor',
     gemini: '.gemini',
-} as const;
-type SkillHost = keyof typeof skillHostDirectoryNames;
+} satisfies Readonly<Record<SkillHost, string>>;
 const DEFAULT_SKILL_HOST: SkillHost = 'agents';
 
 interface SkillStatusOptions {
@@ -54,7 +57,7 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
         .description('Link the bundled skill into a standard agent skill directory')
         .requiredOption('--scope <scope>', 'project or user', parseSkillScope)
         .option('--host <host>', 'agents, claude, codex, cursor, or gemini', parseSkillHost, DEFAULT_SKILL_HOST)
-        .requiredOption('--link', 'install a link so CLI upgrades update the skill; re-run to repair a stale link')
+        .requiredOption('--link', 'install a link so CLI upgrades update the skill; stale links require manual removal')
         .action(async (options: SkillInstallOptions) => {
             await installBundledSkill(options, dependencies);
         });
@@ -64,7 +67,7 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
 async function createSkillStatusReport(dependencies: CliCommandDependencies) {
     const hosts = Object.fromEntries(
         await Promise.all(
-            (Object.keys(skillHostDirectoryNames) as SkillHost[]).map(async (host) => [
+            skillHosts.map(async (host) => [
                 host,
                 {
                     project: await inspectSkillInstallation('project', host, dependencies),
@@ -87,15 +90,11 @@ async function createSkillStatusReport(dependencies: CliCommandDependencies) {
 }
 
 /**
- * Creates an idempotent canonical symlink, repoints a link left behind by an earlier install, and
- * refuses to replace anything that is not a link.
+ * Creates an idempotent canonical symlink and refuses to replace an existing path.
  *
- * The stale case is the ordinary consequence of an upgrade rather than an edge case: the canonical
- * path lives inside the installed package, so a version-scoped install directory (`.../@modem/cli`
- * under a new version, an npx cache entry, a moved global prefix) leaves the previous link pointing
- * at a directory that no longer exists. Refusing to repair it would leave the agent reading an
- * obsolete or broken skill with no supported command to fix it, contradicting `--link`'s promise
- * that upgrades keep the skill current.
+ * A stale link cannot be captured and replaced atomically across POSIX symlinks and Windows
+ * junctions. Automatic repair therefore refuses the path so a concurrent non-link substitution is
+ * never unlinked.
  */
 async function installBundledSkill(options: SkillInstallOptions, dependencies: CliCommandDependencies): Promise<void> {
     const installPath = resolveSkillInstallPath(options.scope, dependencies, options.host);
@@ -116,16 +115,23 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         });
     }
 
-    if (status === 'missing' || status === 'stale_link') {
-        // Refuse linked parents before mkdir or destructive stale-link removal; final-leaf no-follow
-        // stays with the IO layer that creates/removes the install link itself.
+    if (status === 'stale_link') {
+        throw new CliExit(`Stale skill link was not repaired automatically: ${installPath}`, 3, {
+            code: 'CLI_SKILL_STALE_LINK_REPAIR_REFUSED',
+            safeDetails: { path: installPath, status, previous_target: state.kind === 'symlink' ? state.target : undefined },
+            nextSteps: [{ action: 'inspect_skill_status', argv: ['modem', 'skill', 'status', '--json'] }],
+        });
+    }
+
+    if (status === 'missing') {
+        // Refuse linked parents before mkdir; final-leaf no-follow stays with the IO layer that creates
+        // the install link itself.
         if (isProcessBackedCliIo(dependencies.io)) {
             await assertNoSymlinkOrJunctionAncestors(installPath, {
                 boundaryDirectory: skillInstallContainmentBoundary(options.scope, dependencies),
             });
         }
         try {
-            if (status === 'stale_link') await dependencies.io.removeDirectoryLink(installPath);
             await dependencies.io.mkdir(path.dirname(installPath));
             await dependencies.io.symlinkDirectory(MODEM_CLI_SKILL_PATH, installPath);
         } catch (cause) {
@@ -136,20 +142,16 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
             });
         }
     }
-    writeDiscoveryPayload(
-        dependencies.io,
-        {
-            ok: true,
-            installed: status !== 'linked',
-            repaired: status === 'stale_link',
-            status: 'linked',
-            host: options.host,
-            path: installPath,
-            canonical_path: MODEM_CLI_SKILL_PATH,
-            ...(status === 'stale_link' && state.kind === 'symlink' ? { previous_target: state.target } : {}),
-        },
-        true,
-    );
+    const payload = {
+        ok: true,
+        installed: status !== 'linked',
+        repaired: false,
+        status: 'linked',
+        host: options.host,
+        path: installPath,
+        canonical_path: MODEM_CLI_SKILL_PATH,
+    };
+    writeDiscoveryPayload(dependencies.io, payload, true);
 }
 
 /** Inspects one host's scope target without following unrelated symlinks. */
@@ -215,6 +217,7 @@ function parseSkillScope(value: string): SkillInstallScope {
 
 /** Validates common agent hosts that discover filesystem-installed skills. */
 function parseSkillHost(value: string): SkillHost {
-    if (value in skillHostDirectoryNames) return value as SkillHost;
+    const result = skillHostSchema.safeParse(value);
+    if (result.success) return result.data;
     throw new InvalidArgumentError('host must be agents, claude, codex, cursor, or gemini');
 }

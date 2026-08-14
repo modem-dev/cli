@@ -2,9 +2,9 @@ import { createHash } from 'node:crypto';
 import { constants, mkdir, open, readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { CliExit } from './cli-errors.ts';
-import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
 import type { CliIo } from './cli-io.ts';
 import { isNodeErrorCode, isProcessBackedCliIo, resolveModemCacheDirectory } from './command-output.ts';
+import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
 
 /** Replay artifacts expire after one day and are removed opportunistically by later CLI runs. */
 export const RECOVERY_ARTIFACT_RETENTION_MS = 24 * 60 * 60 * 1_000;
@@ -16,6 +16,8 @@ export interface RecoveryInputReference {
     readonly storage: 'digest-bound-source' | 'secure-artifact';
     readonly expires_at?: string;
 }
+
+const cleanupReferencesByRecoveryInput = new WeakMap<RecoveryInputReference, readonly RecoveryInputReference[]>();
 
 /** Computes the digest used to bind reviewed input bytes to later execution. */
 export function calculateRecoveryInputSha256(contents: string): string {
@@ -44,31 +46,65 @@ export async function createRecoveryInputReference(
     io: CliIo,
     originalSource: string,
     resolvedContents: string,
+    options: { readonly cleanupReferences?: readonly RecoveryInputReference[] } = {},
 ): Promise<RecoveryInputReference> {
     const sha256 = calculateRecoveryInputSha256(resolvedContents);
     if (originalSource.startsWith('@') && originalSource.length > 1) {
-        return {
+        const reference: RecoveryInputReference = {
             argument: `@${path.resolve(io.cwd(), originalSource.slice(1))}`,
             sha256,
             storage: 'digest-bound-source',
         };
+        registerRecoveryCleanupReferences(reference, options.cleanupReferences);
+        return reference;
     }
 
     const replayDirectory = path.join(resolveModemCacheDirectory(io), 'replay');
     const artifactPath = path.join(replayDirectory, `${sha256}.json`);
     await writeSecureReplayArtifact(io, replayDirectory, artifactPath, resolvedContents);
-    return {
+    const reference: RecoveryInputReference = {
         argument: `@${artifactPath}`,
         sha256,
         storage: 'secure-artifact',
         expires_at: new Date(Date.now() + RECOVERY_ARTIFACT_RETENTION_MS).toISOString(),
     };
+    registerRecoveryCleanupReferences(reference, options.cleanupReferences);
+    return reference;
 }
 
-/** Removes a secure recovery artifact after the mutation and its output both complete successfully. */
+/** Removes a secure recovery artifact and any private sidecars after successful mutation output. */
 export async function removeRecoveryInputReference(io: CliIo, reference: RecoveryInputReference): Promise<void> {
-    if (reference.storage !== 'secure-artifact') return;
-    await io.removeFile(reference.argument.slice(1));
+    const cleanupFailures: unknown[] = [];
+    const visitedReferences = new Set<RecoveryInputReference>();
+
+    async function removeReference(currentReference: RecoveryInputReference): Promise<void> {
+        if (visitedReferences.has(currentReference)) return;
+        visitedReferences.add(currentReference);
+
+        if (currentReference.storage === 'secure-artifact') {
+            try {
+                await io.removeFile(currentReference.argument.slice(1));
+            } catch (cause) {
+                if (!isNodeErrorCode(cause, 'ENOENT')) cleanupFailures.push(cause);
+            }
+        }
+        for (const cleanupReference of cleanupReferencesByRecoveryInput.get(currentReference) ?? []) {
+            await removeReference(cleanupReference);
+        }
+    }
+
+    await removeReference(reference);
+    if (cleanupFailures.length > 0) throw cleanupFailures[0];
+}
+
+/** Associates private sidecars with an in-process recovery reference without exposing them in JSON output. */
+function registerRecoveryCleanupReferences(
+    reference: RecoveryInputReference,
+    cleanupReferences: readonly RecoveryInputReference[] | undefined,
+): void {
+    if (cleanupReferences !== undefined && cleanupReferences.length > 0) {
+        cleanupReferencesByRecoveryInput.set(reference, [...cleanupReferences]);
+    }
 }
 
 /** Refuses a stale process-backed replay artifact before reading its secret bytes. */
@@ -98,12 +134,7 @@ export async function assertRecoveryArtifactFresh(io: CliIo, sourcePath: string)
 }
 
 /** Writes exact replay bytes without following or replacing the final path. */
-async function writeSecureReplayArtifact(
-    io: CliIo,
-    replayDirectory: string,
-    artifactPath: string,
-    contents: string,
-): Promise<void> {
+async function writeSecureReplayArtifact(io: CliIo, replayDirectory: string, artifactPath: string, contents: string): Promise<void> {
     if (!isProcessBackedCliIo(io)) {
         await io.mkdir(replayDirectory, { mode: 0o700 });
         const state = await io.inspectPath(artifactPath);
@@ -123,7 +154,7 @@ async function writeSecureReplayArtifact(
     }
 
     await assertNoSymlinkOrJunctionAncestors(artifactPath, {
-        boundaryDirectory: resolveRecoveryContainmentBoundary(io, artifactPath),
+        boundaryDirectory: resolveRecoveryContainmentBoundary(io),
     });
     await mkdir(replayDirectory, { recursive: true, mode: 0o700 });
     await removeExpiredReplayArtifacts(replayDirectory);
@@ -157,7 +188,7 @@ async function writeSecureReplayArtifact(
 }
 
 /** Chooses the cache subtree whose ancestors must remain ordinary directories. */
-function resolveRecoveryContainmentBoundary(io: CliIo, artifactPath: string): string {
+function resolveRecoveryContainmentBoundary(io: CliIo): string {
     const xdgCacheHome = io.env.XDG_CACHE_HOME?.trim();
     if (xdgCacheHome) return path.resolve(xdgCacheHome);
     const home = io.env.HOME?.trim();
