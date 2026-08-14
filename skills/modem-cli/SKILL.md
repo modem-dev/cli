@@ -13,7 +13,7 @@ schemas bundled with the installed CLI version are authoritative, while this fil
 1. Run `modem --version` before debugging local configuration.
 2. Run `modem commands [resource]` to discover stable command names and inspect the returned OpenAPI provenance and capability metadata. Do not guess endpoint paths when a resource command exists.
 3. Run `modem describe <resource> [action] --input-only` before constructing unfamiliar input. Omit `--input-only` when output schema details are also needed; use `--compact` for names and capabilities only.
-4. Supply one JSON object through `--input '<json>'`, `--input @file.json`, or `--input -`. Prefer `@file` for large or sensitive payloads.
+4. Supply one JSON object through `--input '<json>'`, `--input @file.json`, or `--input -`. Prefer `@file` for large or sensitive payloads. Stdin and file input are capped at 16 MiB; file input must be a regular file, not a link, directory, pipe, device, or socket.
 5. For mutations, run the same command with `--dry-run --format json` first. For a supported single-resource PATCH, use `--plan` when current server state and a before/requested diff are needed; planning verifies the active organization, performs a GET, and sends no mutation. Plans explicitly report `concurrency_protection: "unavailable"` because the API does not yet expose atomic revision preconditions. Reuse the returned `next_steps[].argv` array; it references digest-bound private input instead of embedding resolved payloads. An ambiguous failure returns the same input reference, organization ID, and idempotency key.
 6. Treat nonzero exits as structured protocol results when `--format json` or `--json` is present. A batch can return HTTP 200 but exit nonzero when individual rows failed; inspect `batch_summary` and retry only the returned failed-item argv.
 7. Follow `next_steps[].argv` as an argument array, never by joining it into a shell string.
@@ -27,9 +27,9 @@ schemas bundled with the installed CLI version are authoritative, while this fil
 - Add `--include-url --org <slug>` to `topics list` or `topics get` when each result needs its production dashboard URL. `MODEM_ORG_SLUG` can supply the slug; links are always pinned to `https://app.modem.dev`.
 - History endpoints expose `truncated`, returned count, and total count when their non-paginated server limit hides records; follow the limit-50 retry argv when present, and do not assume continuation beyond the API maximum.
 - Use `--output-file <new-path>` for large results. Existing paths and detectable symlink/junction ancestors are refused; the final file is mode `0600` and never replaced or followed. Portable Node still has a documented concurrent same-user ancestor-rename race.
-- One response is capped at 16 MiB in memory and `--all` at 64 MiB across pages, with 30-second header and idle-body deadlines. Successful raw `GET`/`HEAD` output streams directly to `--output-file`, so large exports do not consume the in-memory budget.
-- Large JSON responses automatically move to the Modem cache artifact directory instead of flooding agent context. Receipts include a SHA-256 and bounded `modem artifact read` recovery argv; execute its continuation argv until `chunk.complete` is true.
-- Raw `modem api` does not accept JSONL because it cannot infer a response envelope safely. Prefer a generated list command for item streaming. Raw dry-run/retry argv points to a mode-`0600`, digest-bound request manifest; never replace that reference with payload text in logs or prompts.
+- One response is capped at 16 MiB in memory and `--all` at 64 MiB across pages, with 30-second header/idle-body deadlines and a five-minute total body deadline. Numeric `Retry-After` metadata is retained, but executable `sleep` guidance is emitted only through five minutes. Successful raw `GET`/`HEAD` output streams directly to `--output-file` up to 1 GiB, so large exports do not consume the in-memory budget or grow without a hard limit.
+- Large JSON responses automatically move to the Modem cache artifact directory instead of flooding agent context. Receipts include a SHA-256 and bounded `modem artifact read` recovery argv; execute its continuation argv until `chunk.complete` is true. Raw artifact chunks use base64 with `encoding: "base64"`; JSON and JSONL chunks use UTF-8.
+- Raw `modem api` does not accept JSONL because it cannot infer a response envelope safely. Prefer a generated list command for item streaming. Schema-less raw dry runs show request bodies only as byte count, media type, and SHA-256; dry-run/retry argv points to a mode-`0600`, digest-bound request manifest whose body is stored in a separately bounded private sidecar, so never replace those references with payload text in logs or prompts. Live raw requests fail before endpoint transport when reflected-response secret coverage would exceed its safety bounds or a sensitive named value is too short for safe substring redaction.
 
 ## Authentication and safety
 
@@ -38,7 +38,7 @@ schemas bundled with the installed CLI version are authoritative, while this fil
 - The only credential source is `~/.modem/credentials.json`, with exact JSON `{ "api_key": "modem_..." }`, directory mode `0700`, and file mode `0600`.
 - Agents and CI cannot use interactive login. Automation must securely provision that exact credential file under `HOME`, then run `modem whoami --json` to verify the active credential before work starts. On `CLI_AUTH_REQUIRED` or a 401, surface the missing credential to the operator; do not guess or solicit it through the agent session.
 - Generated and raw mutations verify `GET /v1/whoami` automatically. Their recovery argv carries `--expected-org-id` and refuses another active organization. Local dry runs stay offline and therefore report tenant binding as unavailable until execution.
-- Mutations receive automatic idempotency keys. Execute the returned argv after an ambiguous result; it preserves the private input reference and exact key. A post-send output failure reports an `applied` outcome rather than inviting a fresh-key duplicate. Replaying a successful key can return an older cached response, so `GET` the resource when current state matters.
+- Mutations receive automatic idempotency keys. Execute the returned argv after an ambiguous result; it preserves the private input reference and exact key. A post-send output failure reports an `applied` outcome rather than inviting a fresh-key duplicate. When a raw mutation explicitly uses `--no-idempotency`, failures provide no executable retry or replay action. Replaying a successful key can return an older cached response, so `GET` the resource when current state matters.
 - Valid JSON errors are decoded before redaction. Opaque or malformed error bodies are omitted and represented by metadata plus SHA-256; do not ask the CLI to echo them into agent context.
 - Use `modem api METHOD path` only as an escape hatch for a public endpoint that has not reached the generated resource catalog, and run it with `--dry-run` before raw mutations.
 
@@ -54,7 +54,7 @@ schemas bundled with the installed CLI version are authoritative, while this fil
 
 Use `modem skill install --scope project --host <agents|claude|codex|cursor|gemini> --link` to install the bundled skill into the current agent host. `modem skill status --json` reports the portable `.agents` targets.
 
-Re-run the same install after a CLI upgrade moves the package: a link left pointing at the previous install is repointed and reported as `"repaired": true`. Anything that is not a link is refused rather than replaced.
+After a CLI upgrade moves the package, remove any stale link yourself and run the install again. The CLI refuses to replace stale links or non-link content because a portable check-then-unlink repair can delete a concurrently substituted file.
 
 ## Reference
 

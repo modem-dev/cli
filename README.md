@@ -53,15 +53,17 @@ modem topics list --input '{"search":"billing","priorities":["high"]}'
 modem topics update <topic-id> --input '{"priority":"high"}'
 ```
 
+Request input from stdin or `@file` is capped at 16 MiB. File input must name a regular file; links, directories, pipes, devices, and sockets are refused.
+
 Send a lower-level authenticated request when a generated command is not suitable:
 
 ```bash
 modem api GET /topics --query limit=10
 ```
 
-Use `--json` or `--format pretty` when output must be machine-readable. Mutation dry runs keep resolved payloads out of stdout recovery argv by using mode-`0600`, SHA-256-bound replay artifacts. Generated and raw mutations also bind retries to the organization returned by `GET /v1/whoami`; server-side revision preconditions are deferred, so `--plan` reports `concurrency_protection: "unavailable"`.
+Use `--json` or `--format pretty` when output must be machine-readable. Raw API dry runs represent schema-less request bodies only by byte count, media type, and SHA-256; exact bytes stay in mode-`0600`, digest-bound replay artifacts. Generated and raw mutations also bind retries to the organization returned by `GET /v1/whoami`; server-side revision preconditions are deferred, so `--plan` reports `concurrency_protection: "unavailable"`.
 
-Responses are capped at 16 MiB in memory and `--all` at 64 MiB across pages. Use `--output-file <new-path>` for large raw `GET`/`HEAD` exports; the CLI streams the response to a reserved mode-`0600` file and returns a digest receipt. Run `modem --help` for the complete command list.
+Responses are capped at 16 MiB in memory and `--all` at 64 MiB across pages, with 30-second header/body-idle deadlines and a five-minute total body deadline. Numeric `Retry-After` metadata is retained, but executable `sleep` guidance is emitted only for delays of at most five minutes. Use `--output-file <new-path>` for raw `GET`/`HEAD` exports up to 1 GiB; the CLI streams the response to a reserved mode-`0600` file and returns a digest receipt. Run `modem --help` for the complete command list.
 
 ## Install the bundled agent skill
 

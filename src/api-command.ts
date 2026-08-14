@@ -6,14 +6,8 @@ import { registerArtifactCommand } from './artifact-command.ts';
 import { registerAuthCommands } from './auth-command.ts';
 import { MODEM_PRODUCTION_API_URL, resolveCliCredential } from './cli-config.ts';
 import type { CliCommandDependencies } from './cli-dependencies.ts';
-import { CliExit } from './cli-errors.ts';
-import {
-    applyJsonFormatAlias,
-    createCommanderOutput,
-    parseCliOutputFormat,
-    writeJsonPayload,
-    type CliOutputFormat,
-} from './cli-output.ts';
+import { CliExit, type CliNextStep } from './cli-errors.ts';
+import { applyJsonFormatAlias, createCommanderOutput, parseCliOutputFormat, writeJsonPayload, type CliOutputFormat } from './cli-output.ts';
 import { assertCommandOutputWritable, reserveRawCommandOutput, writeBoundedCommandPayload } from './command-output.ts';
 import { classifyApiResponse, MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES, sendApiRequest, type CliHttpResponse } from './http-transport.ts';
 import { applyApiIdempotencyKey } from './idempotency-key.ts';
@@ -24,7 +18,7 @@ import { removeRecoveryInputReference, type RecoveryInputReference } from './rec
 import { resolveApiRequestBody } from './request-body.ts';
 import { createApiRequestHeaders } from './request-headers.ts';
 import { resolveApiRequestUrl } from './request-url.ts';
-import { summarizeOpaqueBody } from './secret-redaction.ts';
+import { parseDecodedJsonText, summarizeOpaqueBody, type DecodedJsonValue, type OpaqueBodySummary } from './secret-redaction.ts';
 import { registerSkillCommand } from './skill-command.ts';
 
 const methodSchema = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -58,6 +52,64 @@ interface ResolvedRawApiExecution {
     readonly idempotencyKey?: string;
     readonly expectedOrgId?: string;
     readonly idempotency: boolean;
+}
+
+type SafeDryRunBody = OpaqueBodySummary | undefined;
+
+/** Maximum request-derived values added to exact response redaction for one raw request. */
+const MAX_REQUEST_DERIVED_SECRET_COUNT = 128;
+
+/** Maximum total UTF-8 bytes of request-derived values added to response redaction. */
+const MAX_REQUEST_DERIVED_SECRET_BYTES = 32 * 1024;
+
+/** Maximum decoded JSON nodes inspected while collecting request-derived response secrets. */
+const MAX_REQUEST_SECRET_VISITED_NODES = 10_000;
+
+/** Shortest sensitive named value that can be safely replaced as a response substring. */
+const MIN_SAFE_RESPONSE_SECRET_CHARACTERS = 8;
+
+/** Shortest ordinary value considered distinctive enough for reflected-response redaction. */
+const MIN_ORDINARY_RESPONSE_SECRET_CHARACTERS = 12;
+
+/** Minimum Shannon entropy per character required before an ordinary value is treated as secret-like. */
+const MIN_ORDINARY_RESPONSE_SECRET_ENTROPY_BITS = 3;
+
+/** Maximum prefix length inspected while classifying ordinary candidate entropy. */
+const MAX_RESPONSE_SECRET_ENTROPY_SAMPLE_CHARACTERS = 256;
+
+/** Maximum percent-decoding passes used to recover a response-reflected path segment. */
+const MAX_RESPONSE_SECRET_PATH_DECODING_PASSES = 8;
+
+/** Whitespace-delimited opaque body values retained with their internal punctuation intact. */
+const OPAQUE_REQUEST_BODY_WHITESPACE_TOKEN_PATTERN = /\S+/gu;
+
+/** Structural separators used to recover opaque body values without surrounding syntax. */
+const OPAQUE_REQUEST_BODY_STRUCTURAL_TOKEN_PATTERN = /[^\s&=,;:"'{}()[\]<>]+/gu;
+
+type LiveResponseSecretSource = 'body' | 'form' | 'header' | 'opaque-body' | 'path' | 'query';
+
+type DerivedResponseSecretSource = Exclude<LiveResponseSecretSource, 'header'>;
+
+type RetainDerivedResponseSecret = (value: string, source: DerivedResponseSecretSource, sensitiveName: boolean) => void;
+
+interface ApiDryRunRequestPayload {
+    method: string;
+    url: string;
+    headers: Readonly<Record<string, string>>;
+    body?: SafeDryRunBody;
+}
+
+interface ApiDryRunPayload {
+    readonly ok: true;
+    readonly dry_run: true;
+    readonly sent: false;
+    readonly metadata: {
+        readonly cli_version: string;
+        readonly command_spec_version: string;
+    };
+    readonly request: ApiDryRunRequestPayload;
+    recovery_input?: RecoveryInputReference;
+    next_steps?: readonly CliNextStep[];
 }
 
 /** Builds the Modem command tree without parsing process arguments or catching failures. */
@@ -126,42 +178,31 @@ Examples:
             await assertCommandOutputWritable(dependencies.io, options.outputFile);
             const credential = await resolveCliCredential(dependencies.io);
             const isMutation = isMutationMethod(execution.method);
-            let expectedOrganizationId = execution.expectedOrgId;
-            if (isMutation) {
-                const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential);
-                assertExpectedOrganizationId(expectedOrganizationId, identity.organization.id);
-                expectedOrganizationId = identity.organization.id;
-            }
             const requestUrl = resolveApiRequestUrl(new URL(MODEM_PRODUCTION_API_URL), execution.path, execution.query);
             const headers = createApiRequestHeaders(execution.header, credential);
             const body =
                 execution.bodyFromManifest === undefined
                     ? await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256)
                     : execution.bodyFromManifest;
-            applyApiIdempotencyKey(
-                headers,
-                execution.method,
-                execution.idempotencyKey ?? options.idempotencyKey,
-                execution.idempotency,
-            );
+            applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
+            const responseSecrets = collectLiveResponseSecrets(headers, credential.reveal(), requestUrl, body);
+            let expectedOrganizationId = execution.expectedOrgId;
+            if (isMutation) {
+                const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential);
+                assertExpectedOrganizationId(expectedOrganizationId, identity.organization.id);
+                expectedOrganizationId = identity.organization.id;
+            }
             const idempotencyKey = headers.get('Idempotency-Key') ?? undefined;
-            const recoveryReference = isMutation
-                ? await createRawApiRecoveryManifest(
-                      dependencies.io,
-                      createRawApiRecoveryState(execution, body, idempotencyKey),
-                  )
-                : undefined;
+            const recoveryReference =
+                isMutation && idempotencyKey !== undefined
+                    ? await createRawApiRecoveryManifest(dependencies.io, createRawApiRecoveryState(execution, body, idempotencyKey))
+                    : undefined;
             const retryStep =
                 recoveryReference === undefined
                     ? undefined
                     : {
                           action: 'retry_request',
-                          argv: createRawApiReplayArgv(
-                              execution.method,
-                              recoveryReference,
-                              options.outputFile,
-                              expectedOrganizationId,
-                          ),
+                          argv: createRawApiReplayArgv(execution.method, recoveryReference, options.outputFile, expectedOrganizationId),
                       };
             const appliedReplayStep =
                 recoveryReference === undefined
@@ -173,34 +214,38 @@ Examples:
             const requestInit: RequestInit = {
                 method: execution.method,
                 headers,
-                ...(body === undefined ? {} : { body }),
             };
+            if (body !== undefined) requestInit.body = body;
             const streamedOutput =
                 !isMutation && options.outputFile !== undefined
                     ? await reserveRawCommandOutput(dependencies.io, options.outputFile)
                     : undefined;
             let response: CliHttpResponse;
             try {
-                response = isMutation
-                    ? await executeIdempotentMutation({
-                          fetchImplementation: dependencies.fetchImplementation,
-                          url: requestUrl,
-                          init: requestInit,
-                          secrets: [credential.reveal()],
-                          ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
-                          ...(retryStep === undefined ? {} : { retryStep }),
-                      })
-                    : classifyApiResponse(
-                          await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
-                              ...(streamedOutput === undefined
-                                  ? {}
-                                  : {
-                                        successfulBodyWriter: streamedOutput.write,
-                                        maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
-                                    }),
-                          }),
-                          { secrets: [credential.reveal()] },
-                      );
+                if (!isMutation) {
+                    const rawResponse =
+                        streamedOutput === undefined
+                            ? await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit)
+                            : await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
+                                  successfulBodyWriter: streamedOutput.write,
+                                  maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+                              });
+                    response = classifyApiResponse(rawResponse, { secrets: responseSecrets });
+                } else if (idempotencyKey === undefined) {
+                    response = classifyApiResponse(await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit), {
+                        secrets: responseSecrets,
+                        allowRetryNextSteps: false,
+                    });
+                } else {
+                    response = await executeIdempotentMutation({
+                        fetchImplementation: dependencies.fetchImplementation,
+                        url: requestUrl,
+                        init: requestInit,
+                        secrets: responseSecrets,
+                        idempotencyKey,
+                        retryStep,
+                    });
+                }
             } catch (cause) {
                 await streamedOutput?.abort();
                 throw cause;
@@ -211,7 +256,7 @@ Examples:
                 } else {
                     await writeBoundedCommandPayload(dependencies.io, {
                         payload: response.parsedBody,
-                        ...(response.parsedBody === undefined ? { rawContents: response.rawText } : {}),
+                        rawContents: response.parsedBody === undefined ? response.rawText : undefined,
                         response,
                         format: options.format,
                         outputFile: options.outputFile,
@@ -259,8 +304,8 @@ async function resolveRawApiExecution(
             path: requestPath,
             query: options.query,
             header: options.header,
-            ...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
-            ...(options.expectedOrgId === undefined ? {} : { expectedOrgId: options.expectedOrgId }),
+            idempotencyKey: options.idempotencyKey,
+            expectedOrgId: options.expectedOrgId,
             idempotency: options.idempotency,
         };
     }
@@ -283,9 +328,9 @@ async function resolveRawApiExecution(
         path: manifest.path,
         query: manifest.query,
         header: manifest.headers,
-        ...(manifest.body === undefined ? {} : { bodyFromManifest: manifest.body }),
-        ...(manifest.idempotency_key === undefined ? {} : { idempotencyKey: manifest.idempotency_key }),
-        ...(options.expectedOrgId === undefined ? {} : { expectedOrgId: options.expectedOrgId }),
+        bodyFromManifest: manifest.body,
+        idempotencyKey: manifest.idempotency_key,
+        expectedOrgId: options.expectedOrgId,
         idempotency: manifest.automatic_idempotency,
     };
 }
@@ -301,37 +346,36 @@ async function writeApiDryRun(
     const body = await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256);
     applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey, execution.idempotency);
     const idempotencyKey = headers.get('Idempotency-Key') ?? undefined;
-    const recoveryReference = await createRawApiRecoveryManifest(
-        dependencies.io,
-        createRawApiRecoveryState(execution, body, idempotencyKey),
-    );
+    const recoveryReference =
+        !isMutationMethod(execution.method) || idempotencyKey !== undefined
+            ? await createRawApiRecoveryManifest(dependencies.io, createRawApiRecoveryState(execution, body, idempotencyKey))
+            : undefined;
     const safeBody = createSafeDryRunBody(headers, body);
-    const payload = {
+    const request: ApiDryRunRequestPayload = {
+        method: execution.method,
+        url: redactSensitiveUrlParameters(requestUrl).toString(),
+        headers: Object.fromEntries(
+            [...headers.entries()].map(([name, value]) => [name, isSensitiveHeaderName(name) ? '[REDACTED]' : value]),
+        ),
+    };
+    if (safeBody !== undefined) request.body = safeBody;
+
+    const payload: ApiDryRunPayload = {
         ok: true,
         dry_run: true,
         sent: false,
         metadata: { cli_version: MODEM_CLI_VERSION, command_spec_version: MODEM_COMMAND_SPEC_VERSION },
-        request: {
-            method: execution.method,
-            url: redactSensitiveUrlParameters(requestUrl).toString(),
-            headers: Object.fromEntries(
-                [...headers.entries()].map(([name, value]) => [name, isSensitiveHeaderName(name) ? '[REDACTED]' : value]),
-            ),
-            ...(safeBody === undefined ? {} : { body: safeBody }),
-        },
-        recovery_input: recoveryReference,
-        next_steps: [
+        request,
+    };
+    if (recoveryReference !== undefined) {
+        payload.recovery_input = recoveryReference;
+        payload.next_steps = [
             {
                 action: 'execute_request',
-                argv: createRawApiReplayArgv(
-                    execution.method,
-                    recoveryReference,
-                    options.outputFile,
-                    execution.expectedOrgId,
-                ),
+                argv: createRawApiReplayArgv(execution.method, recoveryReference, options.outputFile, execution.expectedOrgId),
             },
-        ],
-    };
+        ];
+    }
     writeJsonPayload(dependencies.io, payload, options.format);
 }
 
@@ -347,8 +391,8 @@ function createRawApiRecoveryState(
         path: execution.path,
         query: [...execution.query],
         headers: [...execution.header],
-        ...(body === undefined ? {} : { body }),
-        ...(idempotencyKey === undefined ? {} : { idempotency_key: idempotencyKey }),
+        body,
+        idempotency_key: idempotencyKey,
         automatic_idempotency: execution.idempotency,
     };
 }
@@ -377,7 +421,7 @@ function createRawApiReplayArgv(
 }
 
 /** Represents every schema-less raw request body only by byte count, media type, and digest. */
-function createSafeDryRunBody(headers: Headers, body: string | undefined): unknown {
+function createSafeDryRunBody(headers: Headers, body: string | undefined): SafeDryRunBody {
     if (body === undefined) return undefined;
     return summarizeOpaqueBody(headers, body);
 }
@@ -402,6 +446,221 @@ function redactSensitiveUrlParameters(requestUrl: URL): URL {
 /** Identifies conventional credential-bearing headers for dry-run display. */
 function isSensitiveHeaderName(name: string): boolean {
     return SENSITIVE_HEADER_NAME_PATTERN.test(name);
+}
+
+/** Collects a complete bounded set of secret-like request values or rejects the request before transport. */
+function collectLiveResponseSecrets(headers: Headers, storedCredential: string, requestUrl: URL, body: string | undefined): string[] {
+    const secrets = new Set([storedCredential]);
+    for (const [name, value] of headers.entries()) {
+        if (!value || !isSensitiveHeaderName(name)) continue;
+        assertSafeSensitiveResponseSecret(value, 'header');
+        secrets.add(value);
+    }
+    let retainedDerivedSecretBytes = 0;
+    let retainedDerivedSecretCount = 0;
+    const retainDerivedSecret: RetainDerivedResponseSecret = (value, source, sensitiveName) => {
+        if (!value) return;
+        if (sensitiveName) {
+            assertSafeSensitiveResponseSecret(value, source);
+        } else if (!shouldRetainOrdinaryResponseSecret(value, source)) {
+            return;
+        }
+        if (secrets.has(value)) return;
+        const valueBytes = Buffer.byteLength(value);
+        if (retainedDerivedSecretCount >= MAX_REQUEST_DERIVED_SECRET_COUNT) {
+            throw new CliExit('Raw API response-secret candidate count exceeded its safe limit; request was not sent', 3, {
+                code: 'CLI_API_RESPONSE_SECRET_COUNT_LIMIT',
+                safeDetails: { maximum_candidates: MAX_REQUEST_DERIVED_SECRET_COUNT },
+            });
+        }
+        if (retainedDerivedSecretBytes + valueBytes > MAX_REQUEST_DERIVED_SECRET_BYTES) {
+            throw new CliExit('Raw API response-secret candidate bytes exceeded their safe limit; request was not sent', 3, {
+                code: 'CLI_API_RESPONSE_SECRET_BYTES_LIMIT',
+                safeDetails: { maximum_bytes: MAX_REQUEST_DERIVED_SECRET_BYTES },
+            });
+        }
+        secrets.add(value);
+        retainedDerivedSecretCount += 1;
+        retainedDerivedSecretBytes += valueBytes;
+    };
+
+    for (const [name, value] of requestUrl.searchParams.entries()) {
+        retainDerivedSecret(value, 'query', SENSITIVE_NAME_PATTERN.test(name));
+    }
+    collectRequestPathSecrets(requestUrl, retainDerivedSecret);
+    if (body !== undefined) collectRequestBodySecrets(headers, body, retainDerivedSecret);
+    return [...secrets];
+}
+
+/** Rejects sensitive named values too short to redact without corrupting unrelated response text. */
+function assertSafeSensitiveResponseSecret(value: string, source: LiveResponseSecretSource): void {
+    if (value.length >= MIN_SAFE_RESPONSE_SECRET_CHARACTERS) return;
+    throw new CliExit('Raw API sensitive value is too short for safe response redaction; request was not sent', 3, {
+        code: 'CLI_API_RESPONSE_SECRET_TOO_SHORT',
+        safeDetails: { minimum_characters: MIN_SAFE_RESPONSE_SECRET_CHARACTERS, source },
+    });
+}
+
+/** Retains explicit path/opaque-body values by length and structured ordinary values only when distinctive. */
+function shouldRetainOrdinaryResponseSecret(value: string, source: DerivedResponseSecretSource): boolean {
+    if (value.length < MIN_ORDINARY_RESPONSE_SECRET_CHARACTERS) return false;
+    if (source === 'path' || source === 'opaque-body') return true;
+    return hasDistinctiveResponseSecretEntropy(value);
+}
+
+/** Reports whether an ordinary structured value has enough entropy for safe exact-substring redaction. */
+function hasDistinctiveResponseSecretEntropy(value: string): boolean {
+    const sampleLength = Math.min(value.length, MAX_RESPONSE_SECRET_ENTROPY_SAMPLE_CHARACTERS);
+    const characterCounts = new Map<string, number>();
+    for (let index = 0; index < sampleLength; index += 1) {
+        const character = value[index];
+        if (character !== undefined) characterCounts.set(character, (characterCounts.get(character) ?? 0) + 1);
+    }
+    let entropyBits = 0;
+    for (const count of characterCounts.values()) {
+        const probability = count / sampleLength;
+        entropyBits -= probability * Math.log2(probability);
+    }
+    return entropyBits >= MIN_ORDINARY_RESPONSE_SECRET_ENTROPY_BITS;
+}
+
+/** Retains encoded and safely decoded pathname segments that a server may reflect in its response. */
+function collectRequestPathSecrets(requestUrl: URL, retainSecret: RetainDerivedResponseSecret): void {
+    for (const encodedSegment of requestUrl.pathname.split('/')) {
+        if (!encodedSegment) continue;
+        retainSecret(encodedSegment, 'path', false);
+        let decodedSegment = encodedSegment;
+        for (let decodePass = 0; decodePass < MAX_RESPONSE_SECRET_PATH_DECODING_PASSES; decodePass += 1) {
+            let nextDecodedSegment: string;
+            try {
+                nextDecodedSegment = decodeURIComponent(decodedSegment);
+            } catch {
+                break;
+            }
+            if (nextDecodedSegment === decodedSegment) break;
+            retainSecret(nextDecodedSegment, 'path', false);
+            decodedSegment = nextDecodedSegment;
+        }
+    }
+}
+
+/** Dispatches request bodies to JSON, form, or bounded opaque-text candidate collection. */
+function collectRequestBodySecrets(headers: Headers, body: string, retainSecret: RetainDerivedResponseSecret): void {
+    const contentType = headers.get('Content-Type');
+    const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
+    if (mediaType === 'application/x-www-form-urlencoded') {
+        collectOpaqueRequestStringSecrets(body, retainSecret, 'form');
+        for (const [name, value] of new URLSearchParams(body).entries()) {
+            retainSecret(name, 'form', false);
+            retainSecret(value, 'form', SENSITIVE_NAME_PATTERN.test(name));
+        }
+        return;
+    }
+    collectDecodedRequestStringSecrets(body, retainSecret);
+}
+
+/** Retains one form or opaque body plus delimiter-separated tokens under the shared candidate limits. */
+function collectOpaqueRequestStringSecrets(body: string, retainSecret: RetainDerivedResponseSecret, source: 'form' | 'opaque-body'): void {
+    retainSecret(body, source, false);
+    for (const tokenPattern of [OPAQUE_REQUEST_BODY_WHITESPACE_TOKEN_PATTERN, OPAQUE_REQUEST_BODY_STRUCTURAL_TOKEN_PATTERN]) {
+        for (const tokenMatch of body.matchAll(tokenPattern)) {
+            const token = tokenMatch[0];
+            if (token !== body) retainSecret(token, source, false);
+        }
+    }
+}
+
+interface PendingRequestSecretValue {
+    readonly kind: 'value';
+    readonly sensitiveName: boolean;
+    readonly value: DecodedJsonValue;
+}
+
+interface PendingRequestSecretArray {
+    readonly kind: 'array';
+    readonly sensitiveName: boolean;
+    readonly values: Iterator<DecodedJsonValue>;
+}
+
+interface PendingRequestSecretObject {
+    readonly kind: 'object';
+    readonly entries: Iterator<[string, DecodedJsonValue]>;
+    readonly sensitiveName: boolean;
+}
+
+type PendingRequestSecretTraversal = PendingRequestSecretValue | PendingRequestSecretArray | PendingRequestSecretObject;
+
+/** Visits bounded decoded request JSON and retains candidate strings without reserializing numbers or exposing the body. */
+function collectDecodedRequestStringSecrets(body: string, retainSecret: RetainDerivedResponseSecret): void {
+    let decodedBody: DecodedJsonValue;
+    try {
+        decodedBody = parseDecodedJsonText(body);
+    } catch {
+        collectOpaqueRequestStringSecrets(body, retainSecret, 'opaque-body');
+        return;
+    }
+
+    const pendingValues: PendingRequestSecretTraversal[] = [{ kind: 'value', sensitiveName: false, value: decodedBody }];
+    let visitedNodes = 0;
+    while (pendingValues.length > 0) {
+        const pendingValue = pendingValues.pop();
+        if (pendingValue === undefined) continue;
+        if (pendingValue.kind === 'array') {
+            const nextValue = pendingValue.values.next();
+            if (nextValue.done) continue;
+            pendingValues.push(pendingValue, {
+                kind: 'value',
+                sensitiveName: pendingValue.sensitiveName,
+                value: nextValue.value,
+            });
+            continue;
+        }
+        if (pendingValue.kind === 'object') {
+            const nextEntry = pendingValue.entries.next();
+            if (nextEntry.done) continue;
+            const [name, value] = nextEntry.value;
+            pendingValues.push(pendingValue, {
+                kind: 'value',
+                sensitiveName: pendingValue.sensitiveName || SENSITIVE_NAME_PATTERN.test(name),
+                value,
+            });
+            continue;
+        }
+        if (visitedNodes >= MAX_REQUEST_SECRET_VISITED_NODES) {
+            throw new CliExit('Raw API response-secret traversal exceeded its safe limit; request was not sent', 3, {
+                code: 'CLI_API_RESPONSE_SECRET_TRAVERSAL_LIMIT',
+                safeDetails: { maximum_visited_nodes: MAX_REQUEST_SECRET_VISITED_NODES },
+            });
+        }
+        visitedNodes += 1;
+        const { sensitiveName, value } = pendingValue;
+        if (isDecodedRequestString(value)) {
+            retainSecret(value, 'body', sensitiveName);
+            continue;
+        }
+        if (isDecodedRequestArray(value)) {
+            pendingValues.push({ kind: 'array', sensitiveName, values: value[Symbol.iterator]() });
+            continue;
+        }
+        if (isDecodedRequestObject(value)) {
+            pendingValues.push({ kind: 'object', entries: Object.entries(value)[Symbol.iterator](), sensitiveName });
+        }
+    }
+}
+
+/** Narrows a decoded request JSON value to its string variant. */
+function isDecodedRequestString(value: DecodedJsonValue): value is string {
+    return Object.prototype.toString.call(value) === '[object String]';
+}
+
+/** Narrows a decoded request JSON value to its array variant. */
+function isDecodedRequestArray(value: DecodedJsonValue): value is readonly DecodedJsonValue[] {
+    return Array.isArray(value);
+}
+
+/** Narrows a decoded request JSON value to its object variant. */
+function isDecodedRequestObject(value: DecodedJsonValue): value is { readonly [name: string]: DecodedJsonValue } {
+    return value !== null && Object(value) === value && !Array.isArray(value);
 }
 
 /** Identifies methods whose transport failure may hide an already-applied side effect. */
