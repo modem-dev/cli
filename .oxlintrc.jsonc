@@ -1,6 +1,7 @@
 {
     "$schema": "./node_modules/oxlint/configuration_schema.json",
     "plugins": ["import", "jest", "vitest", "promise"],
+    "jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
     "categories": {
         "correctness": "warn",
         "suspicious": "off",
@@ -33,7 +34,19 @@
         "**/worker-configuration.d.ts",
         "**/.next",
         "**/env.d.ts",
-        ".claude/worktrees",
+        ".agent/**",
+        ".agents/**",
+        ".claude/**",
+        ".codex/**",
+        ".continue/**",
+        ".cursor/**",
+        ".deepsec/**",
+        ".gemini/**",
+        ".opencode/**",
+        ".pi/**",
+        ".roo/**",
+        ".windsurf/**",
+        "tools/oxlint/anti-slop/**",
     ],
     "rules": {
         "eslint/no-unused-vars": [

@@ -32,6 +32,9 @@
     },
     "scripts": {
         "build:package": "node scripts/build-package.mjs",
+        "format": "oxfmt .",
+        "format:check": "oxfmt --check .",
+        "lint": "oxlint .",
         "prepack": "node scripts/build-package.mjs",
         "release:next": "pnpm run verify:pack && pnpm publish --tag next --access public",
         "test": "vitest --run",
@@ -45,9 +48,13 @@
         "zod": "4.4.3"
     },
     "devDependencies": {
+        "@oxlint/plugins": "1.78.0",
         "@total-typescript/ts-reset": "^0.6.1",
         "@types/node": "24.12.0",
         "esbuild": "0.28.1",
+        "oxfmt": "0.63.0",
+        "oxlint": "1.78.0",
+        "oxlint-tsgolint": "7.0.2001",
         "typescript": "7.0.2",
         "vitest": "4.1.10"
     },
