@@ -15,7 +15,7 @@ import {
     type CliOutputFormat,
 } from './cli-output.ts';
 import { assertCommandOutputWritable, reserveRawCommandOutput, writeBoundedCommandPayload } from './command-output.ts';
-import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from './http-transport.ts';
+import { classifyApiResponse, MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES, sendApiRequest, type CliHttpResponse } from './http-transport.ts';
 import { applyApiIdempotencyKey } from './idempotency-key.ts';
 import { createAppliedMutationOutputFailure, executeIdempotentMutation } from './mutation-executor.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from './organization-binding.ts';
@@ -24,7 +24,7 @@ import { removeRecoveryInputReference, type RecoveryInputReference } from './rec
 import { resolveApiRequestBody } from './request-body.ts';
 import { createApiRequestHeaders } from './request-headers.ts';
 import { resolveApiRequestUrl } from './request-url.ts';
-import { redactDecodedJsonSecrets, summarizeOpaqueBody } from './secret-redaction.ts';
+import { summarizeOpaqueBody } from './secret-redaction.ts';
 import { registerSkillCommand } from './skill-command.ts';
 
 const methodSchema = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -192,7 +192,12 @@ Examples:
                       })
                     : classifyApiResponse(
                           await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
-                              ...(streamedOutput === undefined ? {} : { successfulBodyWriter: streamedOutput.write }),
+                              ...(streamedOutput === undefined
+                                  ? {}
+                                  : {
+                                        successfulBodyWriter: streamedOutput.write,
+                                        maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+                                    }),
                           }),
                           { secrets: [credential.reveal()] },
                       );
@@ -371,17 +376,9 @@ function createRawApiReplayArgv(
     ];
 }
 
-/** Shows valid JSON only after decoded field redaction; malformed and opaque bodies become digest metadata. */
+/** Represents every schema-less raw request body only by byte count, media type, and digest. */
 function createSafeDryRunBody(headers: Headers, body: string | undefined): unknown {
     if (body === undefined) return undefined;
-    const mediaType = headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
-    if (mediaType === 'application/json' || mediaType?.endsWith('+json')) {
-        try {
-            return redactDecodedJsonSecrets(JSON.parse(body), []);
-        } catch {
-            return summarizeOpaqueBody(headers, body);
-        }
-    }
     return summarizeOpaqueBody(headers, body);
 }
 

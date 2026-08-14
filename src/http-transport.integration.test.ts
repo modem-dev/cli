@@ -1,6 +1,12 @@
-import { createServer, type RequestListener, type Server } from 'node:http';
 import { once } from 'node:events';
+import { createServer, type RequestListener, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { sendApiRequest } from './http-transport.ts';
+
+/** Narrows a listening server address to the TCP shape required to construct its loopback URL. */
+function isTcpServerAddress(address: AddressInfo | string | null): address is AddressInfo {
+    return address !== null && Object(address) === address && Object.hasOwn(Object(address), 'port');
+}
 
 /** Starts a loopback HTTP server and returns its URL plus deterministic teardown. */
 async function startLoopbackServer(handler: RequestListener): Promise<{ server: Server; url: URL }> {
@@ -8,7 +14,10 @@ async function startLoopbackServer(handler: RequestListener): Promise<{ server: 
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const address = server.address();
-    if (address === null || typeof address === 'string') throw new Error('Loopback test server did not expose a TCP port');
+    if (!isTcpServerAddress(address)) {
+        server.close();
+        throw new Error('Loopback server invariant failed: expected a TCP address after listening');
+    }
     return { server, url: new URL(`http://127.0.0.1:${address.port}/`) };
 }
 
@@ -30,6 +39,35 @@ describe('HTTP transport loopback integration', () => {
                 code: 'CLI_HTTP_RESPONSE_TOO_LARGE',
             });
         } finally {
+            await closeLoopbackServer(server);
+        }
+    });
+
+    it('does not write an overflowing chunk from a multi-chunk streamed socket response', async () => {
+        let secondChunkTimer: NodeJS.Timeout | undefined;
+        const { server, url } = await startLoopbackServer((_request, response) => {
+            response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+            response.write('12');
+            secondChunkTimer = setTimeout(() => response.write('345'), 10);
+        });
+        const writtenChunks: Uint8Array[] = [];
+        try {
+            await expect(
+                sendApiRequest(
+                    fetch,
+                    url,
+                    {},
+                    {
+                        maximumBodyBytes: 4,
+                        successfulBodyWriter: async (chunk) => {
+                            writtenChunks.push(chunk.slice());
+                        },
+                    },
+                ),
+            ).rejects.toMatchObject({ code: 'CLI_HTTP_RESPONSE_TOO_LARGE' });
+            expect(Buffer.concat(writtenChunks.map((chunk) => Buffer.from(chunk))).toString('utf8')).toBe('12');
+        } finally {
+            if (secondChunkTimer !== undefined) clearTimeout(secondChunkTimer);
             await closeLoopbackServer(server);
         }
     });
@@ -61,6 +99,26 @@ describe('HTTP transport loopback integration', () => {
                 code: 'CLI_HTTP_BODY_TIMEOUT',
             });
         } finally {
+            await closeLoopbackServer(server);
+        }
+    });
+
+    it('enforces a total body deadline even while a real response keeps producing chunks', async () => {
+        let chunkTimer: NodeJS.Timeout | undefined;
+        const { server, url } = await startLoopbackServer((_request, response) => {
+            response.writeHead(200, { 'Content-Type': 'text/plain' });
+            response.write('first');
+            chunkTimer = setInterval(() => response.write('next'), 10);
+            response.on('close', () => {
+                if (chunkTimer !== undefined) clearInterval(chunkTimer);
+            });
+        });
+        try {
+            await expect(sendApiRequest(fetch, url, {}, { bodyIdleTimeoutMs: 100, bodyTotalTimeoutMs: 35 })).rejects.toMatchObject({
+                code: 'CLI_HTTP_BODY_TOTAL_TIMEOUT',
+            });
+        } finally {
+            if (chunkTimer !== undefined) clearInterval(chunkTimer);
             await closeLoopbackServer(server);
         }
     });

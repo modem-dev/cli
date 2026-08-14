@@ -1,5 +1,6 @@
 import { createModemCliCommand } from './api-command.ts';
 import { CliExit } from './cli-errors.ts';
+import { MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES } from './http-transport.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY } from './test-cli-io.ts';
 
 /** Adds the production organization preflight without making each raw mutation test script it manually. */
@@ -56,6 +57,42 @@ describe('Modem API command', () => {
             byte_count: 16,
             sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
         });
+    });
+
+    it('removes a partial raw output file when a streamed response crosses the 1 GiB cap', async () => {
+        class ReportedOneGiBChunk extends Uint8Array {
+            override get byteLength(): number {
+                return MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES;
+            }
+        }
+
+        const io = createAuthenticatedTestCliIo();
+        const sourceChunks = [new Uint8Array([65]), new ReportedOneGiBChunk([66])];
+        let cancelled = false;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () =>
+                new Response(
+                    new ReadableStream<Uint8Array>({
+                        pull(controller) {
+                            const chunk = sourceChunks.shift();
+                            if (chunk !== undefined) controller.enqueue(chunk);
+                        },
+                        cancel() {
+                            cancelled = true;
+                        },
+                    }),
+                ),
+        });
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'api', 'GET', '/export', '--output-file', 'oversized.bin']),
+        ).rejects.toMatchObject({
+            code: 'CLI_HTTP_RESPONSE_TOO_LARGE',
+            safeDetails: { maximum_body_bytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES },
+        });
+        expect(cancelled).toBe(true);
+        expect(io.files.has('/workspace/oversized.bin')).toBe(false);
     });
 
     it('reads a JSON request body from stdin without a credential-input collision', async () => {
@@ -127,7 +164,7 @@ describe('Modem API command', () => {
         expect(plan.request.headers['x-api-key']).toBe('[REDACTED]');
         expect(plan.request.headers).not.toHaveProperty('authorization');
         expect(plan.request.headers['idempotency-key']).toMatch(/^[0-9a-f-]{36}$/u);
-        expect(plan.request.body).toEqual({ name: 'topic' });
+        expect(plan.request.body).toMatchObject({ body_omitted: true, byte_count: Buffer.byteLength('{"name":"topic"}') });
         expect(plan.next_steps[0]?.argv).toEqual(
             expect.arrayContaining(['modem', 'api', 'POST', '/', '--replay-file', expect.any(String), '--replay-sha256']),
         );
@@ -202,14 +239,7 @@ describe('Modem API command', () => {
         ]);
 
         const plan = JSON.parse(io.stdout.join('')) as { request: { body: unknown }; next_steps: { argv: string[] }[] };
-        // The dry run still shows the request SHAPE — field names, nesting, and non-credential values
-        // survive — because a plan you cannot review is not worth printing.
-        expect(plan.request.body).toEqual({
-            name: 'topic',
-            password: '[REDACTED]',
-            auth: { api_key: '[REDACTED]' },
-            grants: [{ token: '[REDACTED]' }],
-        });
+        expect(plan.request.body).toMatchObject({ body_omitted: true, content_type: 'application/json' });
         expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--replay-file', expect.any(String), '--replay-sha256']));
         expect(plan.next_steps[0]?.argv).not.toContain('--data');
         for (const secret of ['body-secret', 'nested-secret', 'array-secret']) {
@@ -231,7 +261,7 @@ describe('Modem API command', () => {
         const filePlan = JSON.parse(io.stdout.join('')) as { request: { body: unknown }; next_steps: { argv: string[] }[] };
         expect(filePlan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--replay-file', expect.any(String)]));
         expect(filePlan.next_steps[0]?.argv).not.toContain('@topic.json');
-        expect(filePlan.request.body).toEqual({ name: 'topic', secret: '[REDACTED]' });
+        expect(filePlan.request.body).toMatchObject({ body_omitted: true, content_type: 'application/json' });
         expect(io.stdout.join('')).not.toContain('file-secret');
     });
 
