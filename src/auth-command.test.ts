@@ -67,6 +67,19 @@ describe('modem auth login', () => {
         expect(io.stderr.join('')).toContain(CREDENTIAL_PATH);
     });
 
+    it('renders hostile organization identity controls as inert text', async () => {
+        const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME }, stdinIsTTY: true, secrets: [VALID_API_KEY] });
+        const hostileIdentity = JSON.stringify({
+            organization: { id: '1', name: 'Acme\u001B[2J', slug: 'acme\rspoofed' },
+        });
+
+        await loginCommand(io, async () => jsonResponse(hostileIdentity)).parseAsync(['node', 'modem', 'auth', 'login']);
+
+        expect(io.stderr.join('')).toContain('Acme\\u001b[2J');
+        expect(io.stderr.join('')).toContain('acme\\u000dspoofed');
+        expect(io.stderr.join('')).not.toContain('\u001B');
+    });
+
     it('--no-open prints the exact URL without invoking a browser and still prompts immediately', async () => {
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME }, stdinIsTTY: true, secrets: [VALID_API_KEY] });
 

@@ -20,6 +20,42 @@ describe('CLI output', () => {
         expect(io.stderr.join('')).toContain('Status: 200  Request-Id: req_1');
     });
 
+    it('makes terminal response bodies and metadata inert while preserving piped bytes', () => {
+        const hostileResponse = {
+            status: 200,
+            headers: new Headers({ 'Request-Id': 'req\u001B]8;;https://evil.test\u0007link' }),
+            rawText: 'before\u001B[2Jafter\rreplace',
+            parsedBody: undefined,
+        };
+        const terminalIo = createTestCliIo({ stdoutIsTTY: true });
+        writeSuccessfulCliResponse(terminalIo, hostileResponse, undefined);
+        expect(terminalIo.stdout.join('')).toBe('before\\u001b[2Jafter\\u000dreplace\n');
+        expect(terminalIo.stderr.join('')).toContain('req\\u001b]8;;https://evil.test\\u0007link');
+        expect(`${terminalIo.stdout.join('')}${terminalIo.stderr.join('')}`).not.toContain('\u001B');
+
+        const pipedIo = createTestCliIo();
+        writeSuccessfulCliResponse(pipedIo, hostileResponse, undefined);
+        expect(pipedIo.stdout.join('')).toBe('before\u001B[2Jafter\rreplace\n');
+    });
+
+    it('escapes C1 controls in structured JSON while preserving the parsed value', () => {
+        const io = createTestCliIo({ stdoutIsTTY: true });
+        writeSuccessfulCliResponse(
+            io,
+            {
+                status: 200,
+                headers: new Headers(),
+                rawText: '{"value":"\u009B"}',
+                parsedBody: { value: '\u009B' },
+            },
+            'json',
+        );
+
+        expect(io.stdout.join('')).not.toContain('\u009B');
+        expect(io.stdout.join('')).toContain('\\u009b');
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ value: '\u009B' });
+    });
+
     it('preserves compact response text for piped output and explicit json', () => {
         const pipedIo = createTestCliIo();
         writeSuccessfulCliResponse(pipedIo, response, undefined);

@@ -8,6 +8,7 @@ import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliO
 import { deleteStoredCredential, resolveCredentialFilePath, writeStoredCredential } from './credential-store.ts';
 import { classifyApiResponse, sendApiRequest } from './http-transport.ts';
 import { createApiRequestHeaders } from './request-headers.ts';
+import { renderTerminalSafeText } from './terminal-safe-text.ts';
 
 /** A browser handler that has not returned this quickly is wedged; the printed URL covers the user. */
 const BROWSER_OPEN_TIMEOUT_MS = 5_000;
@@ -156,7 +157,9 @@ function writeLoginResult(
         return;
     }
 
-    io.writeStderr(`Logged in to ${result.identity.organization.name} (${result.identity.organization.slug}).\n`);
+    const organizationName = renderTerminalSafeText(result.identity.organization.name);
+    const organizationSlug = renderTerminalSafeText(result.identity.organization.slug);
+    io.writeStderr(`Logged in to ${organizationName} (${organizationSlug}).\n`);
     io.writeStderr(
         `Credential stored at ${result.credentialPath} with permissions 0600. Any process running as your user can read that file.\n`,
     );
