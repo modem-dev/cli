@@ -3,6 +3,7 @@ dist/
 *.tgz
 .context/
 .modem/
+.modem-cache/
 .env
 .env.*
 !.env.example

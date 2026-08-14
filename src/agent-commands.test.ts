@@ -1,3 +1,4 @@
+import { addAllPagesResponseBytes } from './agent-commands.ts';
 import { createModemCliCommand } from './api-command.ts';
 import type { CliCommandDependencies } from './cli-dependencies.ts';
 import { CliExit } from './cli-errors.ts';
@@ -11,13 +12,26 @@ interface CapturedRequest {
     readonly init?: RequestInit;
 }
 
-/** Creates the public command tree with agent-first commands registered exactly as production does. */
+/** Creates the public command tree with the production mutation organization preflight. */
 function createAgentTestCommand(io: TestCliIo, fetchImplementation: CliFetch) {
-    const dependencies: CliCommandDependencies = { io, fetchImplementation };
+    const organizationAwareFetch: CliFetch = async (input, init) => {
+        if (String(input) === 'https://api.modem.dev/v1/whoami') {
+            return Response.json({ organization: { id: 'org-test', name: 'Test', slug: 'test' } });
+        }
+        return fetchImplementation(input, init);
+    };
+    const dependencies: CliCommandDependencies = { io, fetchImplementation: organizationAwareFetch };
     return createModemCliCommand(dependencies);
 }
 
 describe('Modem agent-first commands', () => {
+    it('enforces one aggregate byte budget across all pagination pages', () => {
+        expect(addAllPagesResponseBytes(40, 20, 64)).toBe(60);
+        expect(() => addAllPagesResponseBytes(60, 5, 64)).toThrow(
+            expect.objectContaining({ code: 'CLI_PAGINATION_RESPONSE_TOO_LARGE' }),
+        );
+    });
+
     it('serializes schema-valid list primitives, arrays, and nested objects into query entries', async () => {
         const io = createAuthenticatedTestCliIo();
         let capturedRequest: CapturedRequest | undefined;
@@ -76,6 +90,30 @@ describe('Modem agent-first commands', () => {
         expect(headers.get('Authorization')).toBe(`Bearer ${TEST_CLI_API_KEY}`);
         expect(headers.get('Content-Type')).toBe('application/json');
         expect(headers.get('Idempotency-Key')).toBe('agent-retry-1');
+    });
+
+    it('refuses a mutation before sending when a recovery step is bound to another organization', async () => {
+        const io = createAuthenticatedTestCliIo();
+        let mutationCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            mutationCalls += 1;
+            return Response.json({ updated: true });
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                '--expected-org-id',
+                'org-other',
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_ORGANIZATION_MISMATCH' });
+        expect(mutationCalls).toBe(0);
     });
 
     it('discovers generated commands as compact JSON without authentication or fetch', async () => {
@@ -219,8 +257,19 @@ describe('Modem agent-first commands', () => {
         expect(plan.request.headers).toHaveProperty('idempotency-key');
         expect(plan.request.body).toEqual({ priority: 'high' });
         expect(plan.next_steps[0]?.argv).toEqual(
-            expect.arrayContaining(['modem', 'topics', 'update', '11111111-1111-4111-8111-111111111111', '--idempotency-key']),
+            expect.arrayContaining([
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                expect.stringMatching(/^@/u),
+                '--input-sha256',
+                expect.stringMatching(/^[0-9a-f]{64}$/u),
+                '--idempotency-key',
+            ]),
         );
+        expect(JSON.stringify(plan.next_steps[0]?.argv)).not.toContain('{"priority":"high"}');
     });
 
     it('preserves disabled idempotency and output files in mutation dry-run execution argv', async () => {
@@ -248,7 +297,7 @@ describe('Modem agent-first commands', () => {
         expect(plan.next_steps[0]?.argv).not.toContain('--idempotency-key');
     });
 
-    it('inlines validated stdin input in dry-run execution argv', async () => {
+    it('materializes validated stdin input outside the dry-run execution argv', async () => {
         const input = '{"priority":"high"}';
         const io = createTestCliIo({ stdin: input });
         const command = createAgentTestCommand(io, async () => {
@@ -270,7 +319,9 @@ describe('Modem agent-first commands', () => {
 
         const plan = JSON.parse(io.stdout.join('')) as { next_steps: { argv: string[] }[] };
         const argv = plan.next_steps[0]?.argv ?? [];
-        expect(argv.slice(argv.indexOf('--input'), argv.indexOf('--input') + 2)).toEqual(['--input', input]);
+        expect(argv[argv.indexOf('--input') + 1]).toMatch(/^@/u);
+        expect(argv).toContain('--input-sha256');
+        expect(JSON.stringify(argv)).not.toContain(input);
         expect(argv).not.toContain('-');
         expect(io.stdinReads.count).toBe(1);
     });
@@ -313,6 +364,9 @@ describe('Modem agent-first commands', () => {
         expect(plan).toMatchObject({
             plan: true,
             sent: false,
+            organization_id: 'org-test',
+            tenant_binding: 'cli_whoami',
+            concurrency_protection: 'unavailable',
             requested_changes: { priority: 'high' },
             diff: {
                 priority: {
@@ -1028,8 +1082,9 @@ describe('Modem agent-first commands', () => {
         const retryArgv = payload.next_steps[0]?.argv ?? [];
         expect(payload.next_steps[0]?.action).toBe('retry_failed_items');
         expect(retryArgv.slice(0, 3)).toEqual(['modem', 'people', 'bulk-update']);
-        const retryInput = retryArgv[retryArgv.indexOf('--input') + 1];
-        expect(JSON.parse(retryInput ?? '{}')).toEqual({
+        const retryInput = retryArgv[retryArgv.indexOf('--input') + 1] ?? '';
+        expect(retryInput).toMatch(/^@/u);
+        expect(JSON.parse(await io.readFile(retryInput.slice(1)))).toEqual({
             people: [{ personId: '202', displayName: 'Missing' }],
         });
         expect(retryArgv).not.toContain('--idempotency-key');
@@ -1072,7 +1127,9 @@ describe('Modem agent-first commands', () => {
         expect(receipt.next_steps.map(({ action }) => action)).toEqual(['read_output_artifact', 'retry_failed_items']);
         const receiptRetryArgv = receipt.next_steps[1]?.argv ?? [];
         expect(receiptRetryArgv).not.toContain('--output-file');
-        expect(JSON.parse(receiptRetryArgv[receiptRetryArgv.indexOf('--input') + 1] ?? '{}')).toEqual({
+        const receiptRetryInput = receiptRetryArgv[receiptRetryArgv.indexOf('--input') + 1] ?? '';
+        expect(receiptRetryInput).toMatch(/^@/u);
+        expect(JSON.parse(await io.readFile(receiptRetryInput.slice(1)))).toEqual({
             people: [{ personId: '202', displayName: 'Missing' }],
         });
 
@@ -1149,7 +1206,10 @@ describe('Modem agent-first commands', () => {
             expect(payload.batch_summary.failed_identifiers).toEqual(expectedIdentifiers);
 
             const retryArgv = (error as CliExit).nextSteps[0]?.argv ?? [];
-            expect(JSON.parse(retryArgv[retryArgv.indexOf('--input') + 1] ?? '{}')).toEqual(expectedRetryInput);
+            const retryInputReference = retryArgv[retryArgv.indexOf('--input') + 1] ?? '';
+            expect(retryInputReference).toMatch(/^@/u);
+            expect(JSON.parse(await io.readFile(retryInputReference.slice(1)))).toEqual(expectedRetryInput);
+            expect(retryArgv).toContain('--input-sha256');
             expect(retryArgv).not.toContain('--idempotency-key');
         },
     );
@@ -1187,7 +1247,10 @@ describe('Modem agent-first commands', () => {
         const retryArgv = cliError.nextSteps[0]?.argv ?? [];
         expect(retryArgv.slice(0, 4)).toEqual(['modem', 'topics', 'update', '11111111-1111-4111-8111-111111111111']);
         expect(retryArgv[retryArgv.indexOf('--idempotency-key') + 1]).toBe(cliError.idempotencyKey);
-        expect(retryArgv[retryArgv.indexOf('--input') + 1]).toBe('{"priority":"high"}');
+        expect(retryArgv[retryArgv.indexOf('--input') + 1]).toMatch(/^@/u);
+        expect(retryArgv).toContain('--input-sha256');
+        expect(retryArgv[retryArgv.indexOf('--expected-org-id') + 1]).toBe('org-test');
+        expect(JSON.stringify(retryArgv)).not.toContain('{"priority":"high"}');
     });
 
     it('supports compact, input-only, and projected command descriptions', async () => {
@@ -1331,7 +1394,7 @@ describe('Modem agent-first commands', () => {
         expect(fetchCalls).toBe(0);
     });
 
-    it('reports an applied mutation and its reusable key when the output write still fails', async () => {
+    it('reports an applied mutation and its private reusable key when the output write still fails', async () => {
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
         const command = createAgentTestCommand(io, async () => {
@@ -1383,7 +1446,7 @@ describe('Modem agent-first commands', () => {
             idempotency_key: 'agent-retry-1',
         });
         const replayStep = failure.next_steps[0];
-        expect(replayStep?.action).toBe('replay_request_inline');
+        expect(replayStep?.action).toBe('replay_request');
         expect(replayStep?.argv).toEqual(expect.arrayContaining(['--idempotency-key', 'agent-retry-1']));
         expect(replayStep?.argv).not.toContain('--output-file');
         expect(io.files.get('/workspace/update.json')).toBe('taken');

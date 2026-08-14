@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, link, lstat, open, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from './cli-errors.ts';
+import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
 import type { CliIo } from './cli-io.ts';
 import { writeSuccessfulCliResponse, type CliOutputFormat } from './cli-output.ts';
 import type { CliHttpResponse } from './http-transport.ts';
+import { renderTerminalSafeText } from './terminal-safe-text.ts';
 
 const DEFAULT_OUTPUT_BUDGET_BYTES = 40_000;
 /** Default chunk size for `modem artifact read`, also baked into the continuation argv this module emits. */
@@ -15,6 +18,8 @@ const positiveIntegerSchema = z.coerce.number().int().positive();
 /** Options for rendering, externalizing, or streaming one successful command payload. */
 export interface CommandPayloadOptions {
     readonly payload: unknown;
+    /** Exact non-JSON response bytes; when present, serialization and artifact hashing use this text directly. */
+    readonly rawContents?: string;
     readonly response: CliHttpResponse;
     readonly format?: CliOutputFormat;
     readonly outputFile?: string;
@@ -38,7 +43,7 @@ export interface CommandPayloadOptions {
 /** Receipt returned when output is deliberately written outside agent context. */
 export interface CliOutputReceipt {
     readonly path: string;
-    readonly format: 'json' | 'jsonl';
+    readonly format: 'json' | 'jsonl' | 'raw';
     readonly item_count?: number;
     readonly total_count?: number;
     readonly page?: number;
@@ -51,11 +56,20 @@ export interface CliOutputReceipt {
     readonly next_steps: readonly CliNextStep[];
 }
 
+/** Incremental writer for a large successful raw response reserved before the request starts. */
+export interface RawCommandOutputReservation {
+    readonly path: string;
+    write(chunk: Uint8Array): Promise<void>;
+    complete(response: CliHttpResponse): Promise<void>;
+    abort(): Promise<void>;
+}
+
 /** Output failures decided by local state alone, so a command can refuse them before it performs a side effect. */
 const OUTPUT_DESTINATION_FAILURE_CODES = new Set([
     'CLI_OUTPUT_BUDGET_INVALID',
     'CLI_OUTPUT_EXISTS',
     'CLI_OUTPUT_SYMLINK_REJECTED',
+    'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
     'CLI_OUTPUT_WRITE_FAILED',
 ]);
 
@@ -76,6 +90,9 @@ export async function assertCommandOutputWritable(io: CliIo, outputFile: string 
     if (outputFile === undefined) return;
 
     const outputPath = path.resolve(io.cwd(), outputFile);
+    if (isProcessBackedCliIo(io)) {
+        await assertNoSymlinkOrJunctionAncestors(outputPath, { boundaryDirectory: resolveOutputContainmentBoundary(io, outputPath) });
+    }
     let state: string;
     try {
         state = isProcessBackedCliIo(io) ? await inspectRealOutputPath(outputPath) : (await io.inspectPath(outputPath)).kind;
@@ -87,16 +104,131 @@ export async function assertCommandOutputWritable(io: CliIo, outputFile: string 
     if (state !== 'missing') throw createOutputExistsError(outputPath);
 }
 
+/** Reserves an explicit mode-0600 raw output and hashes chunks without retaining the response in memory. */
+export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Promise<RawCommandOutputReservation> {
+    const outputPath = path.resolve(io.cwd(), outputFile);
+    await assertCommandOutputWritable(io, outputFile);
+    const sha256 = createHash('sha256');
+    let byteCount = 0;
+    let completed = false;
+
+    if (!isProcessBackedCliIo(io)) {
+        await io.mkdir(path.dirname(outputPath));
+        await io.writeFile(outputPath, '', { mode: 0o600 });
+        const chunks: Uint8Array[] = [];
+        return {
+            path: outputPath,
+            write: async (chunk) => {
+                chunks.push(chunk.slice());
+                sha256.update(chunk);
+                byteCount += chunk.byteLength;
+            },
+            complete: async (response) => {
+                try {
+                    await io.writeFile(outputPath, Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8'), {
+                        mode: 0o600,
+                    });
+                    completed = true;
+                    writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'), response);
+                } catch (cause) {
+                    if (!completed) await io.removeFile(outputPath).catch(() => undefined);
+                    throw new CliExit(`CLI raw output file could not be completed: ${outputPath}`, 1, {
+                        code: 'CLI_OUTPUT_WRITE_FAILED',
+                        cause,
+                    });
+                }
+            },
+            abort: async () => {
+                if (!completed) await io.removeFile(outputPath).catch(() => undefined);
+            },
+        };
+    }
+
+    await assertNoSymlinkOrJunctionAncestors(outputPath, { boundaryDirectory: resolveOutputContainmentBoundary(io, outputPath) });
+    await io.mkdir(path.dirname(outputPath));
+    const fileHandle = await open(outputPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    return {
+        path: outputPath,
+        write: async (chunk) => {
+            try {
+                await fileHandle.write(chunk);
+                sha256.update(chunk);
+                byteCount += chunk.byteLength;
+            } catch (cause) {
+                throw new CliExit(`CLI raw output file could not be written: ${outputPath}`, 1, {
+                    code: 'CLI_OUTPUT_WRITE_FAILED',
+                    cause,
+                });
+            }
+        },
+        complete: async (response) => {
+            try {
+                await fileHandle.sync();
+                await fileHandle.close();
+                completed = true;
+                writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'), response);
+            } catch (cause) {
+                await fileHandle.close().catch(() => undefined);
+                if (!completed) await unlink(outputPath).catch(() => undefined);
+                throw new CliExit(`CLI raw output file could not be completed: ${outputPath}`, 1, {
+                    code: 'CLI_OUTPUT_WRITE_FAILED',
+                    cause,
+                });
+            }
+        },
+        abort: async () => {
+            if (completed) return;
+            await fileHandle.close().catch(() => undefined);
+            await unlink(outputPath).catch(() => undefined);
+        },
+    };
+}
+
+/** Writes the stdout receipt for one exact streamed raw response. */
+function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number, sha256: string, response: CliHttpResponse): void {
+    const receipt: CliOutputReceipt = {
+        path: outputPath,
+        format: 'raw',
+        byte_count: byteCount,
+        sha256,
+        automatic: false,
+        next_steps: [
+            {
+                action: 'read_output_artifact',
+                argv: [
+                    'modem',
+                    'artifact',
+                    'read',
+                    outputPath,
+                    '--max-bytes',
+                    String(DEFAULT_ARTIFACT_READ_BYTES),
+                    '--cursor',
+                    '0',
+                    '--sha256',
+                    sha256,
+                    '--format',
+                    'json',
+                ],
+            },
+        ],
+    };
+    io.writeStdout(`${JSON.stringify(receipt)}\n`);
+    writeResponseMetadata(io, response);
+}
+
 /** Writes one payload inline, to an explicit file, or to a deterministic cache artifact when it exceeds budget. */
 export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayloadOptions): Promise<void> {
     const effectiveFormat = options.format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
-    const serialized = serializeCommandPayload(options.payload, effectiveFormat, options.jsonLines);
+    const serialized =
+        options.rawContents === undefined
+            ? serializeCommandPayload(options.payload, effectiveFormat, options.jsonLines)
+            : options.rawContents;
     const byteCount = Buffer.byteLength(serialized);
     const outputBudget = parseOutputBudget(io.env.MODEM_OUTPUT_BUDGET_BYTES);
     const shouldCreateArtifact = options.outputFile === undefined && effectiveFormat !== 'jsonl' && byteCount > outputBudget;
 
     if (options.outputFile !== undefined || shouldCreateArtifact) {
-        const extension = effectiveFormat === 'jsonl' ? 'jsonl' : 'json';
+        const extension = options.rawContents === undefined ? (effectiveFormat === 'jsonl' ? 'jsonl' : 'json') : 'raw';
         const sha256 = createHash('sha256').update(serialized).digest('hex');
         const outputPath = options.outputFile
             ? path.resolve(io.cwd(), options.outputFile)
@@ -154,8 +286,9 @@ export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayl
         return;
     }
 
-    // The file copy stays byte-exact for its receipt SHA-256; stdout needs the terminator itself.
-    if (serialized) io.writeStdout(serialized.endsWith('\n') ? serialized : `${serialized}\n`);
+    // Files and receipts stay byte-exact; only direct human-terminal rendering escapes controls.
+    const inlineContents = io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized;
+    if (inlineContents) io.writeStdout(inlineContents.endsWith('\n') ? inlineContents : `${inlineContents}\n`);
     writeResponseMetadata(io, options.response);
 }
 
@@ -177,6 +310,7 @@ async function writeSecureCommandOutput(
         return;
     }
 
+    await assertNoSymlinkOrJunctionAncestors(outputPath, { boundaryDirectory: resolveOutputContainmentBoundary(io, outputPath) });
     const temporaryPath = `${outputPath}.tmp-${process.pid}-${randomUUID()}`;
     let fileHandle;
     try {
@@ -256,6 +390,26 @@ export function resolveModemCacheDirectory(io: CliIo): string {
     const home = io.env.HOME?.trim();
     if (home) return path.join(home, '.cache', 'modem');
     return path.join(io.cwd(), '.modem-cache');
+}
+
+/** Chooses the writable subtree whose existing ancestors must remain ordinary directories. */
+function resolveOutputContainmentBoundary(io: CliIo, outputPath: string): string {
+    const currentDirectory = path.resolve(io.cwd());
+    if (isPathInsideOrEqual(outputPath, currentDirectory)) return currentDirectory;
+    const home = io.env.HOME?.trim();
+    if (home && isPathInsideOrEqual(outputPath, path.resolve(home))) return path.resolve(home);
+    const xdgCacheHome = io.env.XDG_CACHE_HOME?.trim();
+    if (xdgCacheHome && isPathInsideOrEqual(outputPath, path.resolve(xdgCacheHome))) return path.resolve(xdgCacheHome);
+    const temporaryDirectory = path.resolve(tmpdir());
+    if (isPathInsideOrEqual(outputPath, temporaryDirectory)) return temporaryDirectory;
+    // Absolute destinations outside known writable roots use the filesystem root as the strict boundary.
+    return path.parse(outputPath).root;
+}
+
+/** True when a path is equal to or nested beneath one resolved directory. */
+function isPathInsideOrEqual(candidatePath: string, boundaryPath: string): boolean {
+    const relative = path.relative(boundaryPath, candidatePath);
+    return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
 /** Converts a payload or list of JSONL records into the exact file/stdout representation. */
