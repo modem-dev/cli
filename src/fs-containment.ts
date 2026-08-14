@@ -5,12 +5,14 @@ import { CliExit } from './cli-errors.ts';
 /** Options for portable ancestor symlink rejection beneath a trusted boundary. */
 export interface FsAncestorContainmentOptions {
     /**
-     * Highest directory the walk inspects (typically `cwd` or `HOME`).
+     * Highest directory the walk reaches (typically `cwd` or `HOME`).
      *
      * Ancestors above this boundary are ignored so platform path aliases such as macOS
      * `/var` → `/private/var` do not block ordinary installs under the temp directory or home.
      */
     readonly boundaryDirectory: string;
+    /** Skip lstat only for a platform-owned alias selected as the trusted boundary itself. */
+    readonly inspectBoundary?: boolean;
 }
 
 /**
@@ -37,6 +39,8 @@ export async function assertNoSymlinkOrJunctionAncestors(
             // treated as install containment failures.
             return;
         }
+
+        if (current === boundary && options.inspectBoundary === false) return;
 
         try {
             const stats = await lstat(current);

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from './cli-errors.ts';
-import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
+import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from './fs-containment.ts';
 import type { CliIo } from './cli-io.ts';
 import { writeSuccessfulCliResponse, type CliOutputFormat } from './cli-output.ts';
 import type { CliHttpResponse } from './http-transport.ts';
@@ -91,7 +91,7 @@ export async function assertCommandOutputWritable(io: CliIo, outputFile: string 
 
     const outputPath = path.resolve(io.cwd(), outputFile);
     if (isProcessBackedCliIo(io)) {
-        await assertNoSymlinkOrJunctionAncestors(outputPath, { boundaryDirectory: resolveOutputContainmentBoundary(io, outputPath) });
+        await assertNoSymlinkOrJunctionAncestors(outputPath, resolveOutputContainmentOptions(io, outputPath));
     }
     let state: string;
     try {
@@ -144,7 +144,7 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
         };
     }
 
-    await assertNoSymlinkOrJunctionAncestors(outputPath, { boundaryDirectory: resolveOutputContainmentBoundary(io, outputPath) });
+    await assertNoSymlinkOrJunctionAncestors(outputPath, resolveOutputContainmentOptions(io, outputPath));
     await io.mkdir(path.dirname(outputPath));
     const fileHandle = await open(outputPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     return {
@@ -310,7 +310,7 @@ async function writeSecureCommandOutput(
         return;
     }
 
-    await assertNoSymlinkOrJunctionAncestors(outputPath, { boundaryDirectory: resolveOutputContainmentBoundary(io, outputPath) });
+    await assertNoSymlinkOrJunctionAncestors(outputPath, resolveOutputContainmentOptions(io, outputPath));
     const temporaryPath = `${outputPath}.tmp-${process.pid}-${randomUUID()}`;
     let fileHandle;
     try {
@@ -392,18 +392,25 @@ export function resolveModemCacheDirectory(io: CliIo): string {
     return path.join(io.cwd(), '.modem-cache');
 }
 
-/** Chooses the writable subtree whose existing ancestors must remain ordinary directories. */
-function resolveOutputContainmentBoundary(io: CliIo, outputPath: string): string {
+/** Chooses the writable subtree whose descendants must remain ordinary directories. */
+function resolveOutputContainmentOptions(io: CliIo, outputPath: string): FsAncestorContainmentOptions {
     const currentDirectory = path.resolve(io.cwd());
-    if (isPathInsideOrEqual(outputPath, currentDirectory)) return currentDirectory;
+    if (isPathInsideOrEqual(outputPath, currentDirectory)) return { boundaryDirectory: currentDirectory };
     const home = io.env.HOME?.trim();
-    if (home && isPathInsideOrEqual(outputPath, path.resolve(home))) return path.resolve(home);
+    if (home && isPathInsideOrEqual(outputPath, path.resolve(home))) return { boundaryDirectory: path.resolve(home) };
     const xdgCacheHome = io.env.XDG_CACHE_HOME?.trim();
-    if (xdgCacheHome && isPathInsideOrEqual(outputPath, path.resolve(xdgCacheHome))) return path.resolve(xdgCacheHome);
+    if (xdgCacheHome && isPathInsideOrEqual(outputPath, path.resolve(xdgCacheHome))) {
+        return { boundaryDirectory: path.resolve(xdgCacheHome) };
+    }
     const temporaryDirectory = path.resolve(tmpdir());
-    if (isPathInsideOrEqual(outputPath, temporaryDirectory)) return temporaryDirectory;
+    if (isPathInsideOrEqual(outputPath, temporaryDirectory)) return { boundaryDirectory: temporaryDirectory };
+    if (process.platform !== 'win32' && isPathInsideOrEqual(outputPath, '/tmp')) {
+        // macOS exposes /tmp as a platform-owned link to /private/tmp. Trust that boundary only;
+        // every project-controlled descendant is still inspected with lstat.
+        return { boundaryDirectory: '/tmp', inspectBoundary: false };
+    }
     // Absolute destinations outside known writable roots use the filesystem root as the strict boundary.
-    return path.parse(outputPath).root;
+    return { boundaryDirectory: path.parse(outputPath).root };
 }
 
 /** True when a path is equal to or nested beneath one resolved directory. */

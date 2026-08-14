@@ -23,6 +23,17 @@ describe('real filesystem command output containment', () => {
         }
     });
 
+    it('allows an ordinary descendant through the trusted POSIX /tmp platform alias', async () => {
+        if (process.platform === 'win32') return;
+        const root = await mkdtemp('/tmp/modem-output-alias-');
+        const io = createProcessCliIo(() => undefined);
+        try {
+            await expect(assertCommandOutputWritable(io, path.join(root, 'result.json'))).resolves.toBeUndefined();
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
     it('reserves real raw output at mode 0600, removes aborts, and receipts completed bytes', async () => {
         const root = await mkdtemp(path.join(tmpdir(), 'modem-output-reservation-'));
         const stdout: string[] = [];
