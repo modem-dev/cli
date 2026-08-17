@@ -2,8 +2,6 @@
 
 Agent-friendly command-line access to the [Modem](https://modem.dev) public API.
 
-> This package is in a prerelease pilot. Install the `next` tag until a stable release is published.
-
 ## Requirements
 
 - Node.js 24 or newer
@@ -12,7 +10,7 @@ Agent-friendly command-line access to the [Modem](https://modem.dev) public API.
 ## Install
 
 ```bash
-npm install --global @modem/cli@next
+npm install --global @modem/cli
 ```
 
 Confirm the installed version:
@@ -88,7 +86,7 @@ Logout removes the local credential file only. Revoke the server-side key from t
 
 ```bash
 pnpm run verify:pack   # packs, installs into an empty production consumer, and runs the installed CLI
-pnpm run release:next
+pnpm run release
 ```
 
 The package uses concrete registry versions, so either pnpm or npm can publish it without package-manager-specific protocol rewriting.

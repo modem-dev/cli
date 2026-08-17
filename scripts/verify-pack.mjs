@@ -4,8 +4,8 @@
  *
  * This is a release-time check rather than a unit test: it shells out to `pnpm pack`, which runs the
  * full `prepack` and takes the pnpm store lock, so it stays separate from the test suite. Run it
- * before `pnpm run release:next`; the two things it
- * catches are a published manifest pnpm cannot resolve, and a `files` list that omits an artifact the
+ * before `pnpm run release`; the two things it catches are a published manifest pnpm cannot resolve,
+ * and a `files` list that omits an artifact the
  * CLI needs at runtime. It installs the tarball in a separate consumer project instead of borrowing
  * this checkout's node_modules, so missing production dependencies cannot be masked.
  */

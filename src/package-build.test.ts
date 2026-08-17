@@ -9,6 +9,10 @@ const packageManifestSchema = z.object({
     version: z.string(),
     files: z.array(z.string()),
     dependencies: z.record(z.string(), z.string()),
+    publishConfig: z.object({
+        access: z.string(),
+        tag: z.string().optional(),
+    }),
     scripts: z.record(z.string(), z.string()),
 });
 
@@ -40,8 +44,11 @@ describe('publishable package', () => {
         const manifest = readPackageManifest();
 
         expect(Object.values(manifest.dependencies)).not.toContainEqual(expect.stringMatching(/^(?:catalog|workspace):/));
+        expect(manifest.version).not.toContain('-');
+        expect(manifest.publishConfig).toEqual({ access: 'public' });
         expect(manifest.scripts.prepublishOnly).toBeUndefined();
-        expect(manifest.scripts['release:next']).toMatch(/^pnpm run verify:pack && pnpm publish/);
+        expect(manifest.scripts.release).toBe('pnpm run verify:pack && pnpm publish --access public');
+        expect(Object.keys(manifest.scripts).filter((scriptName) => scriptName.startsWith('release'))).toEqual(['release']);
     });
 
     it('ships every artifact the packed CLI needs at runtime, and verifies a clean consumer install', () => {
