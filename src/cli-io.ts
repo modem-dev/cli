@@ -8,6 +8,11 @@ export interface CliWriteFileOptions {
     readonly mode?: number;
 }
 
+/** Optional source-byte bound for text reads; the limit is enforced before decoded text is retained. */
+export interface CliReadTextOptions {
+    readonly maxBytes?: number;
+}
+
 /** Safe path state required by bundled skill status and link installation. */
 export type CliPathState =
     | { readonly kind: 'missing' }
@@ -42,8 +47,9 @@ export interface CliIo {
     mkdir(path: string, options?: CliMkdirOptions): Promise<void>;
     /** Reads one secret from the terminal without echoing it. Rejects when stdin is not interactive. */
     promptSecret(prompt: string): Promise<string>;
-    readFile(path: string): Promise<string>;
-    readStdin(): Promise<string>;
+    readFile(path: string, options?: CliReadTextOptions): Promise<string>;
+    /** Reads stdin with an optional byte bound; pipe lifetime remains caller-controlled and has no idle timeout. */
+    readStdin(options?: CliReadTextOptions): Promise<string>;
     removeFile(path: string): Promise<void>;
     /** Removes a directory link without following it, so a stale skill link can be repaired in place. */
     removeDirectoryLink(path: string): Promise<void>;

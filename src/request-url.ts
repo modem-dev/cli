@@ -18,7 +18,13 @@ export function resolveApiRequestUrl(baseUrl: URL, rawPath: string, queryEntries
     const queryStart = rawPath.indexOf('?');
     const rawPathname = queryStart === -1 ? rawPath : rawPath.slice(0, queryStart);
     const rawQuery = queryStart === -1 ? '' : rawPath.slice(queryStart + 1);
-    if (!rawPath || rawPath.startsWith('//') || rawPath.includes('\\') || rawPath.includes('#') || /^[a-z][a-z\d+.-]*:/iu.test(rawPathname)) {
+    if (
+        !rawPath ||
+        rawPath.startsWith('//') ||
+        rawPath.includes('\\') ||
+        rawPath.includes('#') ||
+        /^[a-z][a-z\d+.-]*:/iu.test(rawPathname)
+    ) {
         throw new CliExit('Request path must be a relative path beneath the API root', 3);
     }
 

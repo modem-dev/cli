@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { onTestFinished } from 'vitest';
@@ -55,6 +55,22 @@ describe('credential store', () => {
         expect((await stat(credentialPath)).mode & 0o777).toBe(0o600);
         expect(await readdir(credentialDirectory)).toEqual(['credentials.json']);
         expect(await readStoredCredential(io)).toEqual({ api_key: TEST_CLI_API_KEY });
+    });
+
+    it.runIf(process.platform !== 'win32')('rejects a credential-directory symlink without chmodding or writing its target', async () => {
+        const temporaryRoot = await mkdtemp(path.join(tmpdir(), 'modem-credential-link-'));
+        onTestFinished(async () => rm(temporaryRoot, { recursive: true, force: true }));
+        const temporaryHome = path.join(temporaryRoot, 'home');
+        const unrelatedDirectory = path.join(temporaryRoot, 'unrelated');
+        await mkdir(temporaryHome);
+        await mkdir(unrelatedDirectory, { mode: 0o755 });
+        await symlink(unrelatedDirectory, path.join(temporaryHome, '.modem'), 'dir');
+        const processIo = createProcessCliIo(() => undefined);
+        const io = { ...processIo, env: { HOME: temporaryHome }, cwd: () => temporaryHome };
+
+        await expect(writeStoredCredential(io, TEST_CLI_API_KEY)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED' });
+        expect((await stat(unrelatedDirectory)).mode & 0o777).toBe(0o755);
+        await expect(access(path.join(unrelatedDirectory, 'credentials.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
     it('resolves the credential path under HOME, never XDG_CONFIG_HOME', () => {

@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from './cli-errors.ts';
-import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from './fs-containment.ts';
 import type { CliIo } from './cli-io.ts';
 import { writeSuccessfulCliResponse, type CliOutputFormat } from './cli-output.ts';
+import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from './fs-containment.ts';
 import type { CliHttpResponse } from './http-transport.ts';
 import { renderTerminalSafeText } from './terminal-safe-text.ts';
 
@@ -16,8 +16,8 @@ export const DEFAULT_ARTIFACT_READ_BYTES = 16_384;
 const positiveIntegerSchema = z.coerce.number().int().positive();
 
 /** Options for rendering, externalizing, or streaming one successful command payload. */
-export interface CommandPayloadOptions {
-    readonly payload: unknown;
+export interface CommandPayloadOptions<Payload, JsonLine = Payload> {
+    readonly payload: Payload;
     /** Exact non-JSON response bytes; when present, serialization and artifact hashing use this text directly. */
     readonly rawContents?: string;
     readonly response: CliHttpResponse;
@@ -31,7 +31,7 @@ export interface CommandPayloadOptions {
         readonly pagesFetched: number;
         readonly complete: boolean;
     };
-    readonly jsonLines?: readonly unknown[];
+    readonly jsonLines?: readonly JsonLine[];
     /**
      * Recovery steps appended to the receipt when the payload is written somewhere the caller cannot see.
      *
@@ -74,8 +74,8 @@ const OUTPUT_DESTINATION_FAILURE_CODES = new Set([
 ]);
 
 /** True when a failure came from the output destination rather than from the request the command sent. */
-export function isCliOutputDestinationFailure(error: unknown): error is CliExit {
-    return error instanceof CliExit && OUTPUT_DESTINATION_FAILURE_CODES.has(error.code);
+export function isCliOutputDestinationFailure(cause: unknown): cause is CliExit {
+    return cause instanceof CliExit && OUTPUT_DESTINATION_FAILURE_CODES.has(cause.code);
 }
 
 /**
@@ -151,7 +151,14 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
         path: outputPath,
         write: async (chunk) => {
             try {
-                await fileHandle.write(chunk);
+                let persistedByteCount = 0;
+                while (persistedByteCount < chunk.byteLength) {
+                    const { bytesWritten } = await fileHandle.write(chunk, persistedByteCount, chunk.byteLength - persistedByteCount);
+                    if (bytesWritten === 0) {
+                        throw new Error('CLI raw output write made no progress');
+                    }
+                    persistedByteCount += bytesWritten;
+                }
                 sha256.update(chunk);
                 byteCount += chunk.byteLength;
             } catch (cause) {
@@ -206,18 +213,23 @@ function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number,
                     '0',
                     '--sha256',
                     sha256,
+                    '--artifact-format',
+                    'raw',
                     '--format',
                     'json',
                 ],
             },
         ],
     };
-    io.writeStdout(`${JSON.stringify(receipt)}\n`);
+    writeCliOutputReceipt(io, receipt);
     writeResponseMetadata(io, response);
 }
 
 /** Writes one payload inline, to an explicit file, or to a deterministic cache artifact when it exceeds budget. */
-export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayloadOptions): Promise<void> {
+export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
+    io: CliIo,
+    options: CommandPayloadOptions<Payload, JsonLine>,
+): Promise<void> {
     const effectiveFormat = options.format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
     const serialized =
         options.rawContents === undefined
@@ -247,16 +259,12 @@ export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayl
         const receipt: CliOutputReceipt = {
             path: outputPath,
             format: extension,
-            ...(options.itemCount === undefined ? {} : { item_count: options.itemCount }),
-            ...(options.pagination === undefined
-                ? {}
-                : {
-                      total_count: options.pagination.totalCount,
-                      page: options.pagination.page,
-                      limit: options.pagination.limit,
-                      pages_fetched: options.pagination.pagesFetched,
-                      complete: options.pagination.complete,
-                  }),
+            item_count: options.itemCount,
+            total_count: options.pagination?.totalCount,
+            page: options.pagination?.page,
+            limit: options.pagination?.limit,
+            pages_fetched: options.pagination?.pagesFetched,
+            complete: options.pagination?.complete,
             byte_count: byteCount,
             sha256,
             automatic: shouldCreateArtifact,
@@ -274,6 +282,8 @@ export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayl
                         '0',
                         '--sha256',
                         sha256,
+                        '--artifact-format',
+                        extension,
                         '--format',
                         'json',
                     ],
@@ -281,7 +291,7 @@ export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayl
                 ...(options.nextSteps ?? []),
             ],
         };
-        io.writeStdout(`${JSON.stringify(receipt)}\n`);
+        writeCliOutputReceipt(io, receipt);
         writeResponseMetadata(io, options.response);
         return;
     }
@@ -290,6 +300,13 @@ export async function writeBoundedCommandPayload(io: CliIo, options: CommandPayl
     const inlineContents = io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized;
     if (inlineContents) io.writeStdout(inlineContents.endsWith('\n') ? inlineContents : `${inlineContents}\n`);
     writeResponseMetadata(io, options.response);
+}
+
+/** Writes a receipt byte-faithfully for pipes and with terminal controls escaped for interactive stdout. */
+function writeCliOutputReceipt(io: CliIo, receipt: CliOutputReceipt): void {
+    const serializedReceipt = JSON.stringify(receipt);
+    const renderedReceipt = io.stdoutIsTTY ? renderTerminalSafeText(serializedReceipt, { preserveLineFeeds: true }) : serializedReceipt;
+    io.writeStdout(`${renderedReceipt}\n`);
 }
 
 /** Creates a mode-0600 output without following or replacing the destination; deterministic artifacts may be reused by hash. */
@@ -320,8 +337,8 @@ async function writeSecureCommandOutput(
         await fileHandle.close();
         fileHandle = undefined;
         await link(temporaryPath, outputPath);
-    } catch (error) {
-        if (isNodeErrorCode(error, 'EEXIST') || isNodeErrorCode(error, 'ELOOP')) {
+    } catch (cause) {
+        if (isNodeErrorCode(cause, 'EEXIST') || isNodeErrorCode(cause, 'ELOOP')) {
             const state = await inspectRealOutputPath(outputPath);
             if (state === 'symlink') throw createOutputSymlinkError(outputPath);
             if (allowIdenticalExistingArtifact && state === 'file') {
@@ -335,11 +352,11 @@ async function writeSecureCommandOutput(
             }
             throw createOutputExistsError(outputPath);
         }
-        throw error;
+        throw cause;
     } finally {
         await fileHandle?.close();
-        await unlink(temporaryPath).catch((error: unknown) => {
-            if (!isNodeErrorCode(error, 'ENOENT')) throw error;
+        await unlink(temporaryPath).catch((cause: unknown) => {
+            if (!isNodeErrorCode(cause, 'ENOENT')) throw cause;
         });
     }
 }
@@ -356,9 +373,9 @@ async function inspectRealOutputPath(outputPath: string): Promise<'file' | 'syml
         if (stats.isSymbolicLink()) return 'symlink';
         if (stats.isFile()) return 'file';
         return 'other';
-    } catch (error) {
-        if (isNodeErrorCode(error, 'ENOENT')) return 'missing';
-        throw error;
+    } catch (cause) {
+        if (isNodeErrorCode(cause, 'ENOENT')) return 'missing';
+        throw cause;
     }
 }
 
@@ -379,8 +396,8 @@ function createOutputSymlinkError(outputPath: string): CliExit {
 }
 
 /** Narrows filesystem failures by their stable Node error code. */
-export function isNodeErrorCode(error: unknown, code: string): error is NodeJS.ErrnoException {
-    return error instanceof Error && 'code' in error && error.code === code;
+export function isNodeErrorCode(cause: unknown, code: string): cause is NodeJS.ErrnoException {
+    return cause instanceof Error && 'code' in cause && cause.code === code;
 }
 
 /** Resolves the cache root used for deterministic large-output artifacts. */
@@ -420,7 +437,7 @@ function isPathInsideOrEqual(candidatePath: string, boundaryPath: string): boole
 }
 
 /** Converts a payload or list of JSONL records into the exact file/stdout representation. */
-function serializeCommandPayload(payload: unknown, format: CliOutputFormat, jsonLines?: readonly unknown[]): string {
+function serializeCommandPayload<Payload, JsonLine>(payload: Payload, format: CliOutputFormat, jsonLines?: readonly JsonLine[]): string {
     if (format === 'jsonl') {
         const records = jsonLines ?? [payload];
         return records.map((record) => JSON.stringify(record)).join('\n') + (records.length === 0 ? '' : '\n');

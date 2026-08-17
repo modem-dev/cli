@@ -1,6 +1,7 @@
 {
     "$schema": "./node_modules/oxlint/configuration_schema.json",
     "plugins": ["import", "jest", "vitest", "promise"],
+    "jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
     "categories": {
         "correctness": "warn",
         "suspicious": "off",
@@ -16,10 +17,8 @@
     "options": {
         "reportUnusedDisableDirectives": "off",
         "denyWarnings": true,
-        // Off until type-aware rule burn-down: tsgolint v7 builds TS programs even with
-        // type-aware rules disabled (~6.5s vs ~0.5s). `oxlint-tsgolint@7` stays installed;
-        // flip to true when enabling rules (see roadmap below). Profile with `pnpm lint:timings`.
-        "typeAware": false,
+        // Match the Modem repository's type-aware pipeline through oxlint-tsgolint v7.
+        "typeAware": true,
         "typeCheck": false,
     },
     "ignorePatterns": [
@@ -28,14 +27,42 @@
         "**/.wrangler",
         "**/migrations/meta",
         "**/.turbo",
+        "**/.conductor",
         "**/.dev.vars",
         "**/.env",
         "**/worker-configuration.d.ts",
         "**/.next",
         "**/env.d.ts",
-        ".claude/worktrees",
+        ".agent/**",
+        ".agents/**",
+        ".claude/**",
+        ".codex/**",
+        ".continue/**",
+        ".cursor/**",
+        ".deepsec/**",
+        ".gemini/**",
+        ".opencode/**",
+        ".pi/**",
+        ".roo/**",
+        ".windsurf/**",
+        "tools/oxlint/anti-slop/**",
     ],
     "rules": {
+        "anti-slop/no-chained-type-assertions": "error",
+        "anti-slop/no-conditional-empty-object-spread": "error",
+        "anti-slop/no-known-value-widening": "error",
+        "anti-slop/no-module-mocking": "error",
+        "anti-slop/no-object-parameters": "error",
+        "anti-slop/no-reflect-apply": "error",
+        "anti-slop/no-reflect-get": "error",
+        "anti-slop/no-runtime-typeof": "error",
+        "anti-slop/no-shape-in-symbol-names": "error",
+        "anti-slop/no-unknown-parameters": "error",
+        "anti-slop/no-unknown-returns": "error",
+        "anti-slop/no-unknown-type-aliases": "error",
+        "anti-slop/no-unsafe-dictionary-type": "error",
+        "anti-slop/no-widen-then-assert": "error",
+        "anti-slop/require-safety-comment-for-type-assertion": "error",
         "eslint/no-unused-vars": [
             "error",
             {
@@ -59,17 +86,16 @@
             },
         ],
         "unicorn/numeric-separators-style": "off",
-        // oxlint 1.75 + tsgolint v7 expand correctness/type-aware defaults; keep noisy rules off until burn-down.
-        "unicorn/prefer-at": "off",
+        "unicorn/prefer-at": "warn",
         "unicorn/no-useless-fallback-in-spread": "off",
         "unicorn/no-useless-spread": "off",
         "unicorn/prefer-string-starts-ends-with": "off",
         "unicorn/no-thenable": "off",
-        "typescript/no-non-null-assertion": "off",
+        "typescript/no-non-null-assertion": "warn",
         "typescript/prefer-as-const": "warn",
-        "typescript/only-throw-error": "off",
-        "typescript/unified-signatures": "off",
-        "typescript/no-explicit-any": "off",
+        "typescript/only-throw-error": "warn",
+        "typescript/unified-signatures": "error",
+        "typescript/no-explicit-any": "warn",
         "jest/expect-expect": "off",
         "vitest/expect-expect": "off",
         "import/namespace": "off",
@@ -85,7 +111,7 @@
                 "additionalTestBlockFunctions": ["fcTest.prop"],
             },
         ],
-        // Type-aware rules: keep off until burn-down. Re-enable with `options.typeAware: true`.
+        // Type-aware pipeline is active; enable these rules after their separate behavior-focused burn-down.
         "typescript/no-floating-promises": "off",
         "typescript/await-thenable": "off",
         // Auto-enabled by tsgolint v7 when `options.typeAware` is true — pin off until then.

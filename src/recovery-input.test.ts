@@ -6,6 +6,7 @@ import {
     assertRecoveryInputSha256,
     calculateRecoveryInputSha256,
     createRecoveryInputReference,
+    removeRecoveryInputReference,
 } from './recovery-input.ts';
 import { createTestCliIo } from './test-cli-io.ts';
 
@@ -36,6 +37,19 @@ describe('recovery input references', () => {
         expect(JSON.stringify(reference)).not.toContain('token=secret');
     });
 
+    it('removes registered private sidecars without exposing their paths in serialized output', async () => {
+        const io = createTestCliIo({ env: { HOME: '/home/test' } });
+        const sidecar = await createRecoveryInputReference(io, '-', 'private body');
+        const reference = await createRecoveryInputReference(io, '-', '{"version":2}', {
+            cleanupReferences: [sidecar],
+        });
+
+        expect(JSON.stringify(reference)).not.toContain(sidecar.argument);
+        await removeRecoveryInputReference(io, reference);
+        expect(io.files.has(reference.argument.slice(1))).toBe(false);
+        expect(io.files.has(sidecar.argument.slice(1))).toBe(false);
+    });
+
     it('rejects changed bytes before replay execution', () => {
         const reviewed = '{"name":"reviewed"}';
         const expectedSha256 = calculateRecoveryInputSha256(reviewed);
@@ -63,9 +77,7 @@ describe('recovery input references', () => {
             const io = createProcessCliIo(() => undefined);
 
             const references = await Promise.all(
-                Array.from({ length: 16 }, (_value, index) =>
-                    createRecoveryInputReference(io, '-', JSON.stringify({ request: index })),
-                ),
+                Array.from({ length: 16 }, (_value, index) => createRecoveryInputReference(io, '-', JSON.stringify({ request: index }))),
             );
 
             expect(references).toHaveLength(16);

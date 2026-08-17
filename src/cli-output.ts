@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
-import { chmod, lstat, mkdir, readFile, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, constants, lstat, mkdir, open, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { styleText } from 'node:util';
-import { InvalidArgumentError, type Command } from 'commander';
+import { InvalidArgumentError, type Command, type OutputConfiguration } from 'commander';
 import { z } from 'zod';
+import { readBoundedUtf8Chunks, readUtf8FileWithLimit } from './bounded-text-input.ts';
 import { createCliFailurePayload, CliExit } from './cli-errors.ts';
 import type { CliCommandResult, CliIo, CliRunCommandOptions } from './cli-io.ts';
 import type { CliHttpResponse } from './http-contracts.ts';
@@ -48,21 +49,15 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             }
         },
         mkdir: async (path, options) => {
+            if (options?.mode !== undefined) await rejectDirectoryLinkLeaf(path);
             await mkdir(path, { recursive: true, mode: options?.mode });
-            if (options?.mode !== undefined) await chmod(path, options.mode);
+            if (options?.mode !== undefined) await chmodDirectoryDescriptor(path, options.mode);
         },
         promptSecret: (prompt) => readSecretFromTerminal(prompt),
-        readFile: (path) => readFile(path, 'utf8'),
-        readStdin: () => {
-            stdinPromise ??= new Promise<string>((resolve, reject) => {
-                let contents = '';
-                process.stdin.setEncoding('utf8');
-                process.stdin.on('data', (chunk: string) => {
-                    contents += chunk;
-                });
-                process.stdin.on('end', () => resolve(contents));
-                process.stdin.on('error', reject);
-            });
+        readFile: (path, options) => readUtf8FileWithLimit(path, options),
+        readStdin: (options) => {
+            stdinPromise ??=
+                options?.maxBytes === undefined ? readUnboundedProcessStdin() : readBoundedUtf8Chunks(process.stdin, options.maxBytes);
             return stdinPromise;
         },
         removeFile: async (path) => {
@@ -81,6 +76,19 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
         writeStdout: (text) => process.stdout.write(text),
         writeStderr: (text) => process.stderr.write(text),
     };
+}
+
+/** Preserves the legacy unbounded stdin behavior for callers that do not opt into a byte limit. */
+function readUnboundedProcessStdin(): Promise<string> {
+    return new Promise((resolve, reject) => {
+        let contents = '';
+        process.stdin.setEncoding('utf8');
+        process.stdin.on('data', (chunk: string) => {
+            contents += chunk;
+        });
+        process.stdin.on('end', () => resolve(contents));
+        process.stdin.on('error', reject);
+    });
 }
 
 /**
@@ -143,7 +151,7 @@ function runChildProcess(command: string, args: readonly string[], options?: Cli
 function readSecretFromTerminal(prompt: string): Promise<string> {
     return new Promise((resolve, reject) => {
         const input = process.stdin;
-        if (!input.isTTY || typeof input.setRawMode !== 'function') {
+        if (!input.isTTY) {
             reject(
                 new CliExit('A secret can only be entered from an interactive terminal', 3, {
                     code: 'CLI_PROMPT_NOT_INTERACTIVE',
@@ -194,18 +202,44 @@ function readSecretFromTerminal(prompt: string): Promise<string> {
 }
 
 /** Writes command help and parser diagnostics through the shared output boundary. */
-export function createCommanderOutput(io: CliIo): {
-    writeOut: (text: string) => void;
-    writeErr: (text: string) => void;
-    getOutHelpWidth: () => number;
-    getErrHelpWidth: () => number;
-} {
+export function createCommanderOutput(io: CliIo): OutputConfiguration {
     return {
         writeOut: (text) => io.writeStdout(text),
         writeErr: (text) => io.writeStderr(text),
+        outputError: (text, write) => {
+            write(io.stderrIsTTY ? renderTerminalSafeText(text, { preserveLineFeeds: true }) : text);
+        },
         getOutHelpWidth: () => 80,
         getErrHelpWidth: () => 80,
     };
+}
+
+/** Rejects a symlink or junction directory leaf before recursive mkdir can follow it. */
+async function rejectDirectoryLinkLeaf(directoryPath: string): Promise<void> {
+    try {
+        const stats = await lstat(directoryPath);
+        if (stats.isSymbolicLink()) throw new Error(`CLI directory path is a symlink or junction: ${directoryPath}`);
+    } catch (cause) {
+        if (cause instanceof Error && 'code' in cause && cause.code === 'ENOENT') return;
+        throw cause;
+    }
+}
+
+/** Applies a directory mode through an O_NOFOLLOW descriptor, never through a followed pathname. */
+async function chmodDirectoryDescriptor(directoryPath: string, mode: number): Promise<void> {
+    await rejectDirectoryLinkLeaf(directoryPath);
+    // Windows ACLs do not implement POSIX directory modes, and Node cannot open directory handles for
+    // fchmod there. The leaf rejection still prevents a junction from being followed.
+    if (process.platform === 'win32') return;
+    const directoryHandle = await open(directoryPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+        if (!(await directoryHandle.stat()).isDirectory()) {
+            throw new Error(`CLI directory path is not a directory: ${directoryPath}`);
+        }
+        await directoryHandle.chmod(mode);
+    } finally {
+        await directoryHandle.close();
+    }
 }
 
 /** Writes a successful response body to stdout and response metadata to stderr. */
@@ -239,13 +273,13 @@ export function applyJsonFormatAlias(actionCommand: Command): void {
 }
 
 /** Writes one structured payload as a single JSON line, indented only when `pretty` was requested. */
-export function writeJsonPayload(io: CliIo, payload: unknown, format: CliOutputFormat | undefined): void {
+export function writeJsonPayload<Payload>(io: CliIo, payload: Payload, format: CliOutputFormat | undefined): void {
     const serialized = JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined);
     io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
 }
 
 /** Writes a discovery payload, indenting for a human at a TTY unless compact output was requested. */
-export function writeDiscoveryPayload(io: CliIo, payload: unknown, compact = false): void {
+export function writeDiscoveryPayload<Payload>(io: CliIo, payload: Payload, compact = false): void {
     const serialized = JSON.stringify(payload, undefined, compact ? undefined : io.stdoutIsTTY ? 2 : undefined);
     io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
 }
@@ -278,7 +312,8 @@ export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFor
     const metadata = error.status === undefined ? '' : formatResponseMetadata(error.status, error.requestId, error.retryAfter);
     if (format === 'jsonl') {
         const payload = createCliFailurePayload(error);
-        io.writeStderr(`${JSON.stringify(payload)}\n`);
+        const serialized = JSON.stringify(payload);
+        io.writeStderr(`${io.stderrIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
         if (metadata) io.writeStderr(`${decorateFailure(io, metadata)}\n`);
         return;
     }

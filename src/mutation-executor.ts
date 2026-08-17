@@ -5,6 +5,19 @@ import { classifyApiResponse, sendApiRequest } from './http-transport.ts';
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 
+interface MutationResponseClassificationOptions {
+    readonly secrets: readonly string[];
+    readonly nextSteps?: readonly CliNextStep[];
+    readonly retryNextStep?: CliNextStep;
+    readonly idempotencyKey?: string;
+}
+
+interface MutationOutcomeFields {
+    readonly request_outcome: 'applied' | 'unknown';
+    readonly request_status?: number;
+    readonly idempotency_key?: string;
+}
+
 /** Input for one idempotency-keyed mutation whose unknown outcome must remain replayable. */
 export interface IdempotentMutationRequest {
     readonly fetchImplementation: CliFetch;
@@ -36,38 +49,47 @@ export async function executeIdempotentMutation(request: IdempotentMutationReque
         });
     }
 
-    return classifyApiResponse(response, {
+    let classificationOptions: MutationResponseClassificationOptions = {
         secrets: request.secrets,
         nextSteps: request.failureNextSteps,
-        ...(request.retryStep === undefined ? {} : { retryNextStep: request.retryStep }),
-        ...(request.idempotencyKey === undefined ? {} : { idempotencyKey: request.idempotencyKey }),
-    });
+    };
+    if (request.retryStep !== undefined) {
+        classificationOptions = { ...classificationOptions, retryNextStep: request.retryStep };
+    }
+    if (request.idempotencyKey !== undefined) {
+        classificationOptions = { ...classificationOptions, idempotencyKey: request.idempotencyKey };
+    }
+    return classifyApiResponse(response, classificationOptions);
 }
 
 /** Reclassifies a post-send output failure without losing an already-applied mutation or its replay key. */
-export function createAppliedMutationOutputFailure(
-    cause: unknown,
+export function createAppliedMutationOutputFailure<Cause>(
+    cause: Cause,
     response: CliHttpResponse,
     idempotencyKey: string | undefined,
     replayStep: CliNextStep | undefined,
-): unknown {
+): Cause | CliExit {
     if (!(cause instanceof CliExit) || cause.outputAlreadyWritten) return cause;
     const replaySteps = replayStep === undefined ? [] : [replayStep];
+    let outcomeFields: MutationOutcomeFields = {
+        request_outcome: 'applied',
+        request_status: response.status,
+    };
+    if (idempotencyKey !== undefined) {
+        outcomeFields = { ...outcomeFields, idempotency_key: idempotencyKey };
+    }
     return new CliExit(cause.message, cause.exitCode, {
         code: cause.code,
-        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
-        safeDetails: mergeSafeDetails(cause.safeDetails, {
-            request_outcome: 'applied',
-            request_status: response.status,
-            ...(idempotencyKey === undefined ? {} : { idempotency_key: idempotencyKey }),
-        }),
+        idempotencyKey,
+        safeDetails: mergeSafeDetails(cause.safeDetails, outcomeFields),
         nextSteps: [...replaySteps, ...cause.nextSteps],
         cause,
     });
 }
 
 /** Adds outcome fields only when an existing safe-details value is a JSON object. */
-function mergeSafeDetails(existingDetails: unknown, fields: Record<string, unknown>): Record<string, unknown> {
+function mergeSafeDetails(existingDetails: CliExit['safeDetails'], fields: MutationOutcomeFields) {
     const existingResult = jsonObjectSchema.safeParse(existingDetails);
-    return { ...(existingResult.success ? existingResult.data : {}), ...fields };
+    const existingFields = existingResult.success ? existingResult.data : {};
+    return { ...existingFields, ...fields };
 }

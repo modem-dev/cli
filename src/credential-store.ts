@@ -3,6 +3,8 @@ import path from 'node:path';
 import { z } from 'zod';
 import { CliExit } from './cli-errors.ts';
 import type { CliIo } from './cli-io.ts';
+import { isProcessBackedCliIo } from './command-output.ts';
+import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
 import { isValidHttpHeaderValue } from './http-header-value.ts';
 
 /**
@@ -68,7 +70,10 @@ async function writeCredentialFile(io: CliIo, serialized: string): Promise<void>
     const credentialPath = resolveCredentialFilePath(io);
     const temporaryPath = `${credentialPath}.tmp-${randomUUID()}`;
     try {
+        await assertCredentialDirectoryIsSafe(io, credentialPath);
         await io.mkdir(path.dirname(credentialPath), { mode: 0o700 });
+        // Check again after creation so neither chmod nor the temporary write follows a directory-link leaf.
+        await assertCredentialDirectoryIsSafe(io, credentialPath);
         await io.writeFile(temporaryPath, `${serialized}\n`, { mode: 0o600 });
         await io.renameFile(temporaryPath, credentialPath);
     } catch (cause) {
@@ -79,6 +84,19 @@ async function writeCredentialFile(io: CliIo, serialized: string): Promise<void>
             cause,
         });
     }
+}
+
+/** Refuses credential writes through a symlink or junction beneath the configured HOME boundary. */
+async function assertCredentialDirectoryIsSafe(io: CliIo, credentialPath: string): Promise<void> {
+    const credentialDirectory = path.dirname(credentialPath);
+    const state = await io.inspectPath(credentialDirectory);
+    if (state.kind === 'symlink') {
+        throw new Error(`Modem credential directory is a symlink or junction: ${credentialDirectory}`);
+    }
+    if (!isProcessBackedCliIo(io)) return;
+    const home = io.env.HOME?.trim();
+    if (!home) return;
+    await assertNoSymlinkOrJunctionAncestors(credentialPath, { boundaryDirectory: home });
 }
 
 /** Validates a serialized record, discarding anything outside the strict one-field schema. */

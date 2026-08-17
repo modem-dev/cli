@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { z } from 'zod';
 import { createModemCliCommand } from './api-command.ts';
 import { createProcessCliIo } from './cli-output.ts';
 import { loadAgentCommandDefinitions } from './openapi-command-catalog.ts';
@@ -23,6 +24,9 @@ const helpCommandGroups = [
             .map(({ resource }) => resource),
     ),
 ];
+const packageMetadataSchema = z.object({ version: z.string() });
+const outputFileReceiptSchema = z.object({ path: z.string(), sha256: z.string() });
+const exitCodeSchema = z.number();
 
 describe('modem bin', () => {
     it('runs the actual bin help without an API key', async () => {
@@ -44,7 +48,9 @@ describe('modem bin', () => {
     });
 
     it('reads the published package version for the actual bin', async () => {
-        const packageMetadata = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+        const packageMetadata = packageMetadataSchema.parse(
+            JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')),
+        );
         const result = await runModemBin(['--version']);
 
         expect(result.exitCode).toBe(0);
@@ -146,7 +152,7 @@ describe('modem bin', () => {
 
         try {
             await createCommand().parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--output-file', freshPath, '--format', 'json']);
-            const receipt = JSON.parse(stdout.join('')) as { path: string; sha256: string };
+            const receipt = outputFileReceiptSchema.parse(JSON.parse(stdout.join('')));
             expect(receipt.path).toBe(freshPath);
             expect(receipt.sha256).toBe(createHash('sha256').update('{"created":true}').digest('hex'));
             expect(await readFile(freshPath, 'utf8')).toBe('{"created":true}');
@@ -207,11 +213,12 @@ async function runModemBin(arguments_: readonly string[]): Promise<ModemBinResul
                         resolve({ exitCode: 0, stdout, stderr });
                         return;
                     }
-                    if (typeof error.code !== 'number') {
+                    const exitCodeResult = exitCodeSchema.safeParse(error.code);
+                    if (!exitCodeResult.success) {
                         reject(error);
                         return;
                     }
-                    resolve({ exitCode: error.code, stdout, stderr });
+                    resolve({ exitCode: exitCodeResult.data, stdout, stderr });
                 },
             );
         });

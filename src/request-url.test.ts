@@ -18,9 +18,9 @@ describe('resolveApiRequestUrl', () => {
     });
 
     it('preserves encoded query bytes even while appending new query options', () => {
-        expect(
-            resolveApiRequestUrl(baseUrl, 'topics?separator=%252F&traversal=%252e%252e%252Fadmin', ['limit=10']).href,
-        ).toBe('https://api.test/api/v1/topics?separator=%252F&traversal=%252e%252e%252Fadmin&limit=10');
+        expect(resolveApiRequestUrl(baseUrl, 'topics?separator=%252F&traversal=%252e%252e%252Fadmin', ['limit=10']).href).toBe(
+            'https://api.test/api/v1/topics?separator=%252F&traversal=%252e%252e%252Fadmin&limit=10',
+        );
     });
 
     it.each([

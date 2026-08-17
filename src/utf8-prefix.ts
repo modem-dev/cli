@@ -10,7 +10,7 @@ export function decodeUtf8Prefix(
     bytes: Buffer,
     maximumBytes: number,
 ): { readonly content: string; readonly byteCount: number } | undefined {
-    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
     const start = Math.min(maximumBytes, bytes.byteLength);
     for (let byteCount = start; byteCount >= Math.max(0, start - MAX_UTF8_CONTINUATION_BYTES); byteCount -= 1) {
         try {

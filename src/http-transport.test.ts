@@ -1,5 +1,18 @@
-import { CliExit, mapHttpStatusToExitCode } from './cli-errors.ts';
-import { classifyApiResponse, parseApiResponseBody, sendApiRequest } from './http-transport.ts';
+import { CliExit, createCliFailurePayload, mapHttpStatusToExitCode } from './cli-errors.ts';
+import {
+    classifyApiResponse,
+    MAX_HTTP_RESPONSE_BODY_BYTES,
+    MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+    MAX_EXECUTABLE_RETRY_AFTER_SECONDS,
+    parseApiResponseBody,
+    sendApiRequest,
+} from './http-transport.ts';
+
+/** Requires a caught transport failure before tests inspect its safe structured fields. */
+function requireCliExit(cause: unknown): CliExit {
+    if (!(cause instanceof CliExit)) throw new Error('Expected the HTTP transport to throw CliExit');
+    return cause;
+}
 
 describe('HTTP transport', () => {
     it.each([
@@ -34,6 +47,32 @@ describe('HTTP transport', () => {
         expect(capturedInit?.redirect).toBe('manual');
         expect(response.rawText).toBe('{"ok":true}');
         expect(response.parsedBody).toEqual({ ok: true });
+    });
+
+    it('redacts successful decoded JSON, raw text, and output metadata before returning it', () => {
+        const knownSecret = 'successful-response-secret';
+        const rawText = JSON.stringify({ value: knownSecret, password: 'unrecognized-field-secret' });
+        const response = classifyApiResponse(
+            {
+                status: 200,
+                headers: new Headers({
+                    'Content-Type': `Application/Json; reflected=${knownSecret}`,
+                    'Request-Id': `request-${knownSecret}`,
+                    'Retry-After': `retry-${knownSecret}`,
+                }),
+                rawText,
+                parsedBody: JSON.parse(rawText),
+            },
+            { secrets: [knownSecret] },
+        );
+
+        expect(response.parsedBody).toEqual({ value: '[REDACTED]', password: '[REDACTED]' });
+        expect(response.rawText).toBe('{"value":"[REDACTED]","password":"unrecognized-field-secret"}');
+        expect(response.headers.get('content-type')).toBe('application/json');
+        expect(response.headers.get('request-id')).toBe('request-[REDACTED]');
+        expect(response.headers.get('retry-after')).toBe('retry-[REDACTED]');
+        expect(JSON.stringify(response.parsedBody)).not.toContain(knownSecret);
+        expect(response.rawText).not.toContain(knownSecret);
     });
 
     it('treats a truly empty body as absent, a literal JSON null as null, and falls back for malformed declared JSON', () => {
@@ -79,7 +118,7 @@ describe('HTTP transport', () => {
             error = caught;
         }
         expect(error).toBeInstanceOf(CliExit);
-        const safeBody = (error as CliExit).safeBody ?? '';
+        const safeBody = requireCliExit(error).safeBody ?? '';
         expect(safeBody).not.toContain('�');
         expect(safeBody).toContain('…[truncated]');
     });
@@ -90,7 +129,11 @@ describe('HTTP transport', () => {
             classifyApiResponse(
                 {
                     status: 429,
-                    headers: new Headers({ 'Retry-After': '10', 'Request-Id': 'req_1', 'Content-Type': 'text/plain' }),
+                    headers: new Headers({
+                        'Retry-After': '10',
+                        'Request-Id': 'req_1',
+                        'Content-Type': 'text/plain; reflected=super-secret',
+                    }),
                     rawText: 'echo super-secret',
                     parsedBody: undefined,
                 },
@@ -105,8 +148,10 @@ describe('HTTP transport', () => {
             requestId: 'req_1',
             safeBody: undefined,
             safeDetails: expect.objectContaining({ body_omitted: true, byte_count: 17 }),
+            nextSteps: [{ action: 'wait_before_retry', argv: ['sleep', '10'] }],
         });
-        expect(JSON.stringify((error as CliExit).safeDetails)).not.toContain('super-secret');
+        expect(JSON.stringify(requireCliExit(error).safeDetails)).not.toContain('super-secret');
+        expect(requireCliExit(error).safeDetails).toMatchObject({ content_type: 'text/plain' });
     });
 
     it('redacts a JSON-escaped bearer after decoding the server error', () => {
@@ -127,17 +172,92 @@ describe('HTTP transport', () => {
         }
 
         expect(error).toMatchObject({ message: 'Bearer [REDACTED]', code: 'REJECTED' });
-        expect(JSON.stringify((error as CliExit).safeDetails)).not.toContain('modem_test_key');
+        expect(JSON.stringify(requireCliExit(error).safeDetails)).not.toContain('modem_test_key');
     });
 
-    it('streams a successful response to a reserved writer without applying the in-memory byte cap', async () => {
+    it('bounds a large typed API error envelope while retaining early safe issues and explicitly truncating the rest', () => {
+        const knownSecret = 'large-error-sensitive-value';
+        const fieldErrors = {
+            password: ['credential-value-that-is-not-a-known-secret'],
+            [`known_${knownSecret}`]: [`known issue ${knownSecret}`],
+            ...Object.fromEntries(
+                Array.from({ length: 2_500 }, (_, index) => [
+                    `field_${index}`,
+                    [
+                        `issue ${index} a ${'x'.repeat(400)}`,
+                        `issue ${index} b ${'x'.repeat(400)}`,
+                        `issue ${index} c ${'x'.repeat(400)}`,
+                        `issue ${index} d ${'x'.repeat(400)}`,
+                    ],
+                ]),
+            ),
+        };
+        const parsedBody = {
+            code: `LARGE_${knownSecret}_ERROR`,
+            message: `Large validation failure ${knownSecret}`,
+            data: {
+                fieldErrors,
+                formErrors: [`form issue ${knownSecret}`],
+            },
+        };
+        const rawText = JSON.stringify(parsedBody);
+        let error: unknown;
+
+        try {
+            classifyApiResponse(
+                {
+                    status: 422,
+                    headers: new Headers({ 'Content-Type': 'application/json' }),
+                    rawText,
+                    parsedBody,
+                },
+                { secrets: [knownSecret] },
+            );
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            code: 'LARGE_[REDACTED]_ERROR',
+            message: 'Large validation failure [REDACTED]',
+            safeDetails: expect.objectContaining({ body_omitted: true, omission_reason: 'safe_error_body_limit' }),
+            fieldIssues: expect.arrayContaining([
+                { path: '/password', message: '[REDACTED]', code: 'server_validation' },
+                { path: '/known_[REDACTED]', message: 'known issue [REDACTED]', code: 'server_validation' },
+                expect.objectContaining({
+                    path: '/field_0',
+                    message: expect.stringContaining('issue 0 a'),
+                    code: 'server_validation',
+                }),
+                { path: '/', message: 'Additional server validation issues were omitted', code: 'server_validation_truncated' },
+            ]),
+        } satisfies Partial<CliExit>);
+        const serializedError = JSON.stringify(error);
+        const cliError = requireCliExit(error);
+        const failurePayload = JSON.stringify(createCliFailurePayload(cliError));
+        const retainedFieldIssues = cliError.fieldIssues;
+        const approximateRetainedBytes = retainedFieldIssues.reduce(
+            (byteCount, issue) =>
+                byteCount + Buffer.byteLength(issue.path) + Buffer.byteLength(issue.message) + Buffer.byteLength(issue.code ?? ''),
+            0,
+        );
+        expect(retainedFieldIssues.length).toBeLessThan(100);
+        expect(approximateRetainedBytes).toBeLessThanOrEqual(16_384);
+        expect(Buffer.byteLength(failurePayload)).toBeLessThan(40_000);
+        expect(serializedError).not.toContain(knownSecret);
+        expect(serializedError).not.toContain('credential-value-that-is-not-a-known-secret');
+        expect(failurePayload).not.toContain(knownSecret);
+        expect(failurePayload).not.toContain('credential-value-that-is-not-a-known-secret');
+    });
+
+    it('streams a successful response to a reserved writer up to the configured byte cap', async () => {
         const chunks: Uint8Array[] = [];
         const response = await sendApiRequest(
             async () => new Response('1234567890'),
             new URL('https://api.test/v1/export'),
             {},
             {
-                maximumBodyBytes: 4,
+                maximumSuccessfulBodyBytes: 10,
                 successfulBodyWriter: async (chunk) => {
                     chunks.push(chunk.slice());
                 },
@@ -147,6 +267,78 @@ describe('HTTP transport', () => {
         expect(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8')).toBe('1234567890');
         expect(response.rawText).toBe('');
         expect(response.parsedBody).toBeUndefined();
+    });
+
+    it('keeps non-success streamed-output responses at the 16 MiB in-memory cap without invoking the sink', async () => {
+        class ReportedOversizedFailureChunk extends Uint8Array {
+            override get byteLength(): number {
+                return MAX_HTTP_RESPONSE_BODY_BYTES + 1;
+            }
+        }
+
+        let writerCalls = 0;
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(new ReportedOversizedFailureChunk([65]));
+            },
+        });
+
+        await expect(
+            sendApiRequest(
+                async () => new Response(body, { status: 500 }),
+                new URL('https://api.test/v1/export'),
+                {},
+                {
+                    maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+                    successfulBodyWriter: async () => {
+                        writerCalls += 1;
+                    },
+                },
+            ),
+        ).rejects.toMatchObject({
+            code: 'CLI_HTTP_RESPONSE_TOO_LARGE',
+            safeDetails: { maximum_body_bytes: MAX_HTTP_RESPONSE_BODY_BYTES },
+        });
+        expect(writerCalls).toBe(0);
+    });
+
+    it('defines a separate 1 GiB public cap for streamed response bodies', () => {
+        expect(MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES).toBe(1024 * 1024 * 1024);
+    });
+
+    it('cancels a multi-chunk streamed response before writing the overflowing chunk', async () => {
+        const encoder = new TextEncoder();
+        const sourceChunks = [encoder.encode('12'), encoder.encode('345')];
+        const writtenChunks: Uint8Array[] = [];
+        let cancelled = false;
+        const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                const chunk = sourceChunks.shift();
+                if (chunk !== undefined) controller.enqueue(chunk);
+            },
+            cancel() {
+                cancelled = true;
+            },
+        });
+
+        await expect(
+            sendApiRequest(
+                async () => new Response(body),
+                new URL('https://api.test/v1/export'),
+                {},
+                {
+                    maximumSuccessfulBodyBytes: 4,
+                    successfulBodyWriter: async (chunk) => {
+                        writtenChunks.push(chunk.slice());
+                    },
+                },
+            ),
+        ).rejects.toMatchObject({
+            code: 'CLI_HTTP_RESPONSE_TOO_LARGE',
+            safeDetails: { maximum_body_bytes: 4 },
+        });
+        expect(Buffer.concat(writtenChunks.map((chunk) => Buffer.from(chunk))).toString('utf8')).toBe('12');
+        expect(cancelled).toBe(true);
     });
 
     it('cancels a response as soon as the configured body limit is exceeded', async () => {
@@ -214,6 +406,52 @@ describe('HTTP transport', () => {
             idempotencyKey: 'retry-key',
             nextSteps: [expect.objectContaining({ action: 'retry_request' })],
         } satisfies Partial<CliExit>);
-        expect((error as CliExit).message).not.toContain('secret-token');
+        expect(requireCliExit(error).message).not.toContain('secret-token');
+    });
+
+    it('redacts and byte-bounds response metadata while retaining numeric Retry-After recovery', () => {
+        const knownSecret = 'stored-credential-reflection';
+        let error: unknown;
+        try {
+            classifyApiResponse(
+                {
+                    status: 429,
+                    headers: new Headers({
+                        'Retry-After': `prefix-${knownSecret}-${'a'.repeat(2_000)}`,
+                        'Request-Id': `request-${knownSecret}-${'b'.repeat(2_000)}`,
+                    }),
+                    rawText: '',
+                    parsedBody: undefined,
+                },
+                { secrets: [knownSecret] },
+            );
+        } catch (caught) {
+            error = caught;
+        }
+
+        const cliError = requireCliExit(error);
+        expect(cliError.retryAfter).toContain('[REDACTED]');
+        expect(cliError.requestId).toContain('[REDACTED]');
+        expect(Buffer.byteLength(cliError.retryAfter ?? '')).toBeLessThanOrEqual(1_024);
+        expect(Buffer.byteLength(cliError.requestId ?? '')).toBeLessThanOrEqual(1_024);
+        expect(JSON.stringify(cliError)).not.toContain(knownSecret);
+        expect(cliError.nextSteps).toEqual([]);
+    });
+
+    it('retains excessive Retry-After metadata without emitting an unbounded sleep action', () => {
+        const excessiveDelay = String(MAX_EXECUTABLE_RETRY_AFTER_SECONDS + 1);
+        let error: unknown;
+        try {
+            classifyApiResponse({
+                status: 429,
+                headers: new Headers({ 'Retry-After': excessiveDelay }),
+                rawText: '',
+                parsedBody: undefined,
+            });
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({ retryAfter: excessiveDelay, nextSteps: [] });
     });
 });

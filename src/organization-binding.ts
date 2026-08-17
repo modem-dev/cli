@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL, type RedactedCredential } from './cli-config.ts';
-import type { CliFetch } from './http-contracts.ts';
 import { CliExit, type CliNextStep } from './cli-errors.ts';
+import type { CliFetch } from './http-contracts.ts';
 import { classifyApiResponse, sendApiRequest } from './http-transport.ts';
 import { createApiRequestHeaders } from './request-headers.ts';
 

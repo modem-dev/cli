@@ -14,6 +14,9 @@ const organizationSlugSchema = z
     .regex(/^[a-zA-Z0-9-]+$/u);
 const topicIdSchema = z.uuid();
 const topicResponseRecordSchema = z.record(z.string(), z.unknown());
+const topicResponseValueSchema = z.unknown().pipe(topicResponseRecordSchema);
+type TopicResponseRecord = z.output<typeof topicResponseRecordSchema>;
+type TopicResponseValue = z.input<typeof topicResponseValueSchema>;
 
 /** Options for topic dashboard URL generation. */
 interface TopicDashboardCommandOptions {
@@ -80,13 +83,13 @@ function createTopicDashboardUrl(topicId: string, location: ResolvedTopicDashboa
 
 /** Adds a dashboard URL to a topic response object while preserving the API payload fields. */
 export function addTopicDashboardUrl(
-    sourceValue: unknown,
-    outputValue: unknown,
+    sourceValue: TopicResponseValue,
+    outputValue: TopicResponseValue,
     location: ResolvedTopicDashboardLocation,
     responsePath: string,
-): Record<string, unknown> {
-    const sourceResult = topicResponseRecordSchema.safeParse(sourceValue);
-    const outputResult = topicResponseRecordSchema.safeParse(outputValue);
+): TopicResponseRecord {
+    const sourceResult = topicResponseValueSchema.safeParse(sourceValue);
+    const outputResult = topicResponseValueSchema.safeParse(outputValue);
     const topicIdResult = topicIdSchema.safeParse(sourceResult.success ? sourceResult.data.id : undefined);
     if (!sourceResult.success || !outputResult.success || !topicIdResult.success) {
         throw new CliExit('Topic response cannot be enriched with a dashboard URL', 1, {

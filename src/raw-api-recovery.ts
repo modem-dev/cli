@@ -1,33 +1,114 @@
 import { z } from 'zod';
+import { assertTextWithinReadLimit, MAX_REQUEST_INPUT_BYTES } from './bounded-text-input.ts';
 import { CliExit } from './cli-errors.ts';
 import type { CliIo } from './cli-io.ts';
 import {
     assertRecoveryArtifactFresh,
     assertRecoveryInputSha256,
     createRecoveryInputReference,
+    removeRecoveryInputReference,
     type RecoveryInputReference,
 } from './recovery-input.ts';
+import {
+    MAX_API_REQUEST_HEADER_ENTRIES,
+    MAX_API_REQUEST_HEADER_ENTRY_BYTES,
+    MAX_API_REQUEST_HEADER_TOTAL_BYTES,
+} from './request-headers.ts';
 
-const rawApiRecoveryManifestSchema = z.object({
-    version: z.literal(1),
+/** Maximum raw API replay manifest bytes accepted before JSON decoding. */
+export const MAX_RAW_API_RECOVERY_MANIFEST_BYTES = 1024 * 1024;
+
+/** Maximum UTF-8 bytes accepted in a raw API request path. */
+export const MAX_RAW_API_RECOVERY_PATH_BYTES = 8 * 1024;
+
+/** Maximum number of raw API query entries retained in a replay manifest. */
+export const MAX_RAW_API_RECOVERY_QUERY_ENTRIES = 64;
+
+/** Maximum UTF-8 bytes accepted in one raw API query entry. */
+export const MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES = 4 * 1024;
+
+/** Maximum cumulative UTF-8 bytes accepted across raw API query entries. */
+export const MAX_RAW_API_RECOVERY_QUERY_TOTAL_BYTES = 32 * 1024;
+
+/** Maximum UTF-8 bytes accepted in a raw API idempotency key. */
+export const MAX_RAW_API_RECOVERY_IDEMPOTENCY_KEY_BYTES = 1024;
+
+const MAX_RAW_API_RECOVERY_BODY_PATH_BYTES = 4 * 1024;
+const sha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
+
+interface RawApiRecoveryCollectionCandidate {
+    readonly query?: unknown;
+    readonly headers?: unknown;
+}
+
+const rawApiRecoveryPathSchema = createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_PATH_BYTES);
+const rawApiRecoveryQueryEntrySchema = createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES);
+const rawApiRecoveryHeaderEntrySchema = createUtf8BoundedStringSchema(MAX_API_REQUEST_HEADER_ENTRY_BYTES);
+const rawApiRecoveryIdempotencyKeySchema = createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_IDEMPOTENCY_KEY_BYTES);
+
+const rawApiRecoveryManifestFields = {
     method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']),
-    path: z.string(),
-    query: z.array(z.string()),
-    headers: z.array(z.string()),
-    body: z.string().optional(),
-    idempotency_key: z.string().optional(),
+    path: rawApiRecoveryPathSchema,
+    query: z.array(rawApiRecoveryQueryEntrySchema).max(MAX_RAW_API_RECOVERY_QUERY_ENTRIES),
+    headers: z.array(rawApiRecoveryHeaderEntrySchema).max(MAX_API_REQUEST_HEADER_ENTRIES),
+    idempotency_key: rawApiRecoveryIdempotencyKeySchema.optional(),
     automatic_idempotency: z.boolean(),
-});
+};
 
-/** Exact raw API request state stored outside stdout for executable recovery. */
+const rawApiRecoveryManifestSchema = z
+    .object({
+        version: z.literal(1),
+        ...rawApiRecoveryManifestFields,
+        body: createUtf8BoundedStringSchema(MAX_REQUEST_INPUT_BYTES).optional(),
+    })
+    .strict()
+    .superRefine(assertRawApiRecoveryCollectionBytes);
+
+const storedRawApiRecoveryManifestSchema = z.discriminatedUnion('version', [
+    rawApiRecoveryManifestSchema,
+    z
+        .object({
+            version: z.literal(2),
+            ...rawApiRecoveryManifestFields,
+            body_reference: z
+                .object({
+                    path: createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_BODY_PATH_BYTES),
+                    sha256: sha256Schema,
+                })
+                .strict()
+                .optional(),
+        })
+        .strict()
+        .superRefine(assertRawApiRecoveryCollectionBytes),
+]);
+
+/** Exact raw API request state reconstructed from a bounded replay manifest and optional body sidecar. */
 export type RawApiRecoveryManifest = z.infer<typeof rawApiRecoveryManifestSchema>;
 
-/** Stores a raw API request manifest in a mode-0600 digest-bound replay artifact. */
-export async function createRawApiRecoveryManifest(
-    io: CliIo,
-    manifest: RawApiRecoveryManifest,
-): Promise<RecoveryInputReference> {
-    return createRecoveryInputReference(io, '-', JSON.stringify(manifest));
+/** Stores a bounded request envelope and its body in separate mode-0600 digest-bound artifacts. */
+export async function createRawApiRecoveryManifest(io: CliIo, manifest: RawApiRecoveryManifest): Promise<RecoveryInputReference> {
+    const parsedManifest = rawApiRecoveryManifestSchema.safeParse(manifest);
+    if (!parsedManifest.success) throwInvalidRawApiRecoveryManifest(parsedManifest.error);
+
+    let bodyReference: RecoveryInputReference | undefined;
+    try {
+        if (parsedManifest.data.body !== undefined) {
+            bodyReference = await createRecoveryInputReference(io, '-', parsedManifest.data.body);
+        }
+        const { body: _body, ...requestFields } = parsedManifest.data;
+        const storedManifest = {
+            ...requestFields,
+            version: 2 as const,
+            body_reference:
+                bodyReference === undefined ? undefined : { path: bodyReference.argument.slice(1), sha256: bodyReference.sha256 },
+        };
+        return await createRecoveryInputReference(io, '-', JSON.stringify(storedManifest), {
+            cleanupReferences: bodyReference === undefined ? [] : [bodyReference],
+        });
+    } catch (cause) {
+        if (bodyReference !== undefined) await removeRecoveryInputReference(io, bodyReference).catch(() => undefined);
+        throw cause;
+    }
 }
 
 /** Loads and validates an exact raw API replay manifest before any request is sent. */
@@ -42,16 +123,15 @@ export async function readRawApiRecoveryManifest(
         });
     }
     await assertRecoveryArtifactFresh(io, manifestPath);
-    let rawManifest: string;
-    try {
-        rawManifest = await io.readFile(manifestPath);
-    } catch (cause) {
-        throw new CliExit(`Raw API recovery manifest could not be read: ${manifestPath}`, 3, {
-            code: 'CLI_API_REPLAY_FILE_UNREADABLE',
-            cause,
-        });
-    }
+    const rawManifest = await readRawApiRecoveryFile(
+        io,
+        manifestPath,
+        MAX_RAW_API_RECOVERY_MANIFEST_BYTES,
+        'Raw API recovery manifest',
+        'CLI_API_REPLAY_FILE_UNREADABLE',
+    );
     assertRecoveryInputSha256(rawManifest, expectedSha256, 'Raw API recovery manifest');
+
     let decodedManifest: unknown;
     try {
         decodedManifest = JSON.parse(rawManifest);
@@ -61,12 +141,100 @@ export async function readRawApiRecoveryManifest(
             cause,
         });
     }
-    const result = rawApiRecoveryManifestSchema.safeParse(decodedManifest);
-    if (!result.success) {
+    // SAFETY: Object boxes JSON primitives and exposes only the two explicitly named preflight fields.
+    const collectionCandidate = Object(decodedManifest) as RawApiRecoveryCollectionCandidate;
+    assertRawApiRecoveryCollectionCardinality(collectionCandidate);
+    const result = storedRawApiRecoveryManifestSchema.safeParse(decodedManifest);
+    if (!result.success) throwInvalidRawApiRecoveryManifest(result.error);
+    if (result.data.version === 1) return result.data;
+
+    const { body_reference: bodyReference, ...storedRequestFields } = result.data;
+    const manifest: RawApiRecoveryManifest = { ...storedRequestFields, version: 1 };
+    if (bodyReference === undefined) return manifest;
+
+    await assertRecoveryArtifactFresh(io, bodyReference.path);
+    const body = await readRawApiRecoveryFile(
+        io,
+        bodyReference.path,
+        MAX_REQUEST_INPUT_BYTES,
+        'Raw API recovery body',
+        'CLI_API_REPLAY_BODY_UNREADABLE',
+    );
+    assertRecoveryInputSha256(body, bodyReference.sha256, 'Raw API recovery body');
+    return { ...manifest, body };
+}
+
+/** Creates a string schema whose limit is measured in UTF-8 bytes instead of UTF-16 code units. */
+function createUtf8BoundedStringSchema(maximumBytes: number): z.ZodString {
+    return z.string().refine((value) => Buffer.byteLength(value) <= maximumBytes, {
+        message: `String exceeded the ${maximumBytes}-byte UTF-8 limit`,
+    });
+}
+
+/** Adds cumulative byte issues after array cardinality has already been bounded. */
+function assertRawApiRecoveryCollectionBytes(
+    manifest: { readonly query: readonly string[]; readonly headers: readonly string[] },
+    context: z.RefinementCtx,
+): void {
+    addCumulativeByteIssue(manifest.query, MAX_RAW_API_RECOVERY_QUERY_TOTAL_BYTES, ['query'], context);
+    addCumulativeByteIssue(manifest.headers, MAX_API_REQUEST_HEADER_TOTAL_BYTES, ['headers'], context);
+}
+
+/** Reports one stable Zod issue when a bounded collection exceeds its cumulative UTF-8 budget. */
+function addCumulativeByteIssue(
+    entries: readonly string[],
+    maximumBytes: number,
+    issuePath: readonly PropertyKey[],
+    context: z.RefinementCtx,
+): void {
+    let totalBytes = 0;
+    for (const entry of entries) {
+        totalBytes += Buffer.byteLength(entry);
+        if (totalBytes <= maximumBytes) continue;
+        context.addIssue({ code: 'custom', path: [...issuePath], message: `Entries exceeded the ${maximumBytes}-byte UTF-8 limit` });
+        return;
+    }
+}
+
+/** Rejects oversized arrays before Zod walks and copies every attacker-controlled element. */
+function assertRawApiRecoveryCollectionCardinality(decodedManifest: RawApiRecoveryCollectionCandidate): void {
+    const limits = [
+        ['query', decodedManifest.query, MAX_RAW_API_RECOVERY_QUERY_ENTRIES],
+        ['headers', decodedManifest.headers, MAX_API_REQUEST_HEADER_ENTRIES],
+    ] as const;
+    for (const [field, entries, maximumEntries] of limits) {
+        if (!Array.isArray(entries) || entries.length <= maximumEntries) continue;
         throw new CliExit('Raw API recovery manifest has an unsupported shape or version', 3, {
             code: 'CLI_API_REPLAY_MANIFEST_INVALID',
-            safeDetails: { issues: result.error.issues.map(({ path, code }) => ({ path, code })) },
+            safeDetails: { issues: [{ path: [field], code: 'too_big' }] },
         });
     }
-    return result.data;
+}
+
+/** Maps schema failures onto the stable raw replay refusal without retaining attacker-controlled values. */
+function throwInvalidRawApiRecoveryManifest(error: z.ZodError): never {
+    throw new CliExit('Raw API recovery manifest has an unsupported shape or version', 3, {
+        code: 'CLI_API_REPLAY_MANIFEST_INVALID',
+        safeDetails: { issues: error.issues.map(({ path, code }) => ({ path, code })) },
+    });
+}
+
+/** Reads one replay file through the IO boundary while preserving its no-follow limit errors. */
+async function readRawApiRecoveryFile(
+    io: CliIo,
+    filePath: string,
+    maximumBytes: number,
+    subject: string,
+    unreadableCode: string,
+): Promise<string> {
+    try {
+        const contents = await io.readFile(filePath, { maxBytes: maximumBytes });
+        return assertTextWithinReadLimit(contents, { maxBytes: maximumBytes });
+    } catch (cause) {
+        if (cause instanceof CliExit) throw cause;
+        throw new CliExit(`${subject} could not be read: ${filePath}`, 3, {
+            code: unreadableCode,
+            cause,
+        });
+    }
 }

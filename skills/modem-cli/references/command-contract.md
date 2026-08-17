@@ -14,7 +14,7 @@ The only credential source is `~/.modem/credentials.json`. Its exact schema is `
 
 ## Input
 
-Resource commands accept one JSON object through `--input`. GET input becomes query parameters; mutation input becomes the JSON request body. Positional resource IDs are URL-encoded path parameters. Explicit `--page` and `--limit` cannot duplicate fields inside `--input`. Recovery argv binds mutable input with `--input-sha256`; execution refuses a file whose bytes changed after review.
+Resource commands accept one JSON object through `--input`. GET input becomes query parameters; mutation input becomes the JSON request body. Positional resource IDs are URL-encoded path parameters. Explicit `--page` and `--limit` cannot duplicate fields inside `--input`. Stdin and `@file` request input are capped at 16 MiB; file input must be a regular file, so links, directories, pipes, devices, and sockets are refused. Recovery argv binds mutable input with `--input-sha256`; execution refuses a file whose bytes changed after review.
 
 Generated reads accept `--fields` for client-side projection after response validation. Paginated lists project each item while preserving `totalCount`, `page`, and `limit`; object reads project top-level fields.
 
@@ -63,9 +63,9 @@ API payloads go to stdout. HTTP status, Request-Id, retry timing, pagination pro
 }
 ```
 
-Artifact reads return bounded UTF-8 chunks with `next_cursor`, `complete`, and a continuation argv. The requested chunk and SHA-256 come from one sequential descriptor pass, so the receipt cannot describe different file versions. Output files are mode `0600`, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
+Artifact reads return bounded chunks with `next_cursor`, `complete`, and a continuation argv. JSON and JSONL content uses UTF-8; raw content uses base64 and reports `encoding: "base64"`. The first read hashes the complete file and emits a descriptor-identity receipt; continuations verify that identity before reading only the requested range. Output files are mode `0600`, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
 
-One response is limited to 16 MiB in memory, `--all` is limited to 64 MiB across pages, and header/body-idle deadlines are 30 seconds. A successful raw `GET`/`HEAD` with `--output-file` streams directly to its pre-reserved mode-`0600` destination and returns a `format: "raw"` digest receipt, bypassing the in-memory body cap without buffering the export.
+One response is limited to 16 MiB in memory, `--all` is limited to 64 MiB across pages, header/body-idle deadlines are 30 seconds, and the total response-body deadline is five minutes. Numeric `Retry-After` remains visible as bounded metadata; executable `sleep` guidance is omitted above five minutes. A successful raw `GET`/`HEAD` with `--output-file` streams up to 1 GiB directly to its pre-reserved mode-`0600` destination and returns a `format: "raw"` digest receipt. Overflow or timeout cancels the response and removes the partial file.
 
 ## Failure output
 
@@ -107,13 +107,13 @@ and exits nonzero. When the failed rows map cleanly to request items, recovery i
 
 ## Mutation planning and retries
 
-Dry-run returns a redacted local request plan and a directly executable argv with the generated idempotency key. Resolved mutation payloads never appear in that argv: existing files are digest-bound, while stdin/inline values are copied to mode-`0600` replay artifacts under the Modem cache. Replay artifacts expire after 24 hours, are removed opportunistically, and are deleted after successful execution and output. Raw API recovery stores the exact path, query, headers, body, and key in one private manifest; stdout carries only its path and SHA-256.
+Dry-run returns a redacted local request plan and a directly executable argv with the generated idempotency key. Schema-less raw API request bodies are always opaque in that plan and appear only as byte count, media type, and SHA-256, avoiding decoded previews that can expose unrecognized secret fields or change numeric values. Resolved mutation payloads never appear in argv: existing files are digest-bound, while stdin/inline values are copied to mode-`0600` replay artifacts under the Modem cache. Replay artifacts expire after 24 hours, are removed opportunistically, and are deleted after successful execution and output. Raw API recovery stores bounded path, query, headers, key, and a digest-bound body-sidecar reference in one private manifest; stdout carries only the manifest path and SHA-256. Before a live raw request, the CLI collects conventional sensitive fields and distinctive request values needed to redact reflected responses; it refuses the endpoint request if complete bounded coverage is impossible or a sensitive named value is too short to replace safely.
 
 `--plan` on supported single-resource PATCH commands first verifies the active organization, fetches current resource state, and returns a before/requested-change diff; it sends no mutation. Plans explicitly emit `tenant_binding: "cli_whoami"` and `concurrency_protection: "unavailable"`. The public API does not yet expose a revision/ETag precondition, so a plan cannot prevent another writer from changing the resource before execution. Bulk updates and merges reject `--plan` rather than pretending local schema validation is a server impact analysis.
 
 Before generated and raw mutations, the CLI calls `GET /v1/whoami`. Recovery argv includes `--expected-org-id`, and execution refuses a different active organization. Local dry runs do not authenticate or fetch, so they explicitly report tenant binding as unavailable; the execution/retry step becomes organization-bound when the mutation command runs.
 
-If a mutation fails before the CLI can know whether the server applied it, the failure preserves the same key and private input reference in a retry argv. A post-send output failure reports `request_outcome: "applied"` with that key instead of implying the mutation failed. Reusing a key with different payload bytes is refused locally or rejected by the server; replaying the same successful request can return an older cached response, so fetch current state when it matters.
+If a mutation fails before the CLI can know whether the server applied it, the failure preserves the same key and private input reference in a retry argv. A post-send output failure reports `request_outcome: "applied"` with that key instead of implying the mutation failed. A raw mutation run with `--no-idempotency` receives no executable retry or replay action after failure because repetition cannot be made safe. Reusing a key with different payload bytes is refused locally or rejected by the server; replaying the same successful request can return an older cached response, so fetch current state when it matters.
 
 ## Truncated history
 

@@ -47,6 +47,19 @@ interface CliExitDetails {
     readonly cause?: unknown;
 }
 
+interface MutableCliFailureError {
+    code: string;
+    message: string;
+    exit_code: CliExitCode;
+    status?: number;
+    request_id?: string;
+    retry_after?: string;
+    retryable?: boolean;
+    idempotency_key?: string;
+    field_issues?: readonly CliFieldIssue[];
+    details?: unknown;
+}
+
 /** Carries safe, user-facing failure details from command execution to the bootstrap. */
 export class CliExit extends Error {
     readonly code: string;
@@ -92,20 +105,22 @@ export function mapHttpStatusToExitCode(status: number): 0 | CliExitCode {
 
 /** Converts a classified CLI failure into the stable JSON error protocol. */
 export function createCliFailurePayload(error: CliExit): CliFailurePayload {
+    const failureError: MutableCliFailureError = {
+        code: error.code,
+        message: error.message,
+        exit_code: error.exitCode,
+    };
+    if (error.status !== undefined) failureError.status = error.status;
+    if (error.requestId !== undefined) failureError.request_id = error.requestId;
+    if (error.retryAfter !== undefined) failureError.retry_after = error.retryAfter;
+    if (error.retryable !== undefined) failureError.retryable = error.retryable;
+    if (error.idempotencyKey !== undefined) failureError.idempotency_key = error.idempotencyKey;
+    if (error.fieldIssues.length > 0) failureError.field_issues = error.fieldIssues;
+    if (error.safeDetails !== undefined) failureError.details = error.safeDetails;
+
     return {
         ok: false,
-        error: {
-            code: error.code,
-            message: error.message,
-            exit_code: error.exitCode,
-            ...(error.status === undefined ? {} : { status: error.status }),
-            ...(error.requestId === undefined ? {} : { request_id: error.requestId }),
-            ...(error.retryAfter === undefined ? {} : { retry_after: error.retryAfter }),
-            ...(error.retryable === undefined ? {} : { retryable: error.retryable }),
-            ...(error.idempotencyKey === undefined ? {} : { idempotency_key: error.idempotencyKey }),
-            ...(error.fieldIssues.length === 0 ? {} : { field_issues: error.fieldIssues }),
-            ...(error.safeDetails === undefined ? {} : { details: error.safeDetails }),
-        },
+        error: failureError,
         next_steps: error.nextSteps,
     };
 }

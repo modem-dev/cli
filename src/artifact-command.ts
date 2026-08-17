@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import { constants, open } from 'node:fs/promises';
 import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
@@ -12,18 +13,39 @@ import { decodeUtf8Prefix } from './utf8-prefix.ts';
 
 const MAXIMUM_ARTIFACT_READ_BYTES = 65_536;
 const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/u);
+const verifiedIdentitySchema = z.strictObject({
+    version: z.literal(1),
+    path: z.string(),
+    dev: z.string().regex(/^\d+$/u),
+    ino: z.string().regex(/^\d+$/u),
+    size: z.string().regex(/^\d+$/u),
+    mtime_ns: z.string().regex(/^\d+$/u),
+    ctime_ns: z.string().regex(/^\d+$/u),
+    sha256: sha256Schema,
+});
+type ArtifactFormat = 'json' | 'jsonl' | 'raw';
+type VerifiedArtifactIdentity = z.infer<typeof verifiedIdentitySchema>;
 
 interface ArtifactReadOptions {
     readonly maxBytes: number;
     readonly cursor: number;
     readonly sha256?: string;
     readonly format: 'json';
+    readonly artifactFormat?: ArtifactFormat;
+    readonly verifiedIdentity?: string;
 }
 
 interface ArtifactContents {
     readonly contents: Buffer;
     readonly byteCount: number;
     readonly sha256: string;
+    readonly verifiedIdentity?: string;
+}
+
+interface DecodedArtifactChunk {
+    readonly content: string;
+    readonly byteCount: number;
+    readonly encoding: 'base64' | 'utf8';
 }
 
 /** Registers bounded, integrity-aware reads for CLI output artifacts. */
@@ -38,6 +60,8 @@ export function registerArtifactCommand(program: Command, dependencies: CliComma
         .option('--max-bytes <number>', 'maximum source bytes to return', parseArtifactMaximumBytes, DEFAULT_ARTIFACT_READ_BYTES)
         .option('--cursor <number>', 'zero-based byte cursor', parseArtifactCursor, 0)
         .option('--sha256 <hash>', 'expected full-file SHA-256 digest', parseArtifactSha256)
+        .option('--artifact-format <format>', 'source artifact format: json, jsonl, or raw', parseArtifactSourceFormat)
+        .option('--verified-identity <receipt>', 'file identity emitted by the preceding verified chunk')
         .option('--format <format>', 'machine-readable output format (json)', parseArtifactFormat, 'json')
         .action(async (artifactPath: string, options: ArtifactReadOptions) => {
             await readArtifactChunk(artifactPath, options, dependencies);
@@ -61,8 +85,14 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
         });
     }
 
+    const artifactFormat = options.artifactFormat ?? inferArtifactFormat(resolvedPath);
+    if (options.verifiedIdentity !== undefined && options.sha256 === undefined) {
+        throw new CliExit('Artifact verified identity requires the SHA-256 established by the first read', 3, {
+            code: 'CLI_ARTIFACT_VERIFIED_IDENTITY_REQUIRES_SHA256',
+        });
+    }
     const artifact = isProcessBackedCliIo(dependencies.io)
-        ? await readRealArtifact(resolvedPath, options.cursor, options.maxBytes)
+        ? await readRealArtifact(resolvedPath, options.cursor, options.maxBytes, options.verifiedIdentity)
         : readInMemoryArtifact(await readTestArtifact(dependencies.io, resolvedPath), options.cursor, options.maxBytes);
     if (options.cursor > artifact.byteCount) {
         throw new CliExit(`Artifact cursor exceeds the file size: ${options.cursor}`, 3, {
@@ -79,7 +109,7 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
         });
     }
 
-    const decodedChunk = decodeArtifactChunk(artifact.contents, options.cursor);
+    const decodedChunk = decodeArtifactChunk(artifact.contents, options.cursor, artifactFormat);
     const nextCursor = options.cursor + decodedChunk.byteCount;
     const complete = nextCursor >= artifact.byteCount;
     const nextSteps: CliNextStep[] = complete
@@ -98,6 +128,9 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
                       String(nextCursor),
                       '--sha256',
                       artifact.sha256,
+                      '--artifact-format',
+                      artifactFormat,
+                      ...(artifact.verifiedIdentity === undefined ? [] : ['--verified-identity', artifact.verifiedIdentity]),
                       '--format',
                       'json',
                   ],
@@ -107,7 +140,7 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
         ok: true,
         artifact: {
             path: resolvedPath,
-            format: path.extname(resolvedPath) === '.jsonl' ? 'jsonl' : 'json',
+            format: artifactFormat,
             byte_count: artifact.byteCount,
             sha256: artifact.sha256,
             expected_sha256: expectedSha256 ?? null,
@@ -117,6 +150,7 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
             cursor: options.cursor,
             byte_count: decodedChunk.byteCount,
             content: decodedChunk.content,
+            encoding: decodedChunk.encoding,
             next_cursor: complete ? null : nextCursor,
             complete,
         },
@@ -125,17 +159,33 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
     writeDiscoveryPayload(dependencies.io, payload, true);
 }
 
-/** Reads and captures one artifact chunk through one O_NOFOLLOW pass, rejecting concurrent modification. */
-async function readRealArtifact(artifactPath: string, cursor: number, maximumBytes: number): Promise<ArtifactContents> {
+/**
+ * Reads and hashes one artifact through one O_NOFOLLOW pass.
+ * Caller-supplied verified-identity receipts constrain expected path/inode continuity, never digest trust —
+ * full-file SHA-256 is always computed from this descriptor before hash_valid can become true.
+ */
+async function readRealArtifact(
+    artifactPath: string,
+    cursor: number,
+    maximumBytes: number,
+    encodedIdentity?: string,
+): Promise<ArtifactContents> {
+    const identity = encodedIdentity === undefined ? undefined : parseVerifiedArtifactIdentity(encodedIdentity, artifactPath);
     let fileHandle;
     try {
         fileHandle = await open(artifactPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        const initialStats = await fileHandle.stat();
+        const initialStats = await fileHandle.stat({ bigint: true });
         if (!initialStats.isFile()) {
             throw new CliExit(`Artifact path is not a regular file: ${artifactPath}`, 3, {
                 code: 'CLI_ARTIFACT_NOT_REGULAR_FILE',
             });
         }
+        if (identity !== undefined && !statsMatchVerifiedIdentity(initialStats, identity)) {
+            throw new CliExit(`Artifact changed since its SHA-256 validation: ${artifactPath}`, 1, {
+                code: 'CLI_ARTIFACT_CHANGED_SINCE_VALIDATION',
+            });
+        }
+        const byteCount = bigintFileSizeToNumber(initialStats.size, artifactPath);
         const hash = createHash('sha256');
         const capturedChunks: Buffer[] = [];
         let bytesRead = 0;
@@ -149,16 +199,33 @@ async function readRealArtifact(artifactPath: string, cursor: number, maximumByt
             if (captureStart < captureEnd) capturedChunks.push(chunk.subarray(captureStart - bytesRead, captureEnd - bytesRead));
             bytesRead = chunkEnd;
         }
-        const finalStats = await fileHandle.stat();
-        if (initialStats.size !== finalStats.size || initialStats.mtimeMs !== finalStats.mtimeMs) {
+        const finalStats = await fileHandle.stat({ bigint: true });
+        if (identity !== undefined) {
+            if (!statsMatchVerifiedIdentity(finalStats, identity)) {
+                throw new CliExit(`Artifact changed while its verified chunk was being read: ${artifactPath}`, 1, {
+                    code: 'CLI_ARTIFACT_CHANGED_DURING_READ',
+                });
+            }
+        } else if (!sameArtifactStats(initialStats, finalStats)) {
             throw new CliExit(`Artifact changed while it was being read: ${artifactPath}`, 1, {
                 code: 'CLI_ARTIFACT_CHANGED_DURING_READ',
             });
         }
+        const sha256 = hash.digest('hex');
         return {
             contents: Buffer.concat(capturedChunks),
-            byteCount: initialStats.size,
-            sha256: hash.digest('hex'),
+            byteCount,
+            sha256,
+            verifiedIdentity: encodeVerifiedArtifactIdentity({
+                version: 1,
+                path: artifactPath,
+                dev: initialStats.dev.toString(),
+                ino: initialStats.ino.toString(),
+                size: initialStats.size.toString(),
+                mtime_ns: initialStats.mtimeNs.toString(),
+                ctime_ns: initialStats.ctimeNs.toString(),
+                sha256,
+            }),
         };
     } catch (cause) {
         if (cause instanceof CliExit) throw cause;
@@ -197,8 +264,9 @@ function readInMemoryArtifact(contents: Buffer, cursor: number, maximumBytes: nu
     };
 }
 
-/** Decodes one bounded chunk and rejects cursors or limits that split UTF-8 code points. */
-function decodeArtifactChunk(chunk: Buffer, cursor: number): { readonly content: string; readonly byteCount: number } {
+/** Encodes raw bytes as base64 and decodes JSON/JSONL only at complete UTF-8 boundaries. */
+function decodeArtifactChunk(chunk: Buffer, cursor: number, artifactFormat: ArtifactFormat): DecodedArtifactChunk {
+    if (artifactFormat === 'raw') return { content: chunk.toString('base64'), byteCount: chunk.byteLength, encoding: 'base64' };
     const decoded = decodeUtf8Prefix(chunk, chunk.byteLength);
     if (decoded === undefined) {
         throw new CliExit('Artifact cursor does not start at a UTF-8 code point boundary', 3, {
@@ -206,13 +274,73 @@ function decodeArtifactChunk(chunk: Buffer, cursor: number): { readonly content:
             safeDetails: { cursor },
         });
     }
-    return decoded;
+    return { ...decoded, encoding: 'utf8' };
+}
+
+/** Encodes first-pass SHA-256 and immutable file identity into continuation argv. */
+function encodeVerifiedArtifactIdentity(identity: VerifiedArtifactIdentity): string {
+    return Buffer.from(JSON.stringify(identity)).toString('base64url');
+}
+
+/** Parses and path-binds the identity receipt emitted by an earlier full-file validation pass. */
+function parseVerifiedArtifactIdentity(encodedIdentity: string, artifactPath: string): VerifiedArtifactIdentity {
+    try {
+        if (!/^[A-Za-z0-9_-]{1,4096}$/u.test(encodedIdentity)) throw new Error('invalid base64url');
+        const identity = verifiedIdentitySchema.parse(JSON.parse(Buffer.from(encodedIdentity, 'base64url').toString('utf8')));
+        if (identity.path !== artifactPath) throw new Error('path mismatch');
+        return identity;
+    } catch (cause) {
+        throw new CliExit('Artifact verified identity receipt is invalid for this path', 3, {
+            code: 'CLI_ARTIFACT_VERIFIED_IDENTITY_INVALID',
+            cause,
+        });
+    }
+}
+
+/** Matches the descriptor identity and timestamps that a same-file write necessarily changes. */
+function statsMatchVerifiedIdentity(stats: BigIntStats, identity: VerifiedArtifactIdentity): boolean {
+    return (
+        stats.dev.toString() === identity.dev &&
+        stats.ino.toString() === identity.ino &&
+        stats.size.toString() === identity.size &&
+        stats.mtimeNs.toString() === identity.mtime_ns &&
+        stats.ctimeNs.toString() === identity.ctime_ns
+    );
+}
+
+/** Compares all identity-bearing stat fields before accepting one full-file hash pass. */
+function sameArtifactStats(initial: BigIntStats, final: BigIntStats): boolean {
+    return (
+        initial.dev === final.dev &&
+        initial.ino === final.ino &&
+        initial.size === final.size &&
+        initial.mtimeNs === final.mtimeNs &&
+        initial.ctimeNs === final.ctimeNs
+    );
+}
+
+/** Refuses filesystem sizes that cannot be represented as exact JavaScript byte cursors. */
+function bigintFileSizeToNumber(size: bigint, artifactPath: string): number {
+    if (size > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new CliExit(`Artifact is too large for an exact byte cursor: ${artifactPath}`, 3, {
+            code: 'CLI_ARTIFACT_TOO_LARGE',
+        });
+    }
+    return Number(size);
 }
 
 /** Infers an expected digest from deterministic cache artifact filenames. */
 function inferArtifactSha256(artifactPath: string): string | undefined {
     const result = /^([a-f0-9]{64})\.(?:json|jsonl)$/u.exec(path.basename(artifactPath));
     return result?.[1];
+}
+
+/** Infers conventional JSON/JSONL/raw extensions when no receipt supplied the source format. */
+function inferArtifactFormat(artifactPath: string): ArtifactFormat {
+    const extension = path.extname(artifactPath).toLowerCase();
+    if (extension === '.jsonl') return 'jsonl';
+    if (extension === '.raw') return 'raw';
+    return 'json';
 }
 
 /** Validates the bounded artifact chunk size. */
@@ -226,9 +354,15 @@ function parseArtifactMaximumBytes(value: string): number {
 
 /** Validates a zero-based artifact byte cursor. */
 function parseArtifactCursor(value: string): number {
-    const result = z.coerce.number().int().nonnegative().safeParse(value);
+    const result = z.coerce.number().int().nonnegative().safe().safeParse(value);
     if (!result.success) throw new InvalidArgumentError('cursor must be a non-negative integer');
     return result.data;
+}
+
+/** Validates the source format independently from the JSON command envelope format. */
+function parseArtifactSourceFormat(value: string): ArtifactFormat {
+    if (value === 'json' || value === 'jsonl' || value === 'raw') return value;
+    throw new InvalidArgumentError('artifact-format must be json, jsonl, or raw');
 }
 
 /** Validates a lowercase SHA-256 integrity value. */
