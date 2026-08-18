@@ -3,7 +3,7 @@ import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020.
 import { z } from 'zod';
 import { agentJsonObjectSchema, agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
 import { CliExit, type CliFieldIssue } from './cli-errors.ts';
-import type { AgentCommandDefinition } from './openapi-command-catalog.ts';
+import { getAgentExactlyOneQueryFields, type AgentCommandDefinition } from './openapi-command-catalog.ts';
 
 const agentJsonArraySchema = z.array(agentJsonValueSchema);
 const validatorsByOperation = new Map<string, ValidateFunction>();
@@ -152,9 +152,21 @@ function closeGeneratedMutationObjectSchemas(value: AgentJsonValue): AgentJsonVa
     return transformed;
 }
 
-/** Returns operation-level mutation safety issues that remain enforced when a generated schema is temporarily permissive. */
+/** Returns operation-level input safety issues that remain enforced when a generated schema is temporarily permissive. */
 export function collectAgentOperationSemanticIssues(operationId: string, input: AgentJsonObject): readonly CliFieldIssue[] {
     const issues: CliFieldIssue[] = [];
+
+    const exactlyOneQueryFields = getAgentExactlyOneQueryFields(operationId);
+    if (exactlyOneQueryFields !== undefined) {
+        const providedFields = exactlyOneQueryFields.filter((field) => input[field] !== undefined);
+        if (providedFields.length !== 1) {
+            issues.push({
+                path: '/',
+                message: `Exactly one of ${exactlyOneQueryFields.join(' or ')} must be provided`,
+                code: 'exactly_one',
+            });
+        }
+    }
 
     if (['companies.update', 'people.update', 'topics.update'].includes(operationId) && !hasEffectiveMutationField(input)) {
         issues.push({

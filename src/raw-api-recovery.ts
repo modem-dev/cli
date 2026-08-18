@@ -1,12 +1,16 @@
+import path from 'node:path';
 import { z } from 'zod';
 import { assertTextWithinReadLimit, MAX_REQUEST_INPUT_BYTES } from './bounded-text-input.ts';
 import { CliExit } from './cli-errors.ts';
 import type { CliIo } from './cli-io.ts';
+import { isNodeErrorCode, isProcessBackedCliIo, resolveModemCacheDirectory } from './command-output.ts';
+import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
 import {
     assertRecoveryArtifactFresh,
     assertRecoveryInputSha256,
     createRecoveryInputReference,
     removeRecoveryInputReference,
+    resolveRecoveryCacheContainmentOptions,
     type RecoveryInputReference,
 } from './recovery-input.ts';
 import {
@@ -85,6 +89,12 @@ const storedRawApiRecoveryManifestSchema = z.discriminatedUnion('version', [
 /** Exact raw API request state reconstructed from a bounded replay manifest and optional body sidecar. */
 export type RawApiRecoveryManifest = z.infer<typeof rawApiRecoveryManifestSchema>;
 
+/** A validated raw API replay plus cache-contained artifacts eligible for explicitly authorized cleanup. */
+export interface RawApiRecoveryReplay {
+    readonly manifest: RawApiRecoveryManifest;
+    readonly secureArtifactPaths: readonly string[];
+}
+
 /** Stores a bounded request envelope and its body in separate mode-0600 digest-bound artifacts. */
 export async function createRawApiRecoveryManifest(io: CliIo, manifest: RawApiRecoveryManifest): Promise<RecoveryInputReference> {
     const parsedManifest = rawApiRecoveryManifestSchema.safeParse(manifest);
@@ -117,6 +127,15 @@ export async function readRawApiRecoveryManifest(
     manifestPath: string,
     expectedSha256: string | undefined,
 ): Promise<RawApiRecoveryManifest> {
+    return (await readRawApiRecoveryReplay(io, manifestPath, expectedSha256)).manifest;
+}
+
+/** Loads a raw API replay and records cache-contained artifacts eligible for explicitly authorized cleanup. */
+export async function readRawApiRecoveryReplay(
+    io: CliIo,
+    manifestPath: string,
+    expectedSha256: string | undefined,
+): Promise<RawApiRecoveryReplay> {
     if (expectedSha256 === undefined) {
         throw new CliExit('--replay-file requires --replay-sha256', 3, {
             code: 'CLI_API_REPLAY_SHA256_REQUIRED',
@@ -146,11 +165,23 @@ export async function readRawApiRecoveryManifest(
     assertRawApiRecoveryCollectionCardinality(collectionCandidate);
     const result = storedRawApiRecoveryManifestSchema.safeParse(decodedManifest);
     if (!result.success) throwInvalidRawApiRecoveryManifest(result.error);
-    if (result.data.version === 1) return result.data;
+
+    const secureManifestPath = resolveSecureRawApiRecoveryArtifactPath(io, manifestPath);
+    if (result.data.version === 1) {
+        return {
+            manifest: result.data,
+            secureArtifactPaths: secureManifestPath === undefined ? [] : [secureManifestPath],
+        };
+    }
 
     const { body_reference: bodyReference, ...storedRequestFields } = result.data;
     const manifest: RawApiRecoveryManifest = { ...storedRequestFields, version: 1 };
-    if (bodyReference === undefined) return manifest;
+    if (bodyReference === undefined) {
+        return {
+            manifest,
+            secureArtifactPaths: secureManifestPath === undefined ? [] : [secureManifestPath],
+        };
+    }
 
     await assertRecoveryArtifactFresh(io, bodyReference.path);
     const body = await readRawApiRecoveryFile(
@@ -161,7 +192,35 @@ export async function readRawApiRecoveryManifest(
         'CLI_API_REPLAY_BODY_UNREADABLE',
     );
     assertRecoveryInputSha256(body, bodyReference.sha256, 'Raw API recovery body');
-    return { ...manifest, body };
+    const secureBodyPath = resolveSecureRawApiRecoveryArtifactPath(io, bodyReference.path);
+    return {
+        manifest: { ...manifest, body },
+        secureArtifactPaths:
+            secureManifestPath === undefined ? [] : [...(secureBodyPath === undefined ? [] : [secureBodyPath]), secureManifestPath],
+    };
+}
+
+/** Removes validated Modem cache artifacts after replay consumption and request output succeed. */
+export async function removeRawApiRecoveryReplay(io: CliIo, replay: RawApiRecoveryReplay): Promise<void> {
+    const cleanupFailures: unknown[] = [];
+    for (const artifactPath of replay.secureArtifactPaths) {
+        try {
+            if (isProcessBackedCliIo(io)) {
+                await assertNoSymlinkOrJunctionAncestors(artifactPath, resolveRecoveryCacheContainmentOptions(io));
+            }
+            await io.removeFile(artifactPath);
+        } catch (cause) {
+            if (!isNodeErrorCode(cause, 'ENOENT')) cleanupFailures.push(cause);
+        }
+    }
+    if (cleanupFailures.length > 0) throw cleanupFailures[0];
+}
+
+/** Resolves cache-contained replay paths without treating their location as proof of ownership. */
+function resolveSecureRawApiRecoveryArtifactPath(io: CliIo, artifactPath: string): string | undefined {
+    const replayDirectory = path.resolve(resolveModemCacheDirectory(io), 'replay');
+    const resolvedArtifactPath = path.resolve(io.cwd(), artifactPath);
+    return path.dirname(resolvedArtifactPath) === replayDirectory ? resolvedArtifactPath : undefined;
 }
 
 /** Creates a string schema whose limit is measured in UTF-8 bytes instead of UTF-16 code units. */

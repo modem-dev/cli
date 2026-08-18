@@ -1,9 +1,10 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createProcessCliIo } from './cli-output.ts';
 import {
     assertRecoveryInputSha256,
+    assertRecoveryArtifactFresh,
     calculateRecoveryInputSha256,
     createRecoveryInputReference,
     removeRecoveryInputReference,
@@ -88,6 +89,72 @@ describe('recovery input references', () => {
             await rm(root, { recursive: true, force: true });
         }
     });
+
+    it('does not expire a lexically cache-contained artifact through a symlinked cache ancestor', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-recovery-expiry-link-'));
+        const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+        const linkedCacheHome = path.join(root, 'linked-cache');
+        process.env.XDG_CACHE_HOME = linkedCacheHome;
+        try {
+            const externalCacheHome = path.join(root, 'external-cache');
+            const externalReplayDirectory = path.join(externalCacheHome, 'modem', 'replay');
+            const externalArtifactPath = path.join(externalReplayDirectory, 'expired.json');
+            await mkdir(externalReplayDirectory, { recursive: true });
+            await writeFile(externalArtifactPath, '{}');
+            const expiredAt = new Date(Date.now() - 2 * 24 * 60 * 60 * 1_000);
+            await utimes(externalArtifactPath, expiredAt, expiredAt);
+            await symlink(externalCacheHome, linkedCacheHome);
+            const lexicalArtifactPath = path.join(linkedCacheHome, 'modem', 'replay', 'expired.json');
+
+            await expect(
+                assertRecoveryArtifactFresh(
+                    createProcessCliIo(() => undefined),
+                    lexicalArtifactPath,
+                ),
+            ).rejects.toMatchObject({
+                code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
+            });
+            await expect(readFile(externalArtifactPath, 'utf8')).resolves.toBe('{}');
+        } finally {
+            if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+            else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it.each(['XDG cache', 'HOME cache', 'cwd fallback'] as const)(
+        'rejects a missing %s beneath a symlinked parent before artifact creation',
+        async (source) => {
+            const root = await mkdtemp(path.join(tmpdir(), 'modem-recovery-missing-cache-link-'));
+            const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+            const previousHome = process.env.HOME;
+            try {
+                const externalParent = path.join(root, 'external-parent');
+                const linkedParent = path.join(root, 'linked-parent');
+                await mkdir(externalParent);
+                await symlink(externalParent, linkedParent);
+                delete process.env.XDG_CACHE_HOME;
+                let currentDirectory = process.cwd();
+                if (source === 'XDG cache') process.env.XDG_CACHE_HOME = path.join(linkedParent, 'missing', 'cache');
+                if (source === 'HOME cache') process.env.HOME = path.join(linkedParent, 'missing', 'home');
+                if (source === 'cwd fallback') {
+                    delete process.env.HOME;
+                    currentDirectory = path.join(linkedParent, 'missing', 'workspace');
+                }
+                const io = { ...createProcessCliIo(() => undefined), cwd: () => currentDirectory };
+
+                await expect(createRecoveryInputReference(io, '-', '{}')).rejects.toMatchObject({
+                    code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
+                });
+            } finally {
+                if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+                else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
+                if (previousHome === undefined) delete process.env.HOME;
+                else process.env.HOME = previousHome;
+                await rm(root, { recursive: true, force: true });
+            }
+        },
+    );
 
     it('writes process-backed replay artifacts with mode 0600', async () => {
         const root = await mkdtemp(path.join(tmpdir(), 'modem-recovery-'));

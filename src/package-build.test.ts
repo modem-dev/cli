@@ -14,6 +14,7 @@ const packageManifestSchema = z.object({
         tag: z.string().optional(),
     }),
     scripts: z.record(z.string(), z.string()),
+    modem: z.object({ commandSpecVersion: z.string() }),
 });
 
 /** Parses the package manifest before build and publish tests inspect its fields. */
@@ -49,6 +50,7 @@ describe('publishable package', () => {
         expect(manifest.scripts.prepublishOnly).toBeUndefined();
         expect(manifest.scripts.release).toBe('pnpm run verify:pack && pnpm publish --access public');
         expect(Object.keys(manifest.scripts).filter((scriptName) => scriptName.startsWith('release'))).toEqual(['release']);
+        expect(manifest.modem.commandSpecVersion).toBe('2');
     });
 
     it('ships every artifact the packed CLI needs at runtime, and verifies a clean consumer install', () => {

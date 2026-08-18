@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { deriveAgentCommandHelpSummary, getAgentCatalogProvenance, loadAgentCommandDefinitions } from './openapi-command-catalog.ts';
+import {
+    createAgentQueryInputSchema,
+    deriveAgentCommandHelpSummary,
+    getAgentCatalogProvenance,
+    loadAgentCommandDefinitions,
+    type AgentOpenApiParameter,
+} from './openapi-command-catalog.ts';
 
 const bundledOpenApiPath = path.resolve(import.meta.dirname, '../openapi/openapi.json');
 const publicOperationMethods = new Set(['get', 'post', 'put', 'patch', 'delete']);
@@ -87,6 +93,51 @@ describe('bundled CLI OpenAPI command catalog', () => {
         expect(new Set(definitions.map(({ operationId }) => operationId)).size).toBe(definitions.length);
         expect(new Set(definitions.map(({ command }) => command)).size).toBe(definitions.length);
         expect(definitions.map(({ operationId }) => operationId)).toEqual(bundledOperationIds);
+    });
+
+    it('adds the groups list exactly-one selector constraint to the generated input schema', () => {
+        const groupsList = loadAgentCommandDefinitions().find(({ operationId }) => operationId === 'groups.list');
+
+        expect(groupsList?.inputSchema).toMatchObject({
+            type: 'object',
+            properties: {
+                companyId: { type: 'string', pattern: '^\\d+$' },
+                personId: { type: 'string', pattern: '^\\d+$' },
+                page: { type: 'integer' },
+                limit: { type: 'integer' },
+            },
+            additionalProperties: false,
+            oneOf: [
+                { required: ['companyId'], not: { required: ['personId'] } },
+                { required: ['personId'], not: { required: ['companyId'] } },
+            ],
+        });
+    });
+
+    it.each([
+        {
+            name: 'companyId disappears',
+            parameters: [{ name: 'personId', in: 'query', schema: { type: 'string' } }] satisfies readonly AgentOpenApiParameter[],
+        },
+        {
+            name: 'companyId is duplicated',
+            parameters: [
+                { name: 'companyId', in: 'query', schema: { type: 'string' } },
+                { name: 'companyId', in: 'query', schema: { type: 'string' } },
+                { name: 'personId', in: 'query', schema: { type: 'string' } },
+            ] satisfies readonly AgentOpenApiParameter[],
+        },
+        {
+            name: 'companyId stops being a query parameter',
+            parameters: [
+                { name: 'companyId', in: 'header', schema: { type: 'string' } },
+                { name: 'personId', in: 'query', schema: { type: 'string' } },
+            ] satisfies readonly AgentOpenApiParameter[],
+        },
+    ])('fails catalog schema construction closed when $name', ({ parameters }) => {
+        expect(() => createAgentQueryInputSchema('groups.list', parameters)).toThrow(
+            expect.objectContaining({ code: 'CLI_CATALOG_INVALID', exitCode: 1 }),
+        );
     });
 
     it('keeps full OpenAPI prose while deriving bounded single-line help summaries', () => {

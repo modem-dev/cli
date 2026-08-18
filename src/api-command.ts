@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import packageMetadata from '../package.json' with { type: 'json' };
@@ -13,7 +14,13 @@ import { classifyApiResponse, MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES, sendApiRequ
 import { applyApiIdempotencyKey } from './idempotency-key.ts';
 import { createAppliedMutationOutputFailure, executeIdempotentMutation } from './mutation-executor.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from './organization-binding.ts';
-import { createRawApiRecoveryManifest, readRawApiRecoveryManifest, type RawApiRecoveryManifest } from './raw-api-recovery.ts';
+import {
+    createRawApiRecoveryManifest,
+    readRawApiRecoveryReplay,
+    removeRawApiRecoveryReplay,
+    type RawApiRecoveryManifest,
+    type RawApiRecoveryReplay,
+} from './raw-api-recovery.ts';
 import { removeRecoveryInputReference, type RecoveryInputReference } from './recovery-input.ts';
 import { resolveApiRequestBody } from './request-body.ts';
 import { createApiRequestHeaders } from './request-headers.ts';
@@ -25,7 +32,7 @@ const methodSchema = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 /** Package version rendered by `modem --version` and structured request plans. */
 export const MODEM_CLI_VERSION = packageMetadata.version;
 /** Version of the machine-readable command and recovery-step contract. */
-export const MODEM_COMMAND_SPEC_VERSION = '1';
+export const MODEM_COMMAND_SPEC_VERSION = '2';
 
 interface ApiCommandOptions {
     readonly data?: string;
@@ -35,6 +42,7 @@ interface ApiCommandOptions {
     readonly idempotencyKey?: string;
     readonly replayFile?: string;
     readonly replaySha256?: string;
+    readonly consumeReplay?: boolean;
     readonly expectedOrgId?: string;
     readonly idempotency: boolean;
     readonly format?: CliOutputFormat;
@@ -52,9 +60,16 @@ interface ResolvedRawApiExecution {
     readonly idempotencyKey?: string;
     readonly expectedOrgId?: string;
     readonly idempotency: boolean;
+    readonly sourceReplay?: RawApiRecoveryReplay;
+    readonly sourceRecoveryReference?: RecoveryInputReference;
 }
 
-type SafeDryRunBody = OpaqueBodySummary | undefined;
+type RawApiDryRunBodyKind = 'json' | 'form' | 'text' | 'other';
+
+/** Shape-only body metadata that cannot echo a caller-supplied media type or payload. */
+interface SafeDryRunBody extends Omit<OpaqueBodySummary, 'content_type'> {
+    readonly kind: RawApiDryRunBodyKind;
+}
 
 /** Maximum request-derived values added to exact response redaction for one raw request. */
 const MAX_REQUEST_DERIVED_SECRET_COUNT = 128;
@@ -94,8 +109,9 @@ type RetainDerivedResponseSecret = (value: string, source: DerivedResponseSecret
 
 interface ApiDryRunRequestPayload {
     method: string;
-    url: string;
-    headers: Readonly<Record<string, string>>;
+    path_segment_count: number;
+    query_parameter_count: number;
+    header_count: number;
     body?: SafeDryRunBody;
 }
 
@@ -153,6 +169,7 @@ Examples:
         .option('--data-sha256 <digest>', 'require resolved request body bytes to match SHA-256')
         .option('--replay-file <path>', 'secure request manifest emitted by a prior recovery step')
         .option('--replay-sha256 <digest>', 'require recovery manifest bytes to match SHA-256')
+        .option('--consume-replay', 'remove generated replay artifacts after successful output')
         .option('-H, --header <header>', 'request header', collectOption, [])
         .option('-q, --query <query>', 'query key=value', collectOption, [])
         .option('--idempotency-key <key>', 'explicit idempotency key')
@@ -193,23 +210,38 @@ Examples:
                 expectedOrganizationId = identity.organization.id;
             }
             const idempotencyKey = headers.get('Idempotency-Key') ?? undefined;
-            const recoveryReference =
-                isMutation && idempotencyKey !== undefined
+            const createdRecoveryReference =
+                isMutation && idempotencyKey !== undefined && execution.sourceRecoveryReference === undefined
                     ? await createRawApiRecoveryManifest(dependencies.io, createRawApiRecoveryState(execution, body, idempotencyKey))
                     : undefined;
+            const recoveryReference =
+                isMutation && idempotencyKey !== undefined ? (createdRecoveryReference ?? execution.sourceRecoveryReference) : undefined;
+            const consumeRecoveryReference = createdRecoveryReference !== undefined || options.consumeReplay === true;
             const retryStep =
                 recoveryReference === undefined
                     ? undefined
                     : {
                           action: 'retry_request',
-                          argv: createRawApiReplayArgv(execution.method, recoveryReference, options.outputFile, expectedOrganizationId),
+                          argv: createRawApiReplayArgv(
+                              execution.method,
+                              recoveryReference,
+                              consumeRecoveryReference,
+                              options.outputFile,
+                              expectedOrganizationId,
+                          ),
                       };
             const appliedReplayStep =
                 recoveryReference === undefined
                     ? undefined
                     : {
                           action: 'replay_request',
-                          argv: createRawApiReplayArgv(execution.method, recoveryReference, undefined, expectedOrganizationId),
+                          argv: createRawApiReplayArgv(
+                              execution.method,
+                              recoveryReference,
+                              consumeRecoveryReference,
+                              undefined,
+                              expectedOrganizationId,
+                          ),
                       };
             const requestInit: RequestInit = {
                 method: execution.method,
@@ -262,8 +294,11 @@ Examples:
                         outputFile: options.outputFile,
                     });
                 }
-                if (recoveryReference !== undefined) {
-                    await removeRecoveryInputReference(dependencies.io, recoveryReference).catch(() => undefined);
+                if (createdRecoveryReference !== undefined) {
+                    await removeRecoveryInputReference(dependencies.io, createdRecoveryReference).catch(() => undefined);
+                }
+                if (options.consumeReplay === true && execution.sourceReplay !== undefined) {
+                    await removeRawApiRecoveryReplay(dependencies.io, execution.sourceReplay).catch(() => undefined);
                 }
             } catch (cause) {
                 if (!isMutation) throw cause;
@@ -299,6 +334,9 @@ async function resolveRawApiExecution(
         if (options.replaySha256 !== undefined) {
             throw new CliExit('--replay-sha256 requires --replay-file', 3, { code: 'CLI_API_REPLAY_FILE_REQUIRED' });
         }
+        if (options.consumeReplay === true) {
+            throw new CliExit('--consume-replay requires --replay-file', 3, { code: 'CLI_API_REPLAY_FILE_REQUIRED' });
+        }
         return {
             method,
             path: requestPath,
@@ -322,7 +360,18 @@ async function resolveRawApiExecution(
             code: 'CLI_API_REPLAY_OPTION_CONFLICT',
         });
     }
-    const manifest = await readRawApiRecoveryManifest(dependencies.io, options.replayFile, options.replaySha256);
+    if (options.replaySha256 === undefined) {
+        throw new CliExit('--replay-file requires --replay-sha256', 3, {
+            code: 'CLI_API_REPLAY_SHA256_REQUIRED',
+        });
+    }
+    const sourceReplay = await readRawApiRecoveryReplay(dependencies.io, options.replayFile, options.replaySha256);
+    const manifest = sourceReplay.manifest;
+    if (isMutationMethod(manifest.method) && manifest.automatic_idempotency && manifest.idempotency_key === undefined) {
+        throw new CliExit('A mutation replay with automatic idempotency requires a stored idempotency key', 3, {
+            code: 'CLI_API_REPLAY_IDEMPOTENCY_KEY_REQUIRED',
+        });
+    }
     return {
         method: manifest.method,
         path: manifest.path,
@@ -332,6 +381,12 @@ async function resolveRawApiExecution(
         idempotencyKey: manifest.idempotency_key,
         expectedOrgId: options.expectedOrgId,
         idempotency: manifest.automatic_idempotency,
+        sourceReplay,
+        sourceRecoveryReference: {
+            argument: `@${path.resolve(dependencies.io.cwd(), options.replayFile)}`,
+            sha256: options.replaySha256,
+            storage: 'digest-bound-source',
+        },
     };
 }
 
@@ -351,12 +406,13 @@ async function writeApiDryRun(
             ? await createRawApiRecoveryManifest(dependencies.io, createRawApiRecoveryState(execution, body, idempotencyKey))
             : undefined;
     const safeBody = createSafeDryRunBody(headers, body);
+    const apiRootUrl = new URL(MODEM_PRODUCTION_API_URL);
+    const requestPathname = requestUrl.pathname.slice(apiRootUrl.pathname.length);
     const request: ApiDryRunRequestPayload = {
         method: execution.method,
-        url: redactSensitiveUrlParameters(requestUrl).toString(),
-        headers: Object.fromEntries(
-            [...headers.entries()].map(([name, value]) => [name, isSensitiveHeaderName(name) ? '[REDACTED]' : value]),
-        ),
+        path_segment_count: requestPathname.split('/').filter(Boolean).length,
+        query_parameter_count: requestUrl.searchParams.size,
+        header_count: [...headers.keys()].length,
     };
     if (safeBody !== undefined) request.body = safeBody;
 
@@ -372,7 +428,7 @@ async function writeApiDryRun(
         payload.next_steps = [
             {
                 action: 'execute_request',
-                argv: createRawApiReplayArgv(execution.method, recoveryReference, options.outputFile, execution.expectedOrgId),
+                argv: createRawApiReplayArgv(execution.method, recoveryReference, true, options.outputFile, execution.expectedOrgId),
             },
         ];
     }
@@ -401,6 +457,7 @@ function createRawApiRecoveryState(
 function createRawApiReplayArgv(
     method: string,
     recoveryReference: RecoveryInputReference,
+    consumeReplay: boolean,
     outputFile: string | undefined,
     expectedOrganizationId?: string,
 ): string[] {
@@ -413,6 +470,7 @@ function createRawApiReplayArgv(
         recoveryReference.argument.slice(1),
         '--replay-sha256',
         recoveryReference.sha256,
+        ...(consumeReplay ? ['--consume-replay'] : []),
         ...(expectedOrganizationId === undefined ? [] : ['--expected-org-id', expectedOrganizationId]),
         ...(outputFile === undefined ? [] : ['--output-file', outputFile]),
         '--format',
@@ -420,10 +478,25 @@ function createRawApiReplayArgv(
     ];
 }
 
-/** Represents every schema-less raw request body only by byte count, media type, and digest. */
-function createSafeDryRunBody(headers: Headers, body: string | undefined): SafeDryRunBody {
+/** Represents every schema-less raw request body only by a finite kind, byte count, and digest. */
+function createSafeDryRunBody(headers: Headers, body: string | undefined): SafeDryRunBody | undefined {
     if (body === undefined) return undefined;
-    return summarizeOpaqueBody(headers, body);
+    const summary = summarizeOpaqueBody(headers, body);
+    return {
+        body_omitted: true,
+        kind: classifyRawApiDryRunBodyKind(headers),
+        byte_count: summary.byte_count,
+        sha256: summary.sha256,
+    };
+}
+
+/** Maps an arbitrary Content-Type value onto the closed dry-run body-kind contract. */
+function classifyRawApiDryRunBodyKind(headers: Headers): RawApiDryRunBodyKind {
+    const mediaType = headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase();
+    if (mediaType === 'application/json' || mediaType?.endsWith('+json')) return 'json';
+    if (mediaType === 'application/x-www-form-urlencoded' || mediaType === 'multipart/form-data') return 'form';
+    if (mediaType?.startsWith('text/')) return 'text';
+    return 'other';
 }
 
 /** Conventional credential-bearing query parameter and body field names. Shared so the URL, the body, and the argv agree. */
@@ -432,18 +505,7 @@ const SENSITIVE_NAME_PATTERN = /(?:api[_-]?key|authorization|credential|password
 /** Conventional credential-bearing header names. `cookie` only ever appears as a header. */
 const SENSITIVE_HEADER_NAME_PATTERN = /(?:api[_-]?key|authorization|cookie|credential|password|secret|token)/iu;
 
-/** Redacts conventional credential query parameters from a dry-run request URL. */
-function redactSensitiveUrlParameters(requestUrl: URL): URL {
-    const redactedUrl = new URL(requestUrl);
-    for (const name of [...redactedUrl.searchParams.keys()]) {
-        if (SENSITIVE_NAME_PATTERN.test(name)) {
-            redactedUrl.searchParams.set(name, '[REDACTED]');
-        }
-    }
-    return redactedUrl;
-}
-
-/** Identifies conventional credential-bearing headers for dry-run display. */
+/** Identifies conventional credential-bearing headers for live response redaction. */
 function isSensitiveHeaderName(name: string): boolean {
     return SENSITIVE_HEADER_NAME_PATTERN.test(name);
 }

@@ -64,7 +64,7 @@
     },
     "packageManager": "pnpm@11.9.0",
     "modem": {
-        "commandSpecVersion": "1"
+        "commandSpecVersion": "2"
     },
     "pi": {
         "skills": [

@@ -14,6 +14,7 @@ import {
     MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES,
     MAX_RAW_API_RECOVERY_QUERY_TOTAL_BYTES,
     readRawApiRecoveryManifest,
+    removeRawApiRecoveryReplay,
     type RawApiRecoveryManifest,
 } from './raw-api-recovery.ts';
 import { calculateRecoveryInputSha256 } from './recovery-input.ts';
@@ -241,6 +242,37 @@ describe('raw API recovery manifests', () => {
                 exitCode: 3,
             });
         } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('does not remove a lexically cache-contained replay through a symlinked cache ancestor', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-raw-replay-cleanup-link-'));
+        const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
+        const linkedCacheHome = path.join(root, 'linked-cache');
+        process.env.XDG_CACHE_HOME = linkedCacheHome;
+        try {
+            const externalCacheHome = path.join(root, 'external-cache');
+            const externalReplayDirectory = path.join(externalCacheHome, 'modem', 'replay');
+            const externalManifestPath = path.join(externalReplayDirectory, 'manifest.json');
+            await mkdir(externalReplayDirectory, { recursive: true });
+            await writeFile(externalManifestPath, '{}', 'utf8');
+            await symlink(externalCacheHome, linkedCacheHome);
+            const lexicalManifestPath = path.join(linkedCacheHome, 'modem', 'replay', 'manifest.json');
+
+            await expect(
+                removeRawApiRecoveryReplay(
+                    createProcessCliIo(() => undefined),
+                    {
+                        manifest: NORMAL_MANIFEST,
+                        secureArtifactPaths: [lexicalManifestPath],
+                    },
+                ),
+            ).rejects.toMatchObject({ code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED' });
+            await expect(readFile(externalManifestPath, 'utf8')).resolves.toBe('{}');
+        } finally {
+            if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+            else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
             await rm(root, { recursive: true, force: true });
         }
     });

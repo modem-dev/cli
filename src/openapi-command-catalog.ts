@@ -22,7 +22,8 @@ const openApiParameterSchema = z.object({
     required: z.boolean().optional(),
     schema: z.unknown(),
 });
-type OpenApiParameter = z.infer<typeof openApiParameterSchema>;
+/** One OpenAPI operation parameter inspected while generating agent command input schemas. */
+export type AgentOpenApiParameter = z.infer<typeof openApiParameterSchema>;
 const openApiOperationSchema = z.object({
     operationId: z.string().min(1),
     summary: z.string().min(1).optional(),
@@ -93,6 +94,15 @@ interface CommandOverlay {
     readonly argv?: readonly string[];
     readonly examples?: readonly AgentCommandExample[];
 }
+
+interface ExactlyOneQueryConstraint {
+    readonly fields: readonly [string, string];
+}
+
+const EXACTLY_ONE_QUERY_CONSTRAINTS = {
+    'groups.list': { fields: ['companyId', 'personId'] },
+} satisfies Readonly<Record<string, ExactlyOneQueryConstraint>>;
+const exactlyOneQueryConstraintByOperationId = new Map<string, ExactlyOneQueryConstraint>(Object.entries(EXACTLY_ONE_QUERY_CONSTRAINTS));
 
 const COMMAND_OVERLAY = {
     'companies.createCompanies': {
@@ -246,6 +256,7 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
             definitions.push(createAgentCommandDefinition(pathname, methodResult.data, operationResult.data));
         }
     }
+    assertAgentInputConstraintsCovered(definitions);
 
     cachedAgentCommandDefinitions = definitions;
     return definitions;
@@ -285,10 +296,12 @@ function createAgentCommandDefinition(
     const pathParameters = (operation.parameters ?? [])
         .filter((parameter) => parameter.in === 'path')
         .map((parameter) => ({ name: parameter.name, schema: parameter.schema }));
-    const queryParameters = (operation.parameters ?? []).filter((parameter) => parameter.in === 'query');
+    const operationParameters = operation.parameters ?? [];
+    const queryParameters = operationParameters.filter((parameter) => parameter.in === 'query');
     const requestSchema = operation.requestBody?.content['application/json']?.schema;
     const inputDestination = requestSchema !== undefined ? 'body' : queryParameters.length > 0 ? 'query' : 'none';
-    const inputSchema = requestSchema ?? createQueryInputSchema(queryParameters);
+    const queryInputSchema = createAgentQueryInputSchema(operation.operationId, operationParameters);
+    const inputSchema = requestSchema ?? queryInputSchema;
     const outputSchema = operation.responses['200']?.content?.['application/json']?.schema ?? null;
     const outputSchemaResult = unknownRecordSchema.safeParse(outputSchema);
     const sideEffect = method === 'GET' ? 'none' : 'mutation';
@@ -345,28 +358,63 @@ function deriveCommandArgv(operationId: string, pathname: string): readonly stri
     return [resource, operationAction.replaceAll(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()];
 }
 
-/** Builds one JSON object schema from OpenAPI query parameters. */
-function createQueryInputSchema(parameters: readonly OpenApiParameter[]) {
-    if (parameters.length === 0) return { type: 'object', properties: {}, additionalProperties: false };
-    const properties = Object.fromEntries(parameters.map((parameter) => [parameter.name, parameter.schema]));
-    const required = parameters.filter((parameter) => parameter.required === true).map((parameter) => parameter.name);
-    if (required.length === 0) {
-        return {
-            type: 'object',
-            properties,
-            additionalProperties: false,
-        };
-    }
-    return {
+/** Returns the configured exactly-one query fields shared by schema generation and semantic validation. */
+export function getAgentExactlyOneQueryFields(operationId: string): readonly [string, string] | undefined {
+    return exactlyOneQueryConstraintByOperationId.get(operationId)?.fields;
+}
+
+/** Builds one JSON object schema from OpenAPI query parameters plus typed CLI-only constraints. */
+export function createAgentQueryInputSchema(operationId: string, operationParameters: readonly AgentOpenApiParameter[]) {
+    const exactlyOneFields = getAgentExactlyOneQueryFields(operationId);
+    if (exactlyOneFields !== undefined) assertExactlyOneQueryParameters(operationId, operationParameters, exactlyOneFields);
+
+    const queryParameters = operationParameters.filter((parameter) => parameter.in === 'query');
+    const properties = Object.fromEntries(queryParameters.map((parameter) => [parameter.name, parameter.schema]));
+    const required = queryParameters.filter((parameter) => parameter.required === true).map((parameter) => parameter.name);
+    const schema = {
         type: 'object',
         properties,
-        required,
         additionalProperties: false,
     };
+    if (exactlyOneFields === undefined) return required.length === 0 ? schema : { ...schema, required };
+
+    const [firstField, secondField] = exactlyOneFields;
+    const oneOf = [
+        { required: [firstField], not: { required: [secondField] } },
+        { required: [secondField], not: { required: [firstField] } },
+    ];
+    return required.length === 0 ? { ...schema, oneOf } : { ...schema, required, oneOf };
+}
+
+/** Fails catalog construction when a constrained field is missing, duplicated, or no longer a query parameter. */
+function assertExactlyOneQueryParameters(
+    operationId: string,
+    operationParameters: readonly AgentOpenApiParameter[],
+    fields: readonly [string, string],
+): void {
+    for (const field of fields) {
+        const matches = operationParameters.filter((parameter) => parameter.name === field);
+        if (matches.length === 1 && matches[0]?.in === 'query') continue;
+        throw new CliExit(
+            `CLI exactly-one query constraint is invalid for ${operationId}: ${field} must appear exactly once as a query parameter`,
+            1,
+            { code: 'CLI_CATALOG_INVALID' },
+        );
+    }
+}
+
+/** Fails catalog construction if an operation targeted by a CLI input constraint disappears. */
+function assertAgentInputConstraintsCovered(definitions: readonly AgentCommandDefinition[]): void {
+    for (const operationId of exactlyOneQueryConstraintByOperationId.keys()) {
+        if (definitions.some((definition) => definition.operationId === operationId)) continue;
+        throw new CliExit(`CLI input constraint operation is missing from the catalog: ${operationId}`, 1, {
+            code: 'CLI_CATALOG_INVALID',
+        });
+    }
 }
 
 /** Detects the uniform public list envelope and page controls without a manual endpoint list. */
-function isPaginatedOperation(parameters: readonly OpenApiParameter[], outputSchema: z.output<typeof unknownRecordSchema>): boolean {
+function isPaginatedOperation(parameters: readonly AgentOpenApiParameter[], outputSchema: z.output<typeof unknownRecordSchema>): boolean {
     const queryNames = new Set(parameters.filter((parameter) => parameter.in === 'query').map((parameter) => parameter.name));
     if (!queryNames.has('page') || !queryNames.has('limit')) return false;
     const propertiesResult = unknownRecordSchema.safeParse(outputSchema.properties);

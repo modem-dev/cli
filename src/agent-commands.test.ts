@@ -243,6 +243,31 @@ describe('Modem agent-first commands', () => {
         expect(description.capabilities).toEqual(expect.arrayContaining(['dry_run', 'idempotency']));
     });
 
+    it('describes the groups list exactly-one input schema without authentication or network access', async () => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await command.parseAsync(['node', 'modem', 'describe', 'groups', 'list', '--input-only']);
+
+        const description = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                operation_id: z.string(),
+                input_schema: z.object({ oneOf: z.array(testAgentJsonObjectSchema) }),
+            }),
+        );
+        expect(description.operation_id).toBe('groups.list');
+        expect(description.input_schema.oneOf).toEqual([
+            { required: ['companyId'], not: { required: ['personId'] } },
+            { required: ['personId'], not: { required: ['companyId'] } },
+        ]);
+        expect(fetchCalls).toBe(0);
+    });
+
     it('keeps full identify prose in discovery while exposing a separate help summary', async () => {
         const commandsIo = createTestCliIo();
         await createAgentTestCommand(commandsIo, async () => new Response()).parseAsync(['node', 'modem', 'commands']);
@@ -677,6 +702,16 @@ describe('Modem agent-first commands', () => {
             argv: ['people', 'bulk-update', '--input', '{"people":"not-an-array"}'],
             issueCode: 'type',
         },
+        {
+            name: 'group list selector with a malformed value',
+            argv: ['groups', 'list', '--input', '{"companyId":"not-a-number"}'],
+            issueCode: 'pattern',
+        },
+        {
+            name: 'group list selector with an unknown field',
+            argv: ['groups', 'list', '--input', '{"personId":"123","persnoId":"456"}'],
+            issueCode: 'additionalProperties',
+        },
     ])('rejects $name before authentication or fetch', async ({ argv, issueCode }) => {
         const io = createTestCliIo();
         let fetchCalls = 0;
@@ -691,6 +726,54 @@ describe('Modem agent-first commands', () => {
             fieldIssues: expect.arrayContaining([expect.objectContaining({ path: expect.any(String), code: issueCode })]),
         } satisfies Partial<CliExit>);
         expect(fetchCalls).toBe(0);
+    });
+
+    it.each([
+        { name: 'neither group selector', input: '{}' },
+        { name: 'both group selectors', input: '{"companyId":"123","personId":"456"}' },
+    ])('rejects $name locally with a friendly exactly-one issue', async ({ input }) => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(command.parseAsync(['node', 'modem', 'groups', 'list', '--input', input])).rejects.toMatchObject({
+            code: 'CLI_INPUT_VALIDATION_FAILED',
+            exitCode: 3,
+            fieldIssues: [
+                {
+                    path: '/',
+                    message: 'Exactly one of companyId or personId must be provided',
+                    code: 'exactly_one',
+                },
+            ],
+        } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
+    });
+
+    it.each([
+        { name: 'company selector', input: { companyId: '123' }, expectedQuery: { companyId: '123' } },
+        { name: 'person selector', input: { personId: '456' }, expectedQuery: { personId: '456' } },
+        {
+            name: 'one selector with pagination',
+            input: { companyId: '123', page: 2, limit: 10 },
+            expectedQuery: { companyId: '123', page: '2', limit: '10' },
+        },
+    ])('executes groups list with $name', async ({ input, expectedQuery }) => {
+        const io = createAuthenticatedTestCliIo();
+        let capturedUrl: string | undefined;
+        const command = createAgentTestCommand(io, async (requestInput) => {
+            capturedUrl = String(requestInput);
+            return Response.json({ data: [], totalCount: 0, page: 1, limit: 20 });
+        });
+
+        await command.parseAsync(['node', 'modem', 'groups', 'list', '--input', JSON.stringify(input)]);
+
+        expect(capturedUrl).toBeDefined();
+        const searchParams = new URL(capturedUrl ?? 'https://invalid.local').searchParams;
+        expect(Object.fromEntries(searchParams)).toMatchObject(expectedQuery);
     });
 
     it.each([
@@ -742,6 +825,8 @@ describe('Modem agent-first commands', () => {
         ['topics.update', { archived: false, archivedReason: 'duplicate' }, 'archived_reason_requires_archive'],
         ['identities.identify', { identifications: [{}] }, 'empty_identification'],
         ['identities.identify', { identifications: [{ company: { domains: [] } }] }, 'empty_identification'],
+        ['groups.list', {}, 'exactly_one'],
+        ['groups.list', { companyId: '123', personId: '456' }, 'exactly_one'],
         ['companies.merge', { targetCompanyId: '1', sourceCompanyIds: ['2', '2'] }, 'duplicate_merge_source'],
         [
             'topics.merge',

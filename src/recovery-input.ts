@@ -4,7 +4,7 @@ import path from 'node:path';
 import { CliExit } from './cli-errors.ts';
 import type { CliIo } from './cli-io.ts';
 import { isNodeErrorCode, isProcessBackedCliIo, resolveModemCacheDirectory } from './command-output.ts';
-import { assertNoSymlinkOrJunctionAncestors } from './fs-containment.ts';
+import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from './fs-containment.ts';
 
 /** Replay artifacts expire after one day and are removed opportunistically by later CLI runs. */
 export const RECOVERY_ARTIFACT_RETENTION_MS = 24 * 60 * 60 * 1_000;
@@ -113,6 +113,7 @@ export async function assertRecoveryArtifactFresh(io: CliIo, sourcePath: string)
     const replayDirectory = path.join(resolveModemCacheDirectory(io), 'replay');
     const resolvedPath = path.resolve(io.cwd(), sourcePath);
     if (path.dirname(resolvedPath) !== replayDirectory) return;
+    await assertNoSymlinkOrJunctionAncestors(resolvedPath, resolveRecoveryCacheContainmentOptions(io));
 
     try {
         const metadata = await stat(resolvedPath);
@@ -153,9 +154,7 @@ async function writeSecureReplayArtifact(io: CliIo, replayDirectory: string, art
         return;
     }
 
-    await assertNoSymlinkOrJunctionAncestors(artifactPath, {
-        boundaryDirectory: resolveRecoveryContainmentBoundary(io),
-    });
+    await assertNoSymlinkOrJunctionAncestors(artifactPath, resolveRecoveryCacheContainmentOptions(io));
     await mkdir(replayDirectory, { recursive: true, mode: 0o700 });
     await removeExpiredReplayArtifacts(replayDirectory);
     let fileHandle;
@@ -187,13 +186,23 @@ async function writeSecureReplayArtifact(io: CliIo, replayDirectory: string, art
     }
 }
 
-/** Chooses the cache subtree whose ancestors must remain ordinary directories. */
-function resolveRecoveryContainmentBoundary(io: CliIo): string {
-    const xdgCacheHome = io.env.XDG_CACHE_HOME?.trim();
-    if (xdgCacheHome) return path.resolve(xdgCacheHome);
-    const home = io.env.HOME?.trim();
-    if (home) return path.resolve(home);
-    return path.resolve(io.cwd());
+/** Walks replay cache ancestors from the filesystem root while allowing only platform-owned aliases. */
+export function resolveRecoveryCacheContainmentOptions(io: CliIo): FsAncestorContainmentOptions {
+    const cacheDirectory = path.resolve(resolveModemCacheDirectory(io));
+    if (process.platform === 'darwin') {
+        for (const platformAlias of ['/tmp', '/var']) {
+            if (isPathInsideOrEqual(cacheDirectory, platformAlias)) {
+                return { boundaryDirectory: platformAlias, inspectBoundary: false };
+            }
+        }
+    }
+    return { boundaryDirectory: path.parse(cacheDirectory).root };
+}
+
+/** True when a replay cache path is equal to or beneath one trusted platform alias. */
+function isPathInsideOrEqual(candidate: string, boundary: string): boolean {
+    const relative = path.relative(boundary, candidate);
+    return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
 /** Removes expired replay files without traversing directories or following links. */
