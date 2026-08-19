@@ -5,9 +5,9 @@ import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import { writeDiscoveryPayload } from '../output/cli-output.ts';
+import { writeCliSuccess } from '../output/cli-output.ts';
 import { DEFAULT_ARTIFACT_READ_BYTES, isNodeErrorCode, isProcessBackedCliIo } from '../output/command-output.ts';
 import { decodeUtf8Prefix } from '../safety/utf8-prefix.ts';
 
@@ -112,32 +112,7 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
     const decodedChunk = decodeArtifactChunk(artifact.contents, options.cursor, artifactFormat);
     const nextCursor = options.cursor + decodedChunk.byteCount;
     const complete = nextCursor >= artifact.byteCount;
-    const nextSteps: CliNextStep[] = complete
-        ? []
-        : [
-              {
-                  action: 'read_next_artifact_chunk',
-                  argv: [
-                      'modem',
-                      'artifact',
-                      'read',
-                      resolvedPath,
-                      '--max-bytes',
-                      String(options.maxBytes),
-                      '--cursor',
-                      String(nextCursor),
-                      '--sha256',
-                      artifact.sha256,
-                      '--artifact-format',
-                      artifactFormat,
-                      ...(artifact.verifiedIdentity === undefined ? [] : ['--verified-identity', artifact.verifiedIdentity]),
-                      '--format',
-                      'json',
-                  ],
-              },
-          ];
     const payload = {
-        ok: true,
         artifact: {
             path: resolvedPath,
             format: artifactFormat,
@@ -145,6 +120,7 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
             sha256: artifact.sha256,
             expected_sha256: expectedSha256 ?? null,
             hash_valid: expectedSha256 === undefined ? null : true,
+            verified_identity: artifact.verifiedIdentity ?? null,
         },
         chunk: {
             cursor: options.cursor,
@@ -154,9 +130,8 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
             next_cursor: complete ? null : nextCursor,
             complete,
         },
-        next_steps: nextSteps,
     };
-    writeDiscoveryPayload(dependencies.io, payload, true);
+    writeCliSuccess(dependencies.io, payload, { operation_id: 'artifact.read' }, options.format);
 }
 
 /**

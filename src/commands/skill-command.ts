@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliPathState } from '../core/cli-io.ts';
-import { writeDiscoveryPayload } from '../output/cli-output.ts';
+import { writeCliSuccess } from '../output/cli-output.ts';
 import { isProcessBackedCliIo } from '../output/command-output.ts';
 import { MODEM_CLI_SKILL_PATH } from '../package-assets.ts';
 import { assertNoSymlinkOrJunctionAncestors, pathsResolveToSameRealIdentity } from '../safety/fs-containment.ts';
@@ -49,7 +49,12 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
         .description('Report project and user skill installation state')
         .option('--json', 'emit compact machine-readable output')
         .action(async (options: SkillStatusOptions) => {
-            writeDiscoveryPayload(dependencies.io, await createSkillStatusReport(dependencies), options.json);
+            writeCliSuccess(
+                dependencies.io,
+                await createSkillStatusReport(dependencies),
+                { operation_id: 'skill.status' },
+                options.json ? 'json' : undefined,
+            );
         });
 
     skill
@@ -80,12 +85,6 @@ async function createSkillStatusReport(dependencies: CliCommandDependencies) {
         canonical_path: MODEM_CLI_SKILL_PATH,
         installations: hosts[DEFAULT_SKILL_HOST],
         hosts,
-        next_steps: [
-            {
-                action: 'install_project_skill',
-                argv: ['modem', 'skill', 'install', '--scope', 'project', '--link'],
-            },
-        ],
     };
 }
 
@@ -143,7 +142,6 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         }
     }
     const payload = {
-        ok: true,
         installed: status !== 'linked',
         repaired: false,
         status: 'linked',
@@ -151,7 +149,7 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         path: installPath,
         canonical_path: MODEM_CLI_SKILL_PATH,
     };
-    writeDiscoveryPayload(dependencies.io, payload, true);
+    writeCliSuccess(dependencies.io, payload, { operation_id: 'skill.install' });
 }
 
 /** Inspects one host's scope target without following unrelated symlinks. */

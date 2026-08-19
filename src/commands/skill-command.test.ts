@@ -10,10 +10,17 @@ import { createModemCliCommand } from './api-command.ts';
 
 const skillInstallReceiptSchema = z
     .object({
-        installed: z.boolean(),
-        repaired: z.boolean().optional(),
-        path: z.string(),
-        canonical_path: z.string(),
+        protocol_version: z.literal('1'),
+        ok: z.literal(true),
+        data: z
+            .object({
+                installed: z.boolean(),
+                repaired: z.boolean().optional(),
+                path: z.string(),
+                canonical_path: z.string(),
+            })
+            .passthrough(),
+        meta: z.object({ operation_id: z.literal('skill.install') }),
     })
     .passthrough();
 
@@ -41,13 +48,18 @@ describe('modem skill', () => {
 
         await command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link']);
         const first = skillInstallReceiptSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(first.installed).toBe(true);
-        expect(first.path).toBe('/repo/.agents/skills/modem-cli');
-        expect(io.links.get(first.path)).toBe(first.canonical_path);
+        expect(first.data.installed).toBe(true);
+        expect(first.data.path).toBe('/repo/.agents/skills/modem-cli');
+        expect(io.links.get(first.data.path)).toBe(first.data.canonical_path);
 
         io.stdout.length = 0;
         await command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link']);
-        expect(JSON.parse(io.stdout.join(''))).toMatchObject({ installed: false, status: 'linked' });
+        expect(JSON.parse(io.stdout.join(''))).toMatchObject({
+            protocol_version: '1',
+            ok: true,
+            data: { installed: false, status: 'linked' },
+            meta: { operation_id: 'skill.install' },
+        });
     });
 
     it('reports project and user installation states as machine-readable JSON', async () => {
@@ -57,12 +69,17 @@ describe('modem skill', () => {
         await command.parseAsync(['node', 'modem', 'skill', 'status', '--json']);
 
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
-            installations: {
-                project: { path: '/repo/.agents/skills/modem-cli', status: 'missing' },
-                user: { path: '/home/test/.agents/skills/modem-cli', status: 'missing' },
+            protocol_version: '1',
+            ok: true,
+            data: {
+                installations: {
+                    project: { path: '/repo/.agents/skills/modem-cli', status: 'missing' },
+                    user: { path: '/home/test/.agents/skills/modem-cli', status: 'missing' },
+                },
             },
-            next_steps: [{ argv: ['modem', 'skill', 'install', '--scope', 'project', '--link'] }],
+            meta: { operation_id: 'skill.status' },
         });
+        expect(JSON.parse(io.stdout.join(''))).not.toHaveProperty('next_steps');
     });
 
     it('refuses to replace an existing project path', async () => {
@@ -83,7 +100,7 @@ describe('modem skill', () => {
 
         await command.parseAsync(['node', 'modem', 'skill', 'status', '--json']);
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
-            installations: { project: { path: installPath, status: 'stale_link' } },
+            data: { installations: { project: { path: installPath, status: 'stale_link' } } },
         });
 
         await expect(command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link'])).rejects.toMatchObject({
@@ -127,19 +144,21 @@ describe('modem skill', () => {
 
         await command.parseAsync(['node', 'modem', 'skill', 'status', '--json']);
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
-            hosts: {
-                claude: {
-                    project: { path: '/repo/.claude/skills/modem-cli', status: 'missing' },
-                    user: { path: '/home/test/.claude/skills/modem-cli', status: 'missing' },
-                },
-                codex: {
-                    project: { path: '/repo/.codex/skills/modem-cli', status: 'missing' },
-                },
-                cursor: {
-                    project: { path: '/repo/.cursor/skills/modem-cli', status: 'missing' },
-                },
-                gemini: {
-                    project: { path: '/repo/.gemini/skills/modem-cli', status: 'missing' },
+            data: {
+                hosts: {
+                    claude: {
+                        project: { path: '/repo/.claude/skills/modem-cli', status: 'missing' },
+                        user: { path: '/home/test/.claude/skills/modem-cli', status: 'missing' },
+                    },
+                    codex: {
+                        project: { path: '/repo/.codex/skills/modem-cli', status: 'missing' },
+                    },
+                    cursor: {
+                        project: { path: '/repo/.cursor/skills/modem-cli', status: 'missing' },
+                    },
+                    gemini: {
+                        project: { path: '/repo/.gemini/skills/modem-cli', status: 'missing' },
+                    },
                 },
             },
         });
@@ -147,9 +166,11 @@ describe('modem skill', () => {
         io.stdout.length = 0;
         await command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'user', '--host', 'claude', '--link']);
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
-            installed: true,
-            host: 'claude',
-            path: '/home/test/.claude/skills/modem-cli',
+            data: {
+                installed: true,
+                host: 'claude',
+                path: '/home/test/.claude/skills/modem-cli',
+            },
         });
     });
 
@@ -180,7 +201,7 @@ describe('modem skill', () => {
         stdout.length = 0;
         await command().parseAsync(['node', 'modem', 'skill', 'status', '--json']);
         expect(JSON.parse(stdout.join(''))).toMatchObject({
-            installations: { project: { path: installPath, status: 'missing' } },
+            data: { installations: { project: { path: installPath, status: 'missing' } } },
         });
     });
 
@@ -208,12 +229,12 @@ describe('modem skill', () => {
 
         await command.parseAsync(['node', 'modem', 'skill', 'status', '--json']);
         expect(JSON.parse(stdout.join(''))).toMatchObject({
-            installations: { project: { path: installPath, status: 'linked' } },
+            data: { installations: { project: { path: installPath, status: 'linked' } } },
         });
 
         stdout.length = 0;
         await command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link']);
-        expect(JSON.parse(stdout.join(''))).toMatchObject({ installed: false, repaired: false, status: 'linked' });
+        expect(JSON.parse(stdout.join(''))).toMatchObject({ data: { installed: false, repaired: false, status: 'linked' } });
         expect(await readlink(installPath)).toBe(aliasPath);
     });
 
@@ -235,10 +256,10 @@ describe('modem skill', () => {
 
         await command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link']);
         const receipt = skillInstallReceiptSchema.parse(JSON.parse(stdout.join('')));
-        expect(receipt).toMatchObject({ installed: true, canonical_path: canonicalPath });
-        expect((await lstat(receipt.path)).isSymbolicLink()).toBe(true);
-        expect(await readlink(receipt.path)).toBe(canonicalPath);
-        expect(await realpath(receipt.path)).toBe(await realpath(canonicalPath));
-        expect(await readFile(path.join(receipt.path, 'SKILL.md'), 'utf8')).toContain('Modem CLI');
+        expect(receipt.data).toMatchObject({ installed: true, canonical_path: canonicalPath });
+        expect((await lstat(receipt.data.path)).isSymbolicLink()).toBe(true);
+        expect(await readlink(receipt.data.path)).toBe(canonicalPath);
+        expect(await realpath(receipt.data.path)).toBe(await realpath(canonicalPath));
+        expect(await readFile(path.join(receipt.data.path, 'SKILL.md'), 'utf8')).toContain('Modem CLI');
     });
 });

@@ -9,16 +9,26 @@ import { createProcessCliIo } from '../output/cli-output.ts';
 import { createModemCliCommand } from './api-command.ts';
 
 const artifactReadResultSchema = z.object({
-    artifact: z.object({ format: z.enum(['json', 'jsonl', 'raw']), sha256: z.string(), hash_valid: z.boolean().nullable() }),
-    chunk: z.object({
-        cursor: z.number(),
-        content: z.string(),
-        encoding: z.enum(['utf8', 'base64']),
-        byte_count: z.number(),
-        next_cursor: z.number().nullable(),
-        complete: z.boolean(),
+    protocol_version: z.literal('1'),
+    ok: z.literal(true),
+    data: z.object({
+        artifact: z.object({
+            path: z.string(),
+            format: z.enum(['json', 'jsonl', 'raw']),
+            sha256: z.string(),
+            hash_valid: z.boolean().nullable(),
+            verified_identity: z.string().nullable(),
+        }),
+        chunk: z.object({
+            cursor: z.number(),
+            content: z.string(),
+            encoding: z.enum(['utf8', 'base64']),
+            byte_count: z.number(),
+            next_cursor: z.number().nullable(),
+            complete: z.boolean(),
+        }),
     }),
-    next_steps: z.array(z.object({ argv: z.array(z.string()) })),
+    meta: z.object({ operation_id: z.literal('artifact.read') }),
 });
 
 describe('modem artifact read', () => {
@@ -44,9 +54,10 @@ describe('modem artifact read', () => {
             'json',
         ]);
 
-        const result = artifactReadResultSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(result.artifact).toMatchObject({ sha256, hash_valid: true });
-        expect(result.chunk).toEqual({
+        const payload: unknown = JSON.parse(io.stdout.join(''));
+        const result = artifactReadResultSchema.parse(payload);
+        expect(result.data.artifact).toMatchObject({ sha256, hash_valid: true });
+        expect(result.data.chunk).toEqual({
             cursor: 0,
             content: '{"record',
             encoding: 'utf8',
@@ -54,9 +65,7 @@ describe('modem artifact read', () => {
             next_cursor: 8,
             complete: false,
         });
-        expect(result.next_steps[0]?.argv).toEqual(
-            expect.arrayContaining(['modem', 'artifact', 'read', '/workspace/result.json', '--cursor', '8', '--sha256', sha256]),
-        );
+        expect(payload).not.toHaveProperty('next_steps');
     });
 
     it('fails closed on a mismatched hash and a symlink target', async () => {
@@ -122,8 +131,8 @@ describe('modem artifact read', () => {
 
             const result = artifactReadResultSchema.parse(JSON.parse(stdout.join('')));
             expect(replacedAfterHashPass).toBe(false);
-            expect(result.artifact.sha256).toBe(originalSha256);
-            expect(result.chunk.content).toBe(originalContents);
+            expect(result.data.artifact.sha256).toBe(originalSha256);
+            expect(result.data.chunk.content).toBe(originalContents);
         } finally {
             fileHandlePrototype.read = originalRead;
             await rm(temporaryDirectory, { recursive: true, force: true });
@@ -152,8 +161,12 @@ describe('modem artifact read', () => {
             ]);
 
             const result = artifactReadResultSchema.parse(JSON.parse(stdout.join('')));
-            expect(result.artifact.format).toBe('raw');
-            expect(result.chunk).toMatchObject({ content: rawBytes.subarray(0, 4).toString('base64'), encoding: 'base64', byte_count: 4 });
+            expect(result.data.artifact.format).toBe('raw');
+            expect(result.data.chunk).toMatchObject({
+                content: rawBytes.subarray(0, 4).toString('base64'),
+                encoding: 'base64',
+                byte_count: 4,
+            });
         } finally {
             await rm(temporaryDirectory, { recursive: true, force: true });
         }
@@ -165,16 +178,29 @@ describe('modem artifact read', () => {
         const firstCommand = createModemCliCommand({ io, fetchImplementation: async () => new Response() });
         await firstCommand.parseAsync(['node', 'modem', 'artifact', 'read', 'result.json', '--max-bytes', '4']);
         const first = artifactReadResultSchema.parse(JSON.parse(io.stdout.join('')));
-        const continuation = first.next_steps[0]?.argv;
-        expect(continuation).toBeDefined();
+        expect(first.data.chunk.next_cursor).toBe(4);
 
         io.stdout.length = 0;
-        await createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync(['node', ...(continuation ?? [])]);
+        await createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync([
+            'node',
+            'modem',
+            'artifact',
+            'read',
+            first.data.artifact.path,
+            '--max-bytes',
+            '4',
+            '--cursor',
+            String(first.data.chunk.next_cursor),
+            '--sha256',
+            first.data.artifact.sha256,
+            '--artifact-format',
+            first.data.artifact.format,
+        ]);
         const second = artifactReadResultSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(second.chunk).toMatchObject({ cursor: 4, content: '\uFEFFt', encoding: 'utf8' });
+        expect(second.data.chunk).toMatchObject({ cursor: 4, content: '\uFEFFt', encoding: 'utf8' });
     });
 
-    it('re-hashes the full file on continuation even when a verified-identity receipt is supplied', async () => {
+    it('re-hashes the full file on continuation', async () => {
         const temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'modem-cli-artifact-identity-'));
         const artifactPath = path.join(temporaryDirectory, 'result.json');
         await writeFile(artifactPath, JSON.stringify({ records: Array.from({ length: 10_000 }, (_, index) => index) }));
@@ -206,19 +232,32 @@ describe('modem artifact read', () => {
                 '64',
             ]);
             const first = artifactReadResultSchema.parse(JSON.parse(stdout.join('')));
-            const continuation = first.next_steps[0]?.argv;
-            expect(continuation).toContain('--verified-identity');
+            expect(first.data.chunk.next_cursor).toBe(64);
+            expect(first.data.artifact.verified_identity).not.toBeNull();
             expect(wholeFileStreamCount).toBe(1);
 
             stdout.length = 0;
             await createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync([
                 'node',
-                ...(continuation ?? []),
+                'modem',
+                'artifact',
+                'read',
+                first.data.artifact.path,
+                '--max-bytes',
+                '64',
+                '--cursor',
+                String(first.data.chunk.next_cursor),
+                '--sha256',
+                first.data.artifact.sha256,
+                '--artifact-format',
+                first.data.artifact.format,
+                '--verified-identity',
+                first.data.artifact.verified_identity!,
             ]);
             const second = artifactReadResultSchema.parse(JSON.parse(stdout.join('')));
             expect(wholeFileStreamCount).toBe(2);
-            expect(second.chunk.cursor).toBe(first.chunk.next_cursor);
-            expect(second.artifact).toMatchObject({ sha256: first.artifact.sha256, hash_valid: true });
+            expect(second.data.chunk.cursor).toBe(first.data.chunk.next_cursor);
+            expect(second.data.artifact).toMatchObject({ sha256: first.data.artifact.sha256, hash_valid: true });
         } finally {
             fileHandlePrototype.createReadStream = originalCreateReadStream;
             await rm(temporaryDirectory, { recursive: true, force: true });
@@ -300,9 +339,20 @@ describe('modem artifact read', () => {
             await expect(
                 createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync([
                     'node',
-                    ...(first.next_steps[0]?.argv ?? []),
+                    'modem',
+                    'artifact',
+                    'read',
+                    first.data.artifact.path,
+                    '--max-bytes',
+                    '4',
+                    '--cursor',
+                    String(first.data.chunk.next_cursor),
+                    '--sha256',
+                    first.data.artifact.sha256,
+                    '--artifact-format',
+                    first.data.artifact.format,
                 ]),
-            ).rejects.toMatchObject({ code: 'CLI_ARTIFACT_CHANGED_SINCE_VALIDATION' } satisfies Partial<CliExit>);
+            ).rejects.toMatchObject({ code: 'CLI_ARTIFACT_HASH_MISMATCH' } satisfies Partial<CliExit>);
         } finally {
             await rm(temporaryDirectory, { recursive: true, force: true });
         }

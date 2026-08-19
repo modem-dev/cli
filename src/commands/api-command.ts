@@ -299,6 +299,7 @@ Examples:
                 } else {
                     await writeBoundedCommandPayload(dependencies.io, {
                         payload: response.parsedBody,
+                        native: true,
                         rawContents: response.parsedBody === undefined ? response.rawText : undefined,
                         response,
                         format: options.format,

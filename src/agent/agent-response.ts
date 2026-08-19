@@ -1,8 +1,7 @@
 import { z } from 'zod';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import {
-    createAgentExecutionArgv,
     defineAgentJsonOwnField,
     describeCommandNextStep,
     agentJsonObjectSchema,
@@ -24,8 +23,6 @@ const historyResponseSchema = z
 
 /** The commands whose responses carry a client-side dashboard link when `--include-url` is given. */
 const DASHBOARD_URL_OPERATION_IDS = new Set(['topics.list', 'topics.get']);
-/** The API's real maximum `limit`, offered as the single retry when a history read came back truncated. */
-const MAX_HISTORY_LIMIT = 50;
 
 /** One failed row of a batch mutation, identified by whichever stable field the API or request carried. */
 interface FailedBatchIdentifier {
@@ -149,19 +146,15 @@ function projectRecord(
     return projectedRecord;
 }
 
-/** Marks bounded get-history responses as truncated and offers only the API's real maximum-limit retry. */
+/** Reports bounded get-history truncation as metadata without prescribing a successful next action. */
 export function createHistoryTruncationAnnotation(
     definition: AgentCommandDefinition,
     payload: AgentJsonValue,
-    input: AgentJsonObject | undefined,
-    pathId: string | undefined,
-    options: AgentCommandOptions,
 ):
     | {
           readonly truncated: true;
           readonly returned_count: number;
           readonly total_count: number;
-          readonly next_steps: readonly CliNextStep[];
       }
     | undefined {
     if (!definition.operationId.endsWith('.getHistory')) return undefined;
@@ -175,27 +168,10 @@ export function createHistoryTruncationAnnotation(
     const returnedCount = historyResult.data.history.length;
     if (returnedCount >= historyResult.data.totalCount) return undefined;
 
-    const requestedLimitResult = z.number().safeParse(input?.limit);
-    const requestedLimit = requestedLimitResult.success ? requestedLimitResult.data : 20;
     return {
         truncated: true,
         returned_count: returnedCount,
         total_count: historyResult.data.totalCount,
-        next_steps:
-            requestedLimit < MAX_HISTORY_LIMIT
-                ? [
-                      {
-                          action: 'retry_history_at_max_limit',
-                          argv: createAgentExecutionArgv(
-                              definition,
-                              pathId,
-                              { ...(input ?? {}), limit: MAX_HISTORY_LIMIT },
-                              { ...options, outputFile: undefined },
-                              undefined,
-                          ),
-                      },
-                  ]
-                : [],
     };
 }
 

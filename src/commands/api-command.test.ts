@@ -90,6 +90,7 @@ describe('Modem API command', () => {
         expect(headers.get('Content-Type')).toBe('application/json');
         expect(headers.get('Idempotency-Key')).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
         expect(io.stdout.join('')).toBe('{"created":true}\n');
+        expect(JSON.parse(io.stdout.join(''))).not.toHaveProperty('protocol_version');
         expect(io.stderr.join('')).toBe('Status: 201  Request-Id: req_test\n');
     });
 
@@ -110,12 +111,15 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/export', '--output-file', 'export.bin']);
 
         expect(io.files.get('/workspace/export.bin')).toBe(streamedBody);
-        expect(JSON.parse(io.stdout.join(''))).toMatchObject({
+        const receipt = JSON.parse(io.stdout.join(''));
+        expect(receipt).toMatchObject({
             path: '/workspace/export.bin',
             format: 'raw',
             byte_count: Buffer.byteLength(streamedBody),
             sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
+            next_steps: [{ action: 'read_output_artifact', argv: expect.arrayContaining(['--artifact-format', 'raw']) }],
         });
+        expect(receipt).not.toHaveProperty('protocol_version');
         expect(io.stdout.join('')).not.toContain(TEST_CLI_API_KEY);
         expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
         expect(io.stderr.join('')).not.toContain(TEST_CLI_API_KEY);

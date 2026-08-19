@@ -63,8 +63,15 @@ describe('modem auth login', () => {
         expect(io.secretPrompts).toEqual(['Paste your Modem API key: ']);
         expect(requests).toEqual([{ url: WHOAMI_URL, authorization: `Bearer ${VALID_API_KEY}` }]);
         expect(JSON.parse(storedCredentialFile(io) ?? '')).toEqual({ api_key: VALID_API_KEY });
-        expect(io.stderr.join('')).toContain('Acme');
-        expect(io.stderr.join('')).toContain(CREDENTIAL_PATH);
+        expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: true,
+            data: {
+                organization: { id: '1', name: 'Acme', slug: 'acme' },
+                credential_path: CREDENTIAL_PATH,
+            },
+            meta: { operation_id: 'auth.login' },
+        });
     });
 
     it('renders hostile organization identity controls as inert text', async () => {
@@ -75,9 +82,9 @@ describe('modem auth login', () => {
 
         await loginCommand(io, async () => jsonResponse(hostileIdentity)).parseAsync(['node', 'modem', 'auth', 'login']);
 
-        expect(io.stderr.join('')).toContain('Acme\\u001b[2J');
-        expect(io.stderr.join('')).toContain('acme\\u000dspoofed');
-        expect(io.stderr.join('')).not.toContain('\u001B');
+        expect(io.stdout.join('')).toContain('Acme\\u001b[2J');
+        expect(io.stdout.join('')).toContain('acme\\rspoofed');
+        expect(io.stdout.join('')).not.toContain('\u001B');
     });
 
     it('--no-open prints the exact URL without invoking a browser and still prompts immediately', async () => {
@@ -328,9 +335,10 @@ describe('modem auth logout', () => {
         expect(readCalls).toBe(0);
         expect(storedCredentialFile(io)).toBeUndefined();
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
+            protocol_version: '1',
             ok: true,
-            removed: true,
-            revoke_url: REVOKE_URL,
+            data: { removed: true, revoke_url: REVOKE_URL },
+            meta: { operation_id: 'auth.logout' },
         });
     });
 
@@ -365,7 +373,11 @@ describe('modem auth logout', () => {
             'logout',
         ]);
 
-        expect(io.stderr.join('')).toContain(REVOKE_URL);
-        expect(io.stderr.join('')).toContain('No stored Modem credential');
+        expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: true,
+            data: { removed: false, revoke_url: REVOKE_URL },
+            meta: { operation_id: 'auth.logout' },
+        });
     });
 });

@@ -20,50 +20,36 @@ Generated reads accept `--fields` for client-side projection after response vali
 
 ## Topic dashboard URLs
 
-`modem topics url <topicId> --org <slug>` prints the canonical production topic URL without authentication or an API request. `--json` returns `topic_id`, `organization_slug`, and `dashboard_url`. `MODEM_ORG_SLUG` is the only configuration fallback. The CLI never launches a browser; the caller decides whether to present or open the returned URL.
+`modem topics url <topicId> --org <slug>` returns the canonical production topic URL in the standard success envelope without authentication or an API request. `MODEM_ORG_SLUG` is the only configuration fallback. The CLI never launches a browser; the caller decides whether to present or open the returned URL.
 
 `topics list` and `topics get` accept `--include-url`; each returned topic gains `dashboard_url`, including projected and JSONL output. Every URL is pinned to `https://app.modem.dev/{orgSlug}/topics/{topicId}`. The CLI intentionally provides no localhost, preview, or arbitrary dashboard-host override.
 
 ## Success output
 
-API payloads go to stdout. HTTP status, Request-Id, retry timing, pagination progress, and diagnostics go to stderr. Explicit output files and automatic artifacts return:
+Normal commands emit compact JSON to pipes and pretty JSON to interactive terminals. `data` and `meta` are always present; commands with no primary result use `data: null`. Transport, pagination, operation, warning, and provenance facts live in `meta`. Successful envelopes never include `next_steps`:
 
 ```json
 {
-    "path": "/absolute/path",
-    "format": "json",
-    "item_count": 123,
-    "total_count": 123,
-    "page": 1,
-    "limit": 100,
-    "pages_fetched": 2,
-    "complete": true,
-    "byte_count": 4567,
-    "sha256": "…",
-    "automatic": true,
-    "next_steps": [
-        {
-            "action": "read_output_artifact",
-            "argv": [
-                "modem",
-                "artifact",
-                "read",
-                "/absolute/path",
-                "--max-bytes",
-                "16384",
-                "--cursor",
-                "0",
-                "--sha256",
-                "…",
-                "--format",
-                "json"
-            ]
+    "protocol_version": "1",
+    "ok": true,
+    "data": {
+        "artifact": {
+            "path": "/absolute/path",
+            "format": "json",
+            "byte_count": 4567,
+            "sha256": "…",
+            "automatic": true
         }
-    ]
+    },
+    "meta": {
+        "operation_id": "topics.list",
+        "status": 200,
+        "pagination": { "total_count": 123, "page": 1, "limit": 100, "pages_fetched": 2, "complete": true }
+    }
 }
 ```
 
-Artifact reads return bounded chunks with `next_cursor`, `complete`, and a continuation argv. JSON and JSONL content uses UTF-8; raw content uses base64 and reports `encoding: "base64"`. The first read hashes the complete file and emits a descriptor-identity receipt; continuations verify that identity before reading only the requested range. Output files are mode `0600`, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
+Raw API response bodies, JSONL records, help, version output, and byte-faithful files stay outside the success envelope. Artifact reads return bounded chunks with `next_cursor` and `complete`; callers continue by supplying the returned cursor. JSON and JSONL content uses UTF-8; raw content uses base64 and reports `encoding: "base64"`. The first read hashes the complete file and emits descriptor identity; continuations verify that identity before reading only the requested range. Output files are mode `0600`, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
 
 One response is limited to 16 MiB in memory, `--all` is limited to 64 MiB across pages, header/body-idle deadlines are 30 seconds, and the total response-body deadline is five minutes. Numeric `Retry-After` remains visible as bounded metadata; executable `sleep` guidance is omitted above five minutes. A successful raw `GET`/`HEAD` with `--output-file` streams up to 1 GiB directly to its pre-reserved mode-`0600` destination and returns a `format: "raw"` digest receipt. Overflow or timeout cancels the response and removes the partial file.
 
@@ -107,11 +93,9 @@ and exits nonzero. When the failed rows map cleanly to request items, recovery i
 
 ## Mutation planning and retries
 
-Generated-command dry runs return a redacted local request plan and a directly executable argv with the generated idempotency key. Raw `modem api --dry-run` output is stricter and shape-only: its public request metadata contains the method, path-segment/query-parameter/header counts, body byte count, a finite `json|form|text|other` body kind, and the existing body/recovery SHA-256 values. It never emits caller-supplied request paths, query entries, header names or values, raw content types, idempotency keys, or body text, and it does not add guessable path/query/header digests. The exact bounded path, query, headers, key, and digest-bound body-sidecar reference stay in one mode-`0600` private replay manifest; stdout carries only its generated path and SHA-256 through the recovery reference. Generated raw recovery argv includes `--consume-replay`; after both the request and response output succeed, that option makes a best-effort removal of only manifest and body artifacts contained by Modem's replay cache without symlinked or junction ancestors. Request or output failure retains unexpired artifacts for retry. Successful manual `--replay-file` execution does not immediately remove its source unless consumption is explicit, and even explicit consumption does not remove files outside Modem's replay cache. Independently, replay-cache artifacts expire after 24 hours and are removed opportunistically. As with other portable containment checks, a concurrent same-user ancestor rename remains a documented residual race between validation and removal. Before a live raw request, the CLI collects conventional sensitive fields and distinctive request values needed to redact reflected responses; it refuses the endpoint request if complete bounded coverage is impossible or a sensitive named value is too short to replace safely.
+Generated-command dry runs return a redacted local request plan in the standard success envelope without prescribing the next action. Raw `modem api --dry-run` output is stricter and shape-only: its public request metadata contains the method, path-segment/query-parameter/header counts, body byte count, a finite `json|form|text|other` body kind, and the existing body/recovery SHA-256 values. It never emits caller-supplied request paths, query entries, header names or values, raw content types, idempotency keys, or body text, and it does not add guessable path/query/header digests. The exact bounded path, query, headers, key, and digest-bound body-sidecar reference stay in one mode-`0600` private replay manifest; stdout carries only its generated path and SHA-256 through the recovery reference. Generated raw recovery argv includes `--consume-replay`; after both the request and response output succeed, that option makes a best-effort removal of only manifest and body artifacts contained by Modem's replay cache without symlinked or junction ancestors. Request or output failure retains unexpired artifacts for retry. Successful manual `--replay-file` execution does not immediately remove its source unless consumption is explicit, and even explicit consumption does not remove files outside Modem's replay cache. Independently, replay-cache artifacts expire after 24 hours and are removed opportunistically. As with other portable containment checks, a concurrent same-user ancestor rename remains a documented residual race between validation and removal. Before a live raw request, the CLI collects conventional sensitive fields and distinctive request values needed to redact reflected responses; it refuses the endpoint request if complete bounded coverage is impossible or a sensitive named value is too short to replace safely.
 
 Every automatic mutation replay manifest must already contain the idempotency key used by the original request. Replay fails locally when that key is absent rather than generating a new key that could duplicate an ambiguously applied mutation.
-
-`--plan` on supported single-resource PATCH commands first verifies the active organization, fetches current resource state, and returns a before/requested-change diff; it sends no mutation. Plans explicitly emit `tenant_binding: "cli_whoami"` and `concurrency_protection: "unavailable"`. The public API does not yet expose a revision/ETag precondition, so a plan cannot prevent another writer from changing the resource before execution. Bulk updates and merges reject `--plan` rather than pretending local schema validation is a server impact analysis.
 
 Before generated and raw mutations, the CLI calls `GET /v1/whoami`. Recovery argv includes `--expected-org-id`, and execution refuses a different active organization. Local dry runs do not authenticate or fetch, so they explicitly report tenant binding as unavailable; the execution/retry step becomes organization-bound when the mutation command runs.
 
@@ -119,6 +103,6 @@ If a mutation fails before the CLI can know whether the server applied it, the f
 
 ## Truncated history
 
-History endpoints currently expose a bounded `limit` but no page or cursor. When `history.length < totalCount`, the CLI adds machine-visible truncation metadata and, when useful, an argv that retries with the server maximum of 50. If the result remains truncated at 50, there is no honest continuation until the public API gains pagination.
+History endpoints currently expose a bounded `limit` but no page or cursor. When `history.length < totalCount`, the CLI adds machine-visible truncation metadata without inventing a continuation. There is no honest continuation until the public API gains pagination.
 
 Treat every `argv` as an argument vector. Do not join it into a shell command, because doing so reintroduces quoting and injection ambiguity.

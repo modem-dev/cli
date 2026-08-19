@@ -1,8 +1,14 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { createTestCliIo } from '../core/test-cli-io.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { reserveRawCommandOutput, writeBoundedCommandPayload } from './command-output.ts';
 
 const HOSTILE_PATH_CONTROL = '\u009b';
+const successArtifactEnvelopeSchema = z.object({
+    data: z.object({ artifact: z.object({ path: z.string(), automatic: z.boolean(), byte_count: z.number(), sha256: z.string() }) }),
+    meta: z.record(z.string(), z.unknown()),
+});
 
 function successfulResponse(): CliHttpResponse {
     return {
@@ -13,7 +19,7 @@ function successfulResponse(): CliHttpResponse {
     };
 }
 
-function expectReceiptPathRendering(stdout: string, expectedPath: string, stdoutIsTTY: boolean): void {
+function expectRawReceiptPathRendering(stdout: string, expectedPath: string, stdoutIsTTY: boolean): void {
     expect(JSON.parse(stdout)).toMatchObject({ path: expectedPath });
     expect(stdout).toContain(stdoutIsTTY ? '\\u009b' : HOSTILE_PATH_CONTROL);
     expect(stdout).not.toContain(stdoutIsTTY ? HOSTILE_PATH_CONTROL : '\\u009b');
@@ -35,8 +41,33 @@ describe.each([
             format: 'json',
         });
 
-        expectReceiptPathRendering(io.stdout.join(''), expectedPath, stdoutIsTTY);
-        expect(io.stderr.join('')).toBe('Status: 200  Request-Id: req_output_receipt\n');
+        const storedEnvelope = io.files.get(expectedPath);
+        if (storedEnvelope === undefined) throw new Error('Expected the complete success envelope in the explicit output file');
+        const receiptEnvelope = JSON.parse(io.stdout.join(''));
+        expect(JSON.parse(storedEnvelope)).toEqual({
+            protocol_version: '1',
+            ok: true,
+            data: { ok: true },
+            meta: { status: 200, request_id: 'req_output_receipt' },
+        });
+        expect(receiptEnvelope).toEqual({
+            protocol_version: '1',
+            ok: true,
+            data: {
+                artifact: {
+                    path: expectedPath,
+                    format: 'json',
+                    byte_count: Buffer.byteLength(storedEnvelope),
+                    sha256: createHash('sha256').update(storedEnvelope).digest('hex'),
+                    automatic: false,
+                },
+            },
+            meta: { status: 200, request_id: 'req_output_receipt' },
+        });
+        expect(receiptEnvelope).not.toHaveProperty('next_steps');
+        expect(io.stdout.join('')).toContain(stdoutIsTTY ? '\\u009b' : HOSTILE_PATH_CONTROL);
+        expect(io.stdout.join('')).not.toContain(stdoutIsTTY ? HOSTILE_PATH_CONTROL : '\\u009b');
+        expect(io.stderr).toEqual([]);
     });
 
     it('renders a streamed raw receipt safely without changing its JSON value', async () => {
@@ -50,11 +81,44 @@ describe.each([
         await reservation.complete(successfulResponse());
 
         expect(io.files.get(expectedPath)).toBe('first-second');
-        expectReceiptPathRendering(io.stdout.join(''), expectedPath, stdoutIsTTY);
+        expectRawReceiptPathRendering(io.stdout.join(''), expectedPath, stdoutIsTTY);
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
             format: 'raw',
             next_steps: [{ argv: expect.arrayContaining(['--artifact-format', 'raw']) }],
         });
         expect(io.stderr.join('')).toBe('Status: 200  Request-Id: req_output_receipt\n');
     });
+});
+
+it('hashes and stores the complete normal success envelope when output automatically spills', async () => {
+    const io = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '1' } });
+
+    await writeBoundedCommandPayload(io, {
+        payload: { records: [{ id: 'topic-1' }] },
+        response: successfulResponse(),
+        meta: { operation_id: 'topics.list' },
+    });
+
+    const receiptEnvelope = successArtifactEnvelopeSchema.parse(JSON.parse(io.stdout.join('')));
+    const artifact = receiptEnvelope.data.artifact;
+    const storedEnvelope = io.files.get(artifact.path);
+    if (storedEnvelope === undefined) throw new Error('Expected the complete success envelope in the automatic artifact');
+    expect(JSON.parse(storedEnvelope)).toEqual({
+        protocol_version: '1',
+        ok: true,
+        data: { records: [{ id: 'topic-1' }] },
+        meta: { operation_id: 'topics.list', status: 200, request_id: 'req_output_receipt' },
+    });
+    expect(artifact).toMatchObject({
+        automatic: true,
+        byte_count: Buffer.byteLength(storedEnvelope),
+        sha256: createHash('sha256').update(storedEnvelope).digest('hex'),
+    });
+    expect(receiptEnvelope.meta).toEqual({
+        operation_id: 'topics.list',
+        status: 200,
+        request_id: 'req_output_receipt',
+    });
+    expect(receiptEnvelope).not.toHaveProperty('next_steps');
+    expect(io.stderr).toEqual([]);
 });

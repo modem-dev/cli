@@ -25,6 +25,28 @@ function parseTestJson<Output>(serialized: string, schema: z.ZodType<Output>): O
     return schema.parse(JSON.parse(serialized));
 }
 
+/** Parses a versioned success using the default agent JSON metadata contract. */
+function parseTestSuccess<Data>(
+    serialized: string,
+    dataSchema: z.ZodType<Data>,
+): { protocol_version: '1'; ok: true; data: Data; meta: z.output<typeof testAgentJsonObjectSchema> };
+/** Parses a versioned success using a test-specific metadata contract. */
+function parseTestSuccess<Data, Meta>(
+    serialized: string,
+    dataSchema: z.ZodType<Data>,
+    metaSchema: z.ZodType<Meta>,
+): { protocol_version: '1'; ok: true; data: Data; meta: Meta };
+function parseTestSuccess(serialized: string, dataSchema: z.ZodType, metaSchema: z.ZodType = testAgentJsonObjectSchema) {
+    return z
+        .object({
+            protocol_version: z.literal('1'),
+            ok: z.literal(true),
+            data: dataSchema,
+            meta: metaSchema,
+        })
+        .parse(JSON.parse(serialized));
+}
+
 /** Returns a caught CLI exit after checking the runtime error class. */
 function requireCliExit(cause: unknown): CliExit {
     if (cause instanceof CliExit) return cause;
@@ -159,10 +181,13 @@ describe('Modem agent-first commands', () => {
         await command.parseAsync(['node', 'modem', 'commands', 'list', 'topics']);
 
         const rawOutput = io.stdout.join('');
-        const rawDiscovery = parseTestJson(rawOutput, testAgentJsonObjectSchema);
+        const rawDiscovery = parseTestSuccess(
+            rawOutput,
+            testAgentJsonObjectSchema,
+            z.object({ provenance: z.object({ source: z.string(), sha256: z.string() }) }),
+        );
         const discovery = z
             .object({
-                provenance: z.object({ source: z.string(), sha256: z.string() }),
                 capabilities: z.object({
                     topic_shortcuts: z.array(
                         z.object({
@@ -175,10 +200,13 @@ describe('Modem agent-first commands', () => {
                 }),
                 commands: z.array(testAgentJsonValueSchema),
             })
-            .parse(rawDiscovery);
-        expect(rawOutput).toBe(`${JSON.stringify(rawDiscovery)}\n`);
+            .parse(rawDiscovery.data);
+        expect(rawOutput).toBe(`${JSON.stringify(JSON.parse(rawOutput))}\n`);
         expect(fetchCalls).toBe(0);
-        expect(discovery.provenance).toMatchObject({ source: 'bundled_openapi', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
+        expect(rawDiscovery.meta.provenance).toMatchObject({
+            source: 'bundled_openapi',
+            sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        });
         expect(discovery.capabilities.topic_shortcuts).toContainEqual({
             command: 'topics archive',
             argv: ['modem', 'topics', 'archive', '<topicId>'],
@@ -200,7 +228,7 @@ describe('Modem agent-first commands', () => {
                 input_destination: 'body',
                 side_effect: 'mutation',
                 idempotency: 'optional',
-                capabilities: expect.arrayContaining(['dry_run', 'idempotency', 'server_plan', 'archive_shortcuts']),
+                capabilities: expect.arrayContaining(['dry_run', 'idempotency', 'archive_shortcuts']),
             }),
         );
         expect(discovery.commands).toContainEqual(
@@ -221,7 +249,7 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'describe', 'topics', 'update']);
 
-        const description = parseTestJson(
+        const envelope = parseTestSuccess(
             io.stdout.join(''),
             z.object({
                 operation_id: z.string(),
@@ -229,17 +257,18 @@ describe('Modem agent-first commands', () => {
                 input_schema: z.object({ properties: testAgentJsonObjectSchema }),
                 output_schema: testAgentJsonValueSchema,
                 examples: z.array(z.object({ argv: z.array(z.string()) })),
-                provenance: z.object({ artifact: z.string() }),
                 capabilities: z.array(z.string()),
             }),
+            z.object({ operation_id: z.string(), provenance: z.object({ artifact: z.string() }) }),
         );
+        const description = envelope.data;
         expect(fetchCalls).toBe(0);
         expect(description.operation_id).toBe('topics.update');
         expect(description.path_parameters).toEqual([expect.objectContaining({ name: 'topicId' })]);
         expect(description.input_schema.properties).toHaveProperty('priority');
         expect(description.output_schema).toBeDefined();
         expect(description.examples[0]?.argv).toContain('--dry-run');
-        expect(description.provenance.artifact).toBe('openapi/openapi.json');
+        expect(envelope.meta.provenance.artifact).toBe('openapi/openapi.json');
         expect(description.capabilities).toEqual(expect.arrayContaining(['dry_run', 'idempotency']));
     });
 
@@ -253,14 +282,14 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'describe', 'groups', 'list', '--input-only']);
 
-        const description = parseTestJson(
+        const description = parseTestSuccess(
             io.stdout.join(''),
             z.object({
                 operation_id: z.string(),
                 input_required: z.boolean(),
                 input_schema: z.object({ oneOf: z.array(testAgentJsonObjectSchema) }),
             }),
-        );
+        ).data;
         expect(description.operation_id).toBe('groups.list');
         expect(description.input_required).toBe(true);
         expect(description.input_schema.oneOf).toEqual([
@@ -295,10 +324,10 @@ describe('Modem agent-first commands', () => {
     it('keeps full identify prose in discovery while exposing a separate help summary', async () => {
         const commandsIo = createTestCliIo();
         await createAgentTestCommand(commandsIo, async () => new Response()).parseAsync(['node', 'modem', 'commands', 'list']);
-        const discovery = parseTestJson(
+        const discovery = parseTestSuccess(
             commandsIo.stdout.join(''),
             z.object({ commands: z.array(z.object({ command: z.string(), description: z.string(), help_summary: z.string() })) }),
-        );
+        ).data;
         const identify = discovery.commands.find(({ command }) => command === 'identify');
         expect(identify).toMatchObject({
             help_summary: 'Link external records to people and companies',
@@ -314,7 +343,10 @@ describe('Modem agent-first commands', () => {
             'identify',
             '--input-only',
         ]);
-        const description = parseTestJson(describeIo.stdout.join(''), z.object({ description: z.string(), help_summary: z.string() }));
+        const description = parseTestSuccess(
+            describeIo.stdout.join(''),
+            z.object({ description: z.string(), help_summary: z.string() }),
+        ).data;
         expect(description.help_summary).toBe('Link external records to people and companies');
         expect(description.description).toBe(identify?.description);
     });
@@ -340,189 +372,45 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
-        const plan = parseTestJson(
+        const plan = parseTestSuccess(
             io.stdout.join(''),
             z.object({
+                dry_run: z.literal(true),
                 sent: z.boolean(),
                 request: z.object({ url: z.string(), headers: z.record(z.string(), z.string()), body: testAgentJsonValueSchema }),
-                next_steps: z.array(testNextStepSchema),
             }),
+            z.object({ operation_id: z.literal('topics.update') }),
         );
         expect(fetchCalls).toBe(0);
-        expect(plan.sent).toBe(false);
-        expect(plan.request.url).toBe('https://api.modem.dev/v1/topics/11111111-1111-4111-8111-111111111111');
-        expect(plan.request.headers).not.toHaveProperty('authorization');
-        expect(plan.request.headers).toHaveProperty('idempotency-key');
-        expect(plan.request.body).toEqual({ priority: 'high' });
-        expect(plan.next_steps[0]?.argv).toEqual(
-            expect.arrayContaining([
+        expect(plan.data.sent).toBe(false);
+        expect(plan.data.request.url).toBe('https://api.modem.dev/v1/topics/11111111-1111-4111-8111-111111111111');
+        expect(plan.data.request.headers).not.toHaveProperty('authorization');
+        expect(plan.data.request.headers).toHaveProperty('idempotency-key');
+        expect(plan.data.request.body).toEqual({ priority: 'high' });
+        expect(plan.data).not.toHaveProperty('next_steps');
+        expect(plan).not.toHaveProperty('next_steps');
+    });
+
+    it('does not advertise or accept the removed --plan option', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+        const updateCommand = command.commands
+            .find((candidate) => candidate.name() === 'topics')
+            ?.commands.find((candidate) => candidate.name() === 'update');
+
+        expect(updateCommand?.helpInformation()).not.toContain('--plan');
+        await expect(
+            command.parseAsync([
+                'node',
                 'modem',
                 'topics',
                 'update',
                 '11111111-1111-4111-8111-111111111111',
                 '--input',
-                expect.stringMatching(/^@/u),
-                '--input-sha256',
-                expect.stringMatching(/^[0-9a-f]{64}$/u),
-                '--idempotency-key',
+                '{"priority":"high"}',
+                '--plan',
             ]),
-        );
-        expect(JSON.stringify(plan.next_steps[0]?.argv)).not.toContain('{"priority":"high"}');
-    });
-
-    it('preserves disabled idempotency and output files in mutation dry-run execution argv', async () => {
-        const io = createTestCliIo();
-        const command = createAgentTestCommand(io, async () => {
-            throw new Error('dry-run must not fetch');
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'topics',
-            'update',
-            '11111111-1111-4111-8111-111111111111',
-            '--input',
-            '{"priority":"high"}',
-            '--dry-run',
-            '--no-idempotency',
-            '--output-file',
-            'topic.json',
-        ]);
-
-        const plan = parseTestJson(io.stdout.join(''), z.object({ next_steps: z.array(testNextStepSchema) }));
-        expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--no-idempotency', '--output-file', 'topic.json']));
-        expect(plan.next_steps[0]?.argv).not.toContain('--idempotency-key');
-    });
-
-    it('materializes validated stdin input outside the dry-run execution argv', async () => {
-        const input = '{"priority":"high"}';
-        const io = createTestCliIo({ stdin: input });
-        const command = createAgentTestCommand(io, async () => {
-            throw new Error('dry-run must not fetch');
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'topics',
-            'update',
-            '11111111-1111-4111-8111-111111111111',
-            '--input',
-            '-',
-            '--dry-run',
-            '--format',
-            'json',
-        ]);
-
-        const plan = parseTestJson(io.stdout.join(''), z.object({ next_steps: z.array(testNextStepSchema) }));
-        const argv = plan.next_steps[0]?.argv ?? [];
-        expect(argv[argv.indexOf('--input') + 1]).toMatch(/^@/u);
-        expect(argv).toContain('--input-sha256');
-        expect(JSON.stringify(argv)).not.toContain(input);
-        expect(argv).not.toContain('-');
-        expect(io.stdinReads.count).toBe(1);
-    });
-
-    it('builds a server-aware single-resource PATCH plan without sending the mutation', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const requests: CapturedRequest[] = [];
-        const command = createAgentTestCommand(io, async (input, init) => {
-            requests.push({ url: String(input), init });
-            return Response.json({
-                id: '11111111-1111-4111-8111-111111111111',
-                priority: 'low',
-                title: 'Billing issue',
-            });
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'topics',
-            'update',
-            '11111111-1111-4111-8111-111111111111',
-            '--input',
-            '{"priority":"high"}',
-            '--plan',
-            '--format',
-            'json',
-        ]);
-
-        expect(requests).toHaveLength(1);
-        expect(requests[0]?.init?.method).toBe('GET');
-        expect(requests[0]?.init?.body).toBeUndefined();
-        const plan = parseTestJson(
-            io.stdout.join(''),
-            z
-                .object({
-                    plan: z.boolean(),
-                    sent: z.boolean(),
-                    requested_changes: testAgentJsonValueSchema,
-                    diff: testAgentJsonObjectSchema,
-                    next_steps: z.array(testNextStepSchema),
-                })
-                .passthrough(),
-        );
-        expect(plan).toMatchObject({
-            plan: true,
-            sent: false,
-            organization_id: 'org-test',
-            tenant_binding: 'cli_whoami',
-            concurrency_protection: 'unavailable',
-            requested_changes: { priority: 'high' },
-            diff: {
-                priority: {
-                    before: 'low',
-                    before_present: true,
-                    requested: 'high',
-                    changed: true,
-                },
-            },
-        });
-        const executeArgv = plan.next_steps[0]?.argv ?? [];
-        expect(executeArgv.slice(0, 4)).toEqual(['modem', 'topics', 'update', '11111111-1111-4111-8111-111111111111']);
-        expect(executeArgv).toContain('--idempotency-key');
-        expect(executeArgv).not.toContain('--plan');
-    });
-
-    it('keeps the planned execution argv runnable after the plan claimed the output file', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const requests: CapturedRequest[] = [];
-        const command = createAgentTestCommand(io, async (input, init) => {
-            requests.push({ url: String(input), init });
-            return Response.json({ id: '11111111-1111-4111-8111-111111111111', priority: 'low' });
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'topics',
-            'update',
-            '11111111-1111-4111-8111-111111111111',
-            '--input',
-            '{"priority":"high"}',
-            '--plan',
-            '--output-file',
-            'plan.json',
-            '--format',
-            'json',
-        ]);
-
-        expect(requests).toHaveLength(1);
-        expect(requests[0]?.init?.method).toBe('GET');
-        const written = parseTestJson(
-            io.files.get('/workspace/plan.json') ?? '{}',
-            z.object({ plan: z.boolean(), next_steps: z.array(testNextStepSchema) }),
-        );
-        expect(written.plan).toBe(true);
-
-        // Following the advertised command must not deterministically fail on the file the plan just wrote.
-        const executeArgv = written.next_steps[0]?.argv ?? [];
-        expect(written.next_steps[0]?.action).toBe('execute_request');
-        expect(executeArgv).not.toContain('--output-file');
-        expect(executeArgv).not.toContain('plan.json');
-        expect(executeArgv).toContain('--idempotency-key');
+        ).rejects.toThrow("unknown option '--plan'");
     });
 
     it('plans without refusing an output path a dry run would never write', async () => {
@@ -549,114 +437,9 @@ describe('Modem agent-first commands', () => {
         ]);
 
         expect(fetchCalls).toBe(0);
-        const plan = parseTestJson(io.stdout.join(''), z.object({ dry_run: z.boolean(), next_steps: z.array(testNextStepSchema) }));
-        expect(plan.dry_run).toBe(true);
-        // The dry run never touched the file, so the replay keeps the destination the caller asked for.
-        expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--output-file', 'topic.json']));
+        const plan = parseTestSuccess(io.stdout.join(''), z.object({ dry_run: z.literal(true) }));
+        expect(plan.data).not.toHaveProperty('next_steps');
         expect(io.files.get('/workspace/topic.json')).toBe('{}');
-    });
-
-    it.each([
-        {
-            resource: 'companies',
-            resourceId: '123',
-            input: '{"name":"New name"}',
-            current: { id: '123', name: 'Old name' },
-            field: 'name',
-            before: 'Old name',
-            requested: 'New name',
-        },
-        {
-            resource: 'people',
-            resourceId: '456',
-            input: '{"displayName":"Ada Lovelace"}',
-            current: { id: '456', displayName: 'Ada' },
-            field: 'displayName',
-            before: 'Ada',
-            requested: 'Ada Lovelace',
-        },
-    ])(
-        'plans $resource update from its canonical GET state',
-        async ({ resource, resourceId, input, current, field, before, requested }) => {
-            const io = createAuthenticatedTestCliIo();
-            const methods: string[] = [];
-            const command = createAgentTestCommand(io, async (_requestInput, init) => {
-                methods.push(init?.method ?? '');
-                return Response.json(current);
-            });
-
-            await command.parseAsync(['node', 'modem', resource, 'update', resourceId, '--input', input, '--plan', '--format', 'json']);
-
-            expect(methods).toEqual(['GET']);
-            const plan = parseTestJson(io.stdout.join(''), z.object({ diff: testAgentJsonObjectSchema }));
-            expect(plan.diff[field]).toMatchObject({ before, requested, changed: true });
-        },
-    );
-
-    it('supports server-aware archive planning and rejects planning for bulk mutations explicitly', async () => {
-        const topicId = '11111111-1111-4111-8111-111111111111';
-        const archiveIo = createAuthenticatedTestCliIo();
-        let archiveFetchCalls = 0;
-        const archiveCommand = createAgentTestCommand(archiveIo, async (_input, init) => {
-            archiveFetchCalls += 1;
-            expect(init?.method).toBe('GET');
-            return Response.json({ id: topicId, archivedAt: null, archivedReason: null });
-        });
-        await archiveCommand.parseAsync([
-            'node',
-            'modem',
-            'topics',
-            'archive',
-            topicId,
-            '--reason',
-            'duplicate',
-            '--plan',
-            '--format',
-            'json',
-        ]);
-        expect(archiveFetchCalls).toBe(1);
-        expect(JSON.parse(archiveIo.stdout.join(''))).toMatchObject({
-            requested_changes: { archived: true, archivedReason: 'duplicate' },
-            diff: {
-                archived: { before: false, before_present: true, requested: true },
-                archivedReason: { before: null, requested: 'duplicate' },
-            },
-        });
-
-        const bulkIo = createTestCliIo();
-        let bulkFetchCalls = 0;
-        const bulkCommand = createAgentTestCommand(bulkIo, async () => {
-            bulkFetchCalls += 1;
-            return new Response();
-        });
-        await expect(
-            bulkCommand.parseAsync([
-                'node',
-                'modem',
-                'people',
-                'bulk-update',
-                '--input',
-                '{"people":[{"personId":"123","isVip":true}]}',
-                '--plan',
-            ]),
-        ).rejects.toMatchObject({
-            code: 'CLI_PLAN_UNSUPPORTED',
-            safeDetails: {
-                supported_operations: ['companies.update', 'people.update', 'topics.update'],
-            },
-        } satisfies Partial<CliExit>);
-        await expect(
-            bulkCommand.parseAsync([
-                'node',
-                'modem',
-                'topics',
-                'merge',
-                '--input',
-                '{"targetTopicId":"11111111-1111-4111-8111-111111111111","sourceTopicIds":["22222222-2222-4222-8222-222222222222"]}',
-                '--plan',
-            ]),
-        ).rejects.toMatchObject({ code: 'CLI_PLAN_UNSUPPORTED' } satisfies Partial<CliExit>);
-        expect(bulkFetchCalls).toBe(0);
     });
 
     it.each([
@@ -895,16 +678,15 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
-        const plan = parseTestJson(
+        const plan = parseTestSuccess(
             dryRunIo.stdout.join(''),
             z.object({
                 request: z.object({ body: testAgentJsonValueSchema, headers: z.record(z.string(), z.string()) }),
-                next_steps: z.array(testNextStepSchema),
             }),
-        );
+        ).data;
         expect(plan.request.body).toEqual({ archived: true, archivedReason: 'duplicate' });
         expect(plan.request.headers).toHaveProperty('idempotency-key');
-        expect(plan.next_steps[0]?.argv.slice(0, 4)).toEqual(['modem', 'topics', 'update', topicId]);
+        expect(plan).not.toHaveProperty('next_steps');
 
         const liveIo = createAuthenticatedTestCliIo();
         let capturedRequest: CapturedRequest | undefined;
@@ -1031,12 +813,28 @@ describe('Modem agent-first commands', () => {
 
         expect(requestedPages).toEqual(['1', '2']);
         expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: true,
             data: [{ id: '1' }, { id: '2' }, { id: '3' }],
-            totalCount: 3,
-            page: 1,
-            limit: 2,
+            meta: {
+                operation_id: 'topics.list',
+                pagination: { total_count: 3, page: 1, limit: 2, pages_fetched: 2, complete: true },
+                status: 200,
+            },
         });
-        expect(io.stderr.join('')).toContain('Fetched 3 items across 2 pages');
+        expect(io.stderr.join('')).toBe('');
+    });
+
+    it('rejects a repeated page before duplicate rows can satisfy the total count', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({ data: [{ id: '1' }, { id: '2' }], totalCount: 3, page: 1, limit: 2 }),
+        );
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'topics', 'list', '--all', '--limit', '2', '--format', 'json']),
+        ).rejects.toMatchObject({ code: 'CLI_PAGINATION_NO_PROGRESS' } satisfies Partial<CliExit>);
+        expect(io.stdout.join('')).toBe('');
     });
 
     it('includes completion and page counts in all-pages output receipts', async () => {
@@ -1065,12 +863,15 @@ describe('Modem agent-first commands', () => {
         ]);
 
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
-            item_count: 3,
-            total_count: 3,
-            page: 1,
-            limit: 2,
-            pages_fetched: 2,
-            complete: true,
+            protocol_version: '1',
+            ok: true,
+            data: { artifact: { path: '/workspace/topics.json' } },
+            meta: {
+                operation_id: 'topics.list',
+                item_count: 3,
+                pagination: { total_count: 3, page: 1, limit: 2, pages_fetched: 2, complete: true },
+                status: 200,
+            },
         });
     });
 
@@ -1105,14 +906,17 @@ describe('Modem agent-first commands', () => {
         ]);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: true,
             data: [
                 { id: 'topic-1', title: 'Billing' },
                 { id: 'topic-2', title: 'Auth' },
             ],
-            totalCount: 12,
-            page: 2,
-            limit: 2,
-            requestMarker: 'page-two',
+            meta: {
+                operation_id: 'topics.list',
+                pagination: { total_count: 12, page: 2, limit: 2, pages_fetched: 1, complete: false },
+                status: 200,
+            },
         });
     });
 
@@ -1125,7 +929,10 @@ describe('Modem agent-first commands', () => {
         });
 
         await command.parseAsync(['node', 'modem', 'companies', 'get', '123', '--fields', 'id,name', '--format', 'json']);
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ id: '123', name: 'Acme' });
+        expect(parseTestSuccess(io.stdout.join(''), z.object({ id: z.string(), name: z.string() })).data).toEqual({
+            id: '123',
+            name: 'Acme',
+        });
         expect(fetchCalls).toBe(1);
 
         await expect(command.parseAsync(['node', 'modem', 'companies', 'get', '123', '--fields', 'id,missingField'])).rejects.toMatchObject(
@@ -1152,27 +959,22 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'people', 'get-history', '123', '--fields', 'history', '--format', 'json']);
 
-        const payload = parseTestJson(
+        const payload = parseTestSuccess(
             io.stdout.join(''),
             z.object({
                 history: z.array(testAgentJsonValueSchema),
-                truncated: z.boolean(),
-                returned_count: z.number(),
-                total_count: z.number(),
-                next_steps: z.array(testNextStepSchema),
+            }),
+            z.object({
+                operation_id: z.string(),
+                status: z.number(),
+                history: z.object({ truncated: z.literal(true), returned_count: z.number(), total_count: z.number() }),
             }),
         );
-        expect(payload).toMatchObject({
+        expect(payload.data).toMatchObject({
             history: [{ id: 'history-1', operation: 'UPDATE' }],
-            truncated: true,
-            returned_count: 1,
-            total_count: 3,
         });
-        expect(payload.next_steps).toHaveLength(1);
-        expect(payload.next_steps[0]).toMatchObject({
-            action: 'retry_history_at_max_limit',
-            argv: expect.arrayContaining(['--input', '{"limit":50}', '--fields', 'history']),
-        });
+        expect(payload.meta.history).toEqual({ truncated: true, returned_count: 1, total_count: 3 });
+        expect(payload).not.toHaveProperty('next_steps');
 
         const maxIo = createAuthenticatedTestCliIo();
         const maxCommand = createAgentTestCommand(maxIo, async () =>
@@ -1184,12 +986,11 @@ describe('Modem agent-first commands', () => {
             }),
         );
         await maxCommand.parseAsync(['node', 'modem', 'people', 'get-history', '123', '--input', '{"limit":50}', '--format', 'json']);
-        const maxPayload = parseTestJson(
-            maxIo.stdout.join(''),
-            z.object({ truncated: z.boolean(), next_steps: z.array(testAgentJsonValueSchema) }),
-        );
-        expect(maxPayload.truncated).toBe(true);
-        expect(maxPayload.next_steps).toEqual([]);
+        const maxPayload = parseTestSuccess(maxIo.stdout.join(''), testAgentJsonObjectSchema);
+        expect(maxPayload.meta).toMatchObject({
+            history: { truncated: true, returned_count: 1, total_count: 100 },
+        });
+        expect(maxPayload).not.toHaveProperty('next_steps');
     });
 
     it('streams JSONL items for --all without wrapping the page envelope', async () => {
@@ -1267,7 +1068,7 @@ describe('Modem agent-first commands', () => {
             .trim()
             .split('\n')
             .map((line) => JSON.parse(line));
-        const collected = parseTestJson(jsonIo.stdout.join(''), z.object({ data: z.array(testAgentJsonValueSchema) })).data;
+        const collected = parseTestSuccess(jsonIo.stdout.join(''), z.array(testAgentJsonValueSchema)).data;
         expect(streamed).toEqual([{ id: '1' }, { id: '2' }, { id: '3' }, { id: '4' }]);
         expect(streamed).toEqual(collected);
     });
@@ -1542,7 +1343,7 @@ describe('Modem agent-first commands', () => {
             'update',
             '--compact',
         ]);
-        const compact = parseTestJson(compactIo.stdout.join(''), testAgentJsonObjectSchema);
+        const compact = parseTestSuccess(compactIo.stdout.join(''), testAgentJsonObjectSchema).data;
         expect(compact).toMatchObject({
             command: 'topics update',
             input_fields: expect.arrayContaining(['archived', 'priority']),
@@ -1560,7 +1361,7 @@ describe('Modem agent-first commands', () => {
             '--fields',
             'command,input_schema',
         ]);
-        expect(Object.keys(parseTestJson(inputIo.stdout.join(''), testAgentJsonObjectSchema))).toEqual(['command', 'input_schema']);
+        expect(Object.keys(parseTestSuccess(inputIo.stdout.join(''), testAgentJsonObjectSchema).data)).toEqual(['command', 'input_schema']);
     });
 
     it('writes explicit output files and returns a compact integrity receipt', async () => {
@@ -1569,37 +1370,32 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'people', 'list', '--output-file', 'people.json', '--format', 'json']);
 
-        const receipt = parseTestJson(
+        const receipt = parseTestSuccess(
             io.stdout.join(''),
             z.object({
-                path: z.string(),
+                artifact: z.object({ path: z.string(), sha256: z.string() }),
+            }),
+            z.object({
+                operation_id: z.string(),
+                status: z.number(),
                 item_count: z.number(),
-                total_count: z.number(),
-                page: z.number(),
-                limit: z.number(),
-                pages_fetched: z.number(),
-                complete: z.boolean(),
-                sha256: z.string(),
-                next_steps: z.array(testAgentJsonValueSchema),
+                pagination: z.object({
+                    total_count: z.number(),
+                    page: z.number(),
+                    limit: z.number(),
+                    pages_fetched: z.number(),
+                    complete: z.boolean(),
+                }),
             }),
         );
-        expect(receipt.path).toBe('/workspace/people.json');
-        expect(receipt).toMatchObject({
+        expect(receipt.data.artifact.path).toBe('/workspace/people.json');
+        expect(receipt.meta).toMatchObject({
             item_count: 1,
-            total_count: 1,
-            page: 1,
-            limit: 50,
-            pages_fetched: 1,
-            complete: true,
+            pagination: { total_count: 1, page: 1, limit: 50, pages_fetched: 1, complete: true },
         });
-        expect(receipt.sha256).toMatch(/^[a-f0-9]{64}$/);
-        expect(receipt.next_steps).toEqual([
-            expect.objectContaining({
-                action: 'read_output_artifact',
-                argv: expect.arrayContaining(['modem', 'artifact', 'read', '/workspace/people.json']),
-            }),
-        ]);
-        expect(io.files.get('/workspace/people.json')).toContain('"totalCount":1');
+        expect(receipt.data.artifact.sha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(receipt).not.toHaveProperty('next_steps');
+        expect(io.files.get('/workspace/people.json')).toContain('"protocol_version":"1"');
     });
 
     it('refuses an existing output file before a mutation is sent', async () => {
@@ -1747,11 +1543,16 @@ describe('Modem agent-first commands', () => {
 
         await command.parseAsync(['node', 'modem', 'companies', 'get', '101', '--format', 'json']);
 
-        const receipt = parseTestJson(io.stdout.join(''), z.object({ path: z.string(), automatic: z.boolean(), byte_count: z.number() }));
-        expect(receipt.automatic).toBe(true);
-        expect(receipt.path).toMatch(/^\/home\/test\/\.cache\/modem\/artifacts\/[a-f0-9]{64}\.json$/);
-        expect(receipt.byte_count).toBeGreaterThan(10);
-        expect(io.files.get(receipt.path)).toBe('{"id":"company-1","description":"long output"}');
+        const receipt = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({ artifact: z.object({ path: z.string(), automatic: z.boolean(), byte_count: z.number() }) }),
+        );
+        expect(receipt.data.artifact.automatic).toBe(true);
+        expect(receipt.data.artifact.path).toMatch(/^\/home\/test\/\.cache\/modem\/artifacts\/[a-f0-9]{64}\.json$/);
+        expect(receipt.data.artifact.byte_count).toBeGreaterThan(10);
+        expect(io.files.get(receipt.data.artifact.path)).toBe(
+            '{"protocol_version":"1","ok":true,"data":{"id":"company-1","description":"long output"},"meta":{"operation_id":"companies.get","status":200}}',
+        );
     });
 
     it('rejects ambiguous page controls before fetching', async () => {
@@ -1936,8 +1737,8 @@ describe('Modem agent-first commands', () => {
         const command = createAgentTestCommand(io, async () => new Response());
         await command.parseAsync(['node', 'modem', 'commands', 'list']);
 
-        const discovery = parseTestJson(io.stdout.join(''), z.object({ commands: z.array(z.object({ command: z.string() })) }));
-        const catalog = discovery.commands;
+        const discovery = parseTestSuccess(io.stdout.join(''), z.object({ commands: z.array(z.object({ command: z.string() })) }));
+        const catalog = discovery.data.commands;
         expect(catalog.map(({ command: commandName }) => commandName)).toEqual([
             'channels list',
             'channels get',

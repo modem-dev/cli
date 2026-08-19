@@ -1,7 +1,7 @@
 import type { Command } from 'commander';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
-import { writeDiscoveryPayload } from '../output/cli-output.ts';
+import { writeCliSuccess } from '../output/cli-output.ts';
 import {
     agentJsonValueSchema,
     defineAgentJsonOwnField,
@@ -17,18 +17,10 @@ import {
     type AgentCommandDefinition,
 } from './openapi-command-catalog.ts';
 
-/** Mutations with a canonical GET endpoint, so `--plan` can show a real before/after diff. */
-export const SERVER_AWARE_PLAN_OPERATION_IDS = ['companies.update', 'people.update', 'topics.update'];
-
 interface DescribeCommandOptions {
     readonly compact?: boolean;
     readonly inputOnly?: boolean;
     readonly fields?: readonly string[];
-}
-
-/** Returns whether a mutation can support a server-aware before/after plan. */
-export function supportsServerAwareMutationPlan(definition: AgentCommandDefinition): boolean {
-    return SERVER_AWARE_PLAN_OPERATION_IDS.includes(definition.operationId);
 }
 
 /** Registers stable JSON discovery for all commands or one resource without resolving authentication. */
@@ -40,39 +32,42 @@ export function registerAgentCommandDiscovery(program: Command, dependencies: Cl
         .description('List generated agent-first commands as JSON')
         .argument('[resource]', 'filter by resource')
         .action((resource: string | undefined) => {
-            writeDiscoveryPayload(dependencies.io, {
-                provenance: getAgentCatalogProvenance(),
-                capabilities: {
-                    describe: ['compact', 'input_only', 'field_projection'],
-                    topic_shortcuts: [
-                        {
-                            command: 'topics archive',
-                            argv: ['modem', 'topics', 'archive', '<topicId>'],
-                            canonical_operation_id: 'topics.update',
-                        },
-                        {
-                            command: 'topics unarchive',
-                            argv: ['modem', 'topics', 'unarchive', '<topicId>'],
-                            canonical_operation_id: 'topics.update',
-                        },
-                        {
-                            command: 'topics url',
-                            argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'],
-                            client_side: true,
-                        },
-                    ],
+            writeCliSuccess(
+                dependencies.io,
+                {
+                    capabilities: {
+                        describe: ['compact', 'input_only', 'field_projection'],
+                        topic_shortcuts: [
+                            {
+                                command: 'topics archive',
+                                argv: ['modem', 'topics', 'archive', '<topicId>'],
+                                canonical_operation_id: 'topics.update',
+                            },
+                            {
+                                command: 'topics unarchive',
+                                argv: ['modem', 'topics', 'unarchive', '<topicId>'],
+                                canonical_operation_id: 'topics.update',
+                            },
+                            {
+                                command: 'topics url',
+                                argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'],
+                                client_side: true,
+                            },
+                        ],
+                    },
+                    commands: filterAgentCommandDefinitions(resource).map((definition) => ({
+                        ...describeCommandIdentity(definition),
+                        method: definition.method,
+                        path: definition.path,
+                        input_destination: definition.inputDestination,
+                        side_effect: definition.sideEffect,
+                        idempotency: definition.idempotency,
+                        paginated: definition.paginated,
+                        capabilities: getAgentCommandCapabilities(definition),
+                    })),
                 },
-                commands: filterAgentCommandDefinitions(resource).map((definition) => ({
-                    ...describeCommandIdentity(definition),
-                    method: definition.method,
-                    path: definition.path,
-                    input_destination: definition.inputDestination,
-                    side_effect: definition.sideEffect,
-                    idempotency: definition.idempotency,
-                    paginated: definition.paginated,
-                    capabilities: getAgentCommandCapabilities(definition),
-                })),
-            });
+                { provenance: { ...getAgentCatalogProvenance() } },
+            );
         });
 }
 
@@ -108,7 +103,10 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
                     code: 'CLI_DESCRIBE_MODE_CONFLICT',
                 });
             }
-            writeDiscoveryPayload(dependencies.io, projectDescriptionFields(describeCommand(definition, options), options.fields));
+            writeCliSuccess(dependencies.io, projectDescriptionFields(describeCommand(definition, options), options.fields), {
+                operation_id: definition.operationId,
+                provenance: { ...getAgentCatalogProvenance() },
+            });
         });
 }
 
@@ -116,7 +114,6 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
 function describeCommand(definition: AgentCommandDefinition, options: DescribeCommandOptions): AgentJsonObject {
     const identity = {
         ...describeCommandIdentity(definition),
-        provenance: parseCatalogJsonValue(definition, getAgentCatalogProvenance()),
         capabilities: getAgentCommandCapabilities(definition),
     };
     if (options.inputOnly) {
@@ -177,7 +174,6 @@ export function getAgentCommandCapabilities(definition: AgentCommandDefinition):
         'output_file',
         ...(definition.sideEffect === 'mutation' ? ['dry_run', 'idempotency'] : []),
         ...(definition.sideEffect === 'none' && getAgentResponseFieldNames(definition).length > 0 ? ['field_projection'] : []),
-        ...(supportsServerAwareMutationPlan(definition) ? ['server_plan'] : []),
         ...(definition.paginated ? ['pagination', 'all_pages', 'jsonl'] : []),
         ...(supportsDashboardUrl(definition) ? ['dashboard_url'] : []),
         ...(definition.operationId === 'topics.update' ? ['archive_shortcuts'] : []),

@@ -4,7 +4,7 @@ import { MODEM_PRODUCTION_DASHBOARD_URL } from '../auth/cli-config.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliOutputFormat } from '../output/cli-output.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, writeCliSuccess, type CliOutputFormat } from '../output/cli-output.ts';
 
 const organizationSlugSchema = z
     .string()
@@ -119,7 +119,7 @@ function configureTopicDashboardCommand(command: Command): Command {
         });
 }
 
-/** Writes shell-friendly text by default and structured JSON when explicitly requested. */
+/** Writes a standard topic dashboard URL result for both agents and interactive terminals. */
 function writeTopicDashboardUrlResult(
     topicId: string,
     dashboardUrl: URL,
@@ -127,13 +127,10 @@ function writeTopicDashboardUrlResult(
     options: TopicDashboardCommandOptions,
     io: CliIo,
 ): void {
-    if (options.format === 'json' || options.format === 'pretty') {
-        writeJsonPayload(
-            io,
-            { ok: true, topic_id: topicId, organization_slug: organizationSlug, dashboard_url: dashboardUrl.toString() },
-            options.format,
-        );
-        return;
-    }
-    io.writeStdout(`${dashboardUrl.toString()}\n`);
+    writeCliSuccess(
+        io,
+        { topic_id: topicId, organization_slug: organizationSlug, dashboard_url: dashboardUrl.toString() },
+        { operation_id: 'topics.url' },
+        options.format,
+    );
 }

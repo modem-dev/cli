@@ -6,9 +6,8 @@ import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { classifyApiResponse, sendApiRequest } from '../http/http-transport.ts';
-import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliOutputFormat } from '../output/cli-output.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, writeCliSuccess, type CliOutputFormat } from '../output/cli-output.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
-import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 
 /** A browser handler that has not returned this quickly is wedged; the printed URL covers the user. */
 const BROWSER_OPEN_TIMEOUT_MS = 5_000;
@@ -164,23 +163,11 @@ function writeLoginResult(
         format?: CliOutputFormat;
     },
 ): void {
-    const payload = {
-        ok: true,
-        organization: result.identity.organization,
-        credential_path: result.credentialPath,
-        next_steps: [{ action: 'verify_identity', argv: ['modem', 'whoami', '--json'] }],
-    };
-
-    if (result.format !== undefined) {
-        writeJsonPayload(io, payload, result.format);
-        return;
-    }
-
-    const organizationName = renderTerminalSafeText(result.identity.organization.name);
-    const organizationSlug = renderTerminalSafeText(result.identity.organization.slug);
-    io.writeStderr(`Logged in to ${organizationName} (${organizationSlug}).\n`);
-    io.writeStderr(
-        `Credential stored at ${result.credentialPath} with permissions 0600. Any process running as your user can read that file.\n`,
+    writeCliSuccess(
+        io,
+        { organization: result.identity.organization, credential_path: result.credentialPath },
+        { operation_id: 'auth.login' },
+        result.format,
     );
 }
 
@@ -188,22 +175,7 @@ function writeLoginResult(
 async function executeAuthLogout(options: AuthLogoutOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
     const removed = await deleteStoredCredential(io);
-    const payload = {
-        ok: true,
-        removed,
-        revoke_url: API_KEYS_REVOKE_URL,
-        next_steps: [{ action: 'authenticate', argv: ['modem', 'auth', 'login'] }],
-    };
-
-    if (options.format !== undefined) {
-        writeJsonPayload(io, payload, options.format);
-        return;
-    }
-    io.writeStderr(
-        removed
-            ? `Removed the stored Modem credential.\nThe key keeps working until you revoke it at ${API_KEYS_REVOKE_URL}\n`
-            : `No stored Modem credential to remove.\nRevoke server-side keys at ${API_KEYS_REVOKE_URL}\n`,
-    );
+    writeCliSuccess(io, { removed, revoke_url: API_KEYS_REVOKE_URL }, { operation_id: 'auth.logout' }, options.format);
 }
 
 /** Opens a URL with the platform's default handler. Returns false when no handler is available. */

@@ -3,7 +3,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CliExit } from '../core/cli-errors.ts';
 import { createTestCliIo } from '../core/test-cli-io.ts';
-import { createCommanderOutput, createProcessCliIo, directoryLinkType, writeCliFailure, writeSuccessfulCliResponse } from './cli-output.ts';
+import {
+    createCommanderOutput,
+    createProcessCliIo,
+    directoryLinkType,
+    writeCliFailure,
+    writeCliSuccess,
+    writeSuccessfulCliResponse,
+} from './cli-output.ts';
 
 describe('CLI output', () => {
     const response = {
@@ -12,6 +19,46 @@ describe('CLI output', () => {
         rawText: '{"ok":true}',
         parsedBody: { ok: true },
     };
+
+    it('writes the standard success envelope compactly for non-TTY callers with no informational stderr', () => {
+        const io = createTestCliIo();
+
+        writeCliSuccess(io, null, { operation_id: 'topics.delete', status: 204 });
+
+        expect(io.stdout.join('')).toBe(
+            '{"protocol_version":"1","ok":true,"data":null,"meta":{"operation_id":"topics.delete","status":204}}\n',
+        );
+        expect(JSON.parse(io.stdout.join(''))).not.toHaveProperty('next_steps');
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('normalizes an absent primary result to an explicit null data field', () => {
+        const io = createTestCliIo();
+
+        writeCliSuccess(io, undefined, { operation_id: 'no-result' });
+
+        expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: true,
+            data: null,
+            meta: { operation_id: 'no-result' },
+        });
+    });
+
+    it('writes the same standard success envelope prettily for an interactive stdout', () => {
+        const io = createTestCliIo({ stdoutIsTTY: true });
+        const envelope = {
+            protocol_version: '1',
+            ok: true,
+            data: { id: 'topic-1' },
+            meta: { operation_id: 'topics.get' },
+        };
+
+        writeCliSuccess(io, envelope.data, envelope.meta);
+
+        expect(io.stdout.join('')).toBe(`${JSON.stringify(envelope, undefined, 2)}\n`);
+        expect(io.stderr).toEqual([]);
+    });
 
     it('pretty prints JSON for a stdout TTY and keeps metadata on stderr', () => {
         const io = createTestCliIo({ stdoutIsTTY: true });

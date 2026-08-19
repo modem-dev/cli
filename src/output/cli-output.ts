@@ -19,6 +19,40 @@ const DELETE = '\u007F';
 /** Stable output format names accepted by commands that emit JSON. */
 export type CliOutputFormat = z.infer<typeof cliOutputFormatSchema>;
 
+/** Recursive JSON values permitted in success-envelope metadata. */
+export type CliSuccessMetaValue = string | number | boolean | null | CliSuccessMeta | readonly CliSuccessMetaValue[];
+
+/** Extensible but JSON-bounded metadata owned by the Modem success protocol. */
+export interface CliSuccessMeta {
+    [field: string]: CliSuccessMetaValue | undefined;
+}
+
+/** Versioned success document emitted by every normal Modem command. */
+export interface CliSuccessEnvelope<Data = unknown> {
+    readonly protocol_version: '1';
+    readonly ok: true;
+    readonly data: Data;
+    readonly meta: Readonly<CliSuccessMeta>;
+}
+
+/** Builds the complete success document before projection, hashing, or output-file handling. */
+export function createCliSuccessEnvelope<Data>(data: Data, meta: Readonly<CliSuccessMeta> = {}): CliSuccessEnvelope<Data | null> {
+    return { protocol_version: '1', ok: true, data: data === undefined ? null : data, meta };
+}
+
+/** Collects transport facts for a normal command's envelope metadata. */
+export function createCliResponseMeta(
+    response: Pick<CliHttpResponse, 'status' | 'headers'>,
+    meta: Readonly<CliSuccessMeta> = {},
+): Readonly<CliSuccessMeta> {
+    const requestId = response.headers.get('request-id') ?? response.headers.get('x-request-id') ?? undefined;
+    const retryAfter = response.headers.get('retry-after') ?? undefined;
+    const responseMeta: CliSuccessMeta = { ...meta, status: response.status };
+    if (requestId !== undefined) responseMeta.request_id = requestId;
+    if (retryAfter !== undefined) responseMeta.retry_after = retryAfter;
+    return responseMeta;
+}
+
 /** Creates the sole process-backed IO implementation and handles asynchronous stdout pipe closure. */
 export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
     let stdinPromise: Promise<string> | undefined;
@@ -276,6 +310,12 @@ export function applyJsonFormatAlias(actionCommand: Command): void {
 export function writeJsonPayload<Payload>(io: CliIo, payload: Payload, format: CliOutputFormat | undefined): void {
     const serialized = JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined);
     io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
+}
+
+/** Writes one standard success envelope, using compact JSON for pipes and pretty JSON for terminals. */
+export function writeCliSuccess<Data>(io: CliIo, data: Data, meta: Readonly<CliSuccessMeta> = {}, format?: CliOutputFormat): void {
+    const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
+    writeJsonPayload(io, createCliSuccessEnvelope(data, meta), effectiveFormat);
 }
 
 /** Writes a discovery payload, indenting for a human at a TTY unless compact output was requested. */

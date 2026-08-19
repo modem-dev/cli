@@ -26,7 +26,10 @@ describe('topic dashboard commands', () => {
 
         await command.parseAsync(['node', 'modem', 'topics', 'url', TOPIC_ID, '--org', 'acme']);
 
-        expect(io.stdout.join('')).toBe(`https://app.modem.dev/acme/topics/${TOPIC_ID}\n`);
+        expect(io.stdout.join('')).toBe(
+            `{"protocol_version":"1","ok":true,"data":{"topic_id":"${TOPIC_ID}","organization_slug":"acme","dashboard_url":"https://app.modem.dev/acme/topics/${TOPIC_ID}"},"meta":{"operation_id":"topics.url"}}\n`,
+        );
+        expect(io.stderr).toEqual([]);
         expect(fetchCalls).toBe(0);
     });
 
@@ -42,11 +45,37 @@ describe('topic dashboard commands', () => {
         await command.parseAsync(['node', 'modem', 'topics', 'url', TOPIC_ID, '--json']);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
             ok: true,
-            topic_id: TOPIC_ID,
-            organization_slug: 'acme',
-            dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
+            data: {
+                topic_id: TOPIC_ID,
+                organization_slug: 'acme',
+                dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
+            },
+            meta: { operation_id: 'topics.url' },
         });
+        expect(JSON.parse(io.stdout.join(''))).not.toHaveProperty('next_steps');
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('pretty prints the standard topic URL envelope for an interactive stdout', async () => {
+        const io = createTestCliIo({ stdoutIsTTY: true });
+        const command = createTopicDashboardTestCommand(io);
+        const envelope = {
+            protocol_version: '1',
+            ok: true,
+            data: {
+                topic_id: TOPIC_ID,
+                organization_slug: 'acme',
+                dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
+            },
+            meta: { operation_id: 'topics.url' },
+        };
+
+        await command.parseAsync(['node', 'modem', 'topics', 'url', TOPIC_ID, '--org', 'acme']);
+
+        expect(io.stdout.join('')).toBe(`${JSON.stringify(envelope, undefined, 2)}\n`);
+        expect(io.stderr).toEqual([]);
     });
 
     it.each([
@@ -94,16 +123,21 @@ describe('topic dashboard commands', () => {
         await command.parseAsync(['node', 'modem', 'topics', 'list', '--include-url', '--fields', 'title', '--format', 'json']);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: true,
             data: [
                 {
                     title: 'Billing issue',
                     dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
                 },
             ],
-            totalCount: 1,
-            page: 1,
-            limit: 10,
+            meta: {
+                operation_id: 'topics.list',
+                status: 200,
+                pagination: { total_count: 1, page: 1, limit: 10, pages_fetched: 1, complete: true },
+            },
         });
+        expect(io.stderr).toEqual([]);
     });
 
     it('adds production dashboard URLs while streaming every topic as JSONL', async () => {
@@ -158,9 +192,15 @@ describe('topic dashboard commands', () => {
         ]);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({
-            title: 'Billing issue',
-            dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
+            protocol_version: '1',
+            ok: true,
+            data: {
+                title: 'Billing issue',
+                dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
+            },
+            meta: { operation_id: 'topics.get', status: 200 },
         });
+        expect(io.stderr).toEqual([]);
     });
 
     it('rejects JSONL for a single topic URL result', async () => {

@@ -26,7 +26,11 @@ const helpCommandGroups = [
     ),
 ];
 const packageMetadataSchema = z.object({ version: z.string() });
-const outputFileReceiptSchema = z.object({ path: z.string(), sha256: z.string() });
+const outputFileReceiptSchema = z.object({
+    path: z.string(),
+    sha256: z.string(),
+    next_steps: z.array(z.object({ action: z.string() })).optional(),
+});
 const exitCodeSchema = z.number();
 
 describe('modem bin', () => {
@@ -248,9 +252,12 @@ describe('modem bin', () => {
 
         try {
             await createCommand().parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--output-file', freshPath, '--format', 'json']);
-            const receipt = outputFileReceiptSchema.parse(JSON.parse(stdout.join('')));
+            const rawApiReceipt = JSON.parse(stdout.join(''));
+            const receipt = outputFileReceiptSchema.parse(rawApiReceipt);
             expect(receipt.path).toBe(freshPath);
             expect(receipt.sha256).toBe(createHash('sha256').update('{"created":true}').digest('hex'));
+            expect(rawApiReceipt).not.toHaveProperty('protocol_version');
+            expect(receipt.next_steps).toEqual([expect.objectContaining({ action: 'read_output_artifact' })]);
             expect(await readFile(freshPath, 'utf8')).toBe('{"created":true}');
             expect((await stat(freshPath)).mode & 0o777).toBe(0o600);
 
@@ -280,11 +287,17 @@ describe('modem bin', () => {
         try {
             const result = await runModemBin(['artifact', 'read', artifactPath, '--max-bytes', '8', '--cursor', '0', '--format', 'json']);
             expect(result.exitCode).toBe(0);
-            expect(JSON.parse(result.stdout)).toMatchObject({
-                artifact: { path: artifactPath, byte_count: 21 },
-                chunk: { cursor: 0, content: '{"record', byte_count: 8, next_cursor: 8, complete: false },
-                next_steps: [{ action: 'read_next_artifact_chunk' }],
+            const envelope = JSON.parse(result.stdout);
+            expect(envelope).toMatchObject({
+                protocol_version: '1',
+                ok: true,
+                data: {
+                    artifact: { path: artifactPath, byte_count: 21 },
+                    chunk: { cursor: 0, content: '{"record', byte_count: 8, next_cursor: 8, complete: false },
+                },
+                meta: { operation_id: 'artifact.read' },
             });
+            expect(envelope).not.toHaveProperty('next_steps');
             expect(result.stderr).toBe('');
         } finally {
             await rm(temporaryDirectory, { recursive: true, force: true });

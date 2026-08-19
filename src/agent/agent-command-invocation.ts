@@ -121,7 +121,6 @@ export interface AgentCommandOptions {
     readonly fields?: readonly string[];
     readonly includeUrl?: boolean;
     readonly org?: string;
-    readonly plan?: boolean;
     readonly outputFile?: string;
 }
 

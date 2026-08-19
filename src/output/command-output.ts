@@ -8,7 +8,14 @@ import type { CliIo } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-transport.ts';
 import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from '../safety/fs-containment.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
-import { writeSuccessfulCliResponse, type CliOutputFormat } from './cli-output.ts';
+import {
+    createCliResponseMeta,
+    createCliSuccessEnvelope,
+    writeCliSuccess,
+    writeSuccessfulCliResponse,
+    type CliSuccessMeta,
+    type CliOutputFormat,
+} from './cli-output.ts';
 
 const DEFAULT_OUTPUT_BUDGET_BYTES = 40_000;
 /** Default chunk size for `modem artifact read`, also baked into the continuation argv this module emits. */
@@ -18,6 +25,10 @@ const positiveIntegerSchema = z.coerce.number().int().positive();
 /** Options for rendering, externalizing, or streaming one successful command payload. */
 export interface CommandPayloadOptions<Payload, JsonLine = Payload> {
     readonly payload: Payload;
+    /** Normal-command metadata. Ignored only by explicitly native output such as `modem api`. */
+    readonly meta?: Readonly<CliSuccessMeta>;
+    /** Bypasses the success envelope for raw API responses and transitional failure output. */
+    readonly native?: boolean;
     /** Exact non-JSON response bytes; when present, serialization and artifact hashing use this text directly. */
     readonly rawContents?: string;
     readonly response: CliHttpResponse;
@@ -53,7 +64,7 @@ export interface CliOutputReceipt {
     readonly byte_count: number;
     readonly sha256: string;
     readonly automatic: boolean;
-    readonly next_steps: readonly CliNextStep[];
+    readonly next_steps?: readonly CliNextStep[];
 }
 
 /** Incremental writer for a large successful raw response reserved before the request starts. */
@@ -231,9 +242,12 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
     options: CommandPayloadOptions<Payload, JsonLine>,
 ): Promise<void> {
     const effectiveFormat = options.format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
+    const responseMeta = createCliResponseMeta(options.response, options.meta);
+    const envelopeOutput = options.native !== true && effectiveFormat !== 'jsonl';
+    const outputPayload = envelopeOutput ? createCliSuccessEnvelope(options.payload, responseMeta) : options.payload;
     const serialized =
         options.rawContents === undefined
-            ? serializeCommandPayload(options.payload, effectiveFormat, options.jsonLines)
+            ? serializeCommandPayload(outputPayload, effectiveFormat, options.jsonLines)
             : options.rawContents;
     const byteCount = Buffer.byteLength(serialized);
     const outputBudget = parseOutputBudget(io.env.MODEM_OUTPUT_BUDGET_BYTES);
@@ -256,50 +270,58 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
             });
         }
 
-        const receipt: CliOutputReceipt = {
+        const receipt = {
             path: outputPath,
             format: extension,
-            item_count: options.itemCount,
-            total_count: options.pagination?.totalCount,
-            page: options.pagination?.page,
-            limit: options.pagination?.limit,
-            pages_fetched: options.pagination?.pagesFetched,
-            complete: options.pagination?.complete,
             byte_count: byteCount,
             sha256,
             automatic: shouldCreateArtifact,
-            next_steps: [
-                {
-                    action: 'read_output_artifact',
-                    argv: [
-                        'modem',
-                        'artifact',
-                        'read',
-                        outputPath,
-                        '--max-bytes',
-                        String(DEFAULT_ARTIFACT_READ_BYTES),
-                        '--cursor',
-                        '0',
-                        '--sha256',
-                        sha256,
-                        '--artifact-format',
-                        extension,
-                        '--format',
-                        'json',
-                    ],
-                },
-                ...(options.nextSteps ?? []),
-            ],
-        };
-        writeCliOutputReceipt(io, receipt);
-        writeResponseMetadata(io, options.response);
+        } as const;
+        if (options.native === true) {
+            writeCliOutputReceipt(io, {
+                ...receipt,
+                item_count: options.itemCount,
+                total_count: options.pagination?.totalCount,
+                page: options.pagination?.page,
+                limit: options.pagination?.limit,
+                pages_fetched: options.pagination?.pagesFetched,
+                complete: options.pagination?.complete,
+                next_steps: [
+                    {
+                        action: 'read_output_artifact',
+                        argv: [
+                            'modem',
+                            'artifact',
+                            'read',
+                            outputPath,
+                            '--max-bytes',
+                            String(DEFAULT_ARTIFACT_READ_BYTES),
+                            '--cursor',
+                            '0',
+                            '--sha256',
+                            sha256,
+                            '--artifact-format',
+                            extension,
+                            '--format',
+                            'json',
+                        ],
+                    },
+                    ...(options.nextSteps ?? []),
+                ],
+            });
+            writeResponseMetadata(io, options.response);
+            return;
+        }
+        const receiptMeta: CliSuccessMeta = { ...responseMeta };
+        if (options.itemCount !== undefined) receiptMeta.item_count = options.itemCount;
+        writeCliSuccess(io, { artifact: receipt }, receiptMeta, options.format === 'jsonl' ? 'json' : options.format);
         return;
     }
 
     // Files and receipts stay byte-exact; only direct human-terminal rendering escapes controls.
     const inlineContents = io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized;
     if (inlineContents) io.writeStdout(inlineContents.endsWith('\n') ? inlineContents : `${inlineContents}\n`);
-    writeResponseMetadata(io, options.response);
+    if (options.native === true) writeResponseMetadata(io, options.response);
 }
 
 /** Writes a receipt byte-faithfully for pipes and with terminal controls escaped for interactive stdout. */
