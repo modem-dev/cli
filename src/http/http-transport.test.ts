@@ -1,4 +1,5 @@
-import { CliExit, createCliFailurePayload, mapHttpStatusToExitCode } from '../core/cli-errors.ts';
+import { CliExit, mapHttpStatusToExitCode } from '../core/cli-errors.ts';
+import { createCliFailureEnvelope } from '../output/cli-output.ts';
 import {
     classifyApiResponse,
     MAX_HTTP_RESPONSE_BODY_BYTES,
@@ -93,6 +94,7 @@ describe('HTTP transport', () => {
                 },
                 new URL('https://api.test/v1/topics'),
                 { headers: { Authorization: `Bearer ${secret}` } },
+                { retryableTransportFailure: true },
             );
         } catch (caught) {
             error = caught;
@@ -100,27 +102,10 @@ describe('HTTP transport', () => {
         expect(error).toMatchObject({
             exitCode: 1,
             message: 'Network request failed',
+            retryable: true,
         } satisfies Partial<CliExit>);
+        expect(createCliFailureEnvelope(requireCliExit(error))).toMatchObject({ error: { retryable: true } });
         expect(String(error)).not.toContain(secret);
-    });
-
-    it('truncates decoded JSON error bodies on a UTF-8 code point boundary instead of splitting one', () => {
-        const message = `${'a'.repeat(16_380)}€${'b'.repeat(64)}`;
-        let error: unknown;
-        try {
-            classifyApiResponse({
-                status: 500,
-                headers: new Headers({ 'Content-Type': 'application/json' }),
-                rawText: JSON.stringify({ message }),
-                parsedBody: { message },
-            });
-        } catch (caught) {
-            error = caught;
-        }
-        expect(error).toBeInstanceOf(CliExit);
-        const safeBody = requireCliExit(error).safeBody ?? '';
-        expect(safeBody).not.toContain('�');
-        expect(safeBody).toContain('…[truncated]');
     });
 
     it('omits opaque error bodies and carries only digest metadata', () => {
@@ -146,7 +131,6 @@ describe('HTTP transport', () => {
             exitCode: 5,
             retryAfter: '10',
             requestId: 'req_1',
-            safeBody: undefined,
             safeDetails: expect.objectContaining({ body_omitted: true, byte_count: 17 }),
             nextSteps: [{ action: 'wait_before_retry', argv: ['sleep', '10'] }],
         });
@@ -234,7 +218,7 @@ describe('HTTP transport', () => {
         } satisfies Partial<CliExit>);
         const serializedError = JSON.stringify(error);
         const cliError = requireCliExit(error);
-        const failurePayload = JSON.stringify(createCliFailurePayload(cliError));
+        const failurePayload = JSON.stringify(createCliFailureEnvelope(cliError));
         const retainedFieldIssues = cliError.fieldIssues;
         const approximateRetainedBytes = retainedFieldIssues.reduce(
             (byteCount, issue) =>

@@ -21,6 +21,7 @@ export type TestCliCommandHandler = (call: TestCliCommandCall) => CliCommandResu
 /** Mutable fake IO state used by colocated CLI tests without module mocking. */
 export interface TestCliIo extends CliIo {
     readonly stdout: string[];
+    readonly stdoutBytes: Uint8Array[];
     readonly stderr: string[];
     readonly stdinReads: { count: number };
     readonly files: Map<string, string>;
@@ -49,6 +50,7 @@ export function createTestCliIo(
     } = {},
 ): TestCliIo {
     const stdout: string[] = [];
+    const stdoutBytes: Uint8Array[] = [];
     const stderr: string[] = [];
     const stdinReads = { count: 0 };
     const commands: TestCliCommandCall[] = [];
@@ -66,6 +68,7 @@ export function createTestCliIo(
         stdinIsTTY: options.stdinIsTTY ?? false,
         platform: options.platform ?? 'linux',
         stdout,
+        stdoutBytes,
         stderr,
         stdinReads,
         files,
@@ -125,6 +128,7 @@ export function createTestCliIo(
             files.set(normalizeTestPath(filePath, currentDirectory), contents);
         },
         writeStdout: (text) => stdout.push(text),
+        writeStdoutBytes: (bytes) => stdoutBytes.push(Uint8Array.from(bytes)),
         writeStderr: (text) => stderr.push(text),
     };
 }

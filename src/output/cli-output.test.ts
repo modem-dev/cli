@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { CliExit } from '../core/cli-errors.ts';
+import { CliExit, routeJsonlStreamFailure } from '../core/cli-errors.ts';
 import { createTestCliIo } from '../core/test-cli-io.ts';
 import {
     createCommanderOutput,
@@ -123,18 +123,48 @@ describe('CLI output', () => {
         expect(jsonLinesIo.stdout.join('')).toBe('{"ok":true}\n');
     });
 
-    it('writes failures and error bodies only to stderr without color when NO_COLOR is set', () => {
+    it('writes default failures compactly to stdout with transport facts in meta', () => {
         const io = createTestCliIo({ env: { NO_COLOR: '1' }, stderrIsTTY: true });
         writeCliFailure(
             io,
             new CliExit('request failed', 3, {
                 status: 422,
                 requestId: 'req_2',
-                safeBody: '{"error":"invalid"}',
             }),
         );
-        expect(io.stdout).toEqual([]);
-        expect(io.stderr.join('')).toBe('request failed\nStatus: 422  Request-Id: req_2\n{"error":"invalid"}\n');
+        expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
+            ok: false,
+            data: null,
+            error: { code: 'CLI_USAGE_ERROR', message: 'request failed', retryable: false, details: {} },
+            meta: { status: 422, request_id: 'req_2' },
+        });
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('pretty prints a default failure for an interactive stdout without duplicating prose to stderr', () => {
+        const io = createTestCliIo({ stdoutIsTTY: true, stderrIsTTY: true });
+        writeCliFailure(io, new CliExit('resource missing', 4, { code: 'CLI_RESOURCE_NOT_FOUND' }));
+
+        expect(io.stdout.join('')).toBe(
+            `${JSON.stringify(
+                {
+                    protocol_version: '1',
+                    ok: false,
+                    data: null,
+                    error: {
+                        code: 'CLI_RESOURCE_NOT_FOUND',
+                        message: 'resource missing',
+                        retryable: false,
+                        details: {},
+                    },
+                    meta: {},
+                },
+                undefined,
+                2,
+            )}\n`,
+        );
+        expect(io.stderr).toEqual([]);
     });
 
     it('writes a structured JSON failure with argv-array recovery when requested', () => {
@@ -150,16 +180,30 @@ describe('CLI output', () => {
         );
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({
+            protocol_version: '1',
             ok: false,
+            data: null,
             error: {
                 code: 'CLI_INPUT_VALIDATION_FAILED',
                 message: 'invalid input',
-                exit_code: 3,
-                field_issues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+                retryable: false,
+                details: {
+                    field_issues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+                },
             },
+            meta: {},
             next_steps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
         });
         expect(io.stderr).toEqual([]);
+    });
+
+    it('retains non-object JSON diagnostics under the stable details body field', () => {
+        const io = createTestCliIo();
+        writeCliFailure(io, new CliExit('upstream failed', 1, { safeDetails: ['upstream unavailable'] }));
+
+        expect(JSON.parse(io.stdout.join(''))).toMatchObject({
+            error: { details: { body: ['upstream unavailable'] } },
+        });
     });
 
     it('writes JSONL failures to stderr so a failure cannot masquerade as another streamed item', () => {
@@ -167,30 +211,33 @@ describe('CLI output', () => {
         io.writeStdout('{"id":"item-1"}\n');
         writeCliFailure(
             io,
-            new CliExit('later page failed', 1, {
-                code: 'CLI_PAGE_FAILED',
-                retryable: true,
-                idempotencyKey: 'retry-key',
-            }),
+            routeJsonlStreamFailure(
+                new CliExit('later page failed', 1, {
+                    code: 'CLI_PAGE_FAILED',
+                    retryable: true,
+                    idempotencyKey: 'retry-key',
+                }),
+            ),
             'jsonl',
         );
 
         expect(io.stdout.join('')).toBe('{"id":"item-1"}\n');
         expect(JSON.parse(io.stderr.join(''))).toEqual({
+            protocol_version: '1',
             ok: false,
+            data: null,
             error: {
                 code: 'CLI_PAGE_FAILED',
                 message: 'later page failed',
-                exit_code: 1,
                 retryable: true,
-                idempotency_key: 'retry-key',
+                details: { idempotency_key: 'retry-key' },
             },
-            next_steps: [],
+            meta: {},
         });
     });
 
     it('sanitizes JSONL failures only for a stderr TTY and preserves the U+009B value', () => {
-        const error = new CliExit('later page failed: \u009B', 1, { code: 'CLI_PAGE_FAILED' });
+        const error = routeJsonlStreamFailure(new CliExit('later page failed: \u009B', 1, { code: 'CLI_PAGE_FAILED' }));
         const ttyIo = createTestCliIo({ stderrIsTTY: true });
         writeCliFailure(ttyIo, error, 'jsonl');
         const ttyLine = ttyIo.stderr.join('');
@@ -228,19 +275,22 @@ describe('CLI output', () => {
         );
 
         const expectedPayload = {
+            protocol_version: '1',
             ok: false,
+            data: null,
             error: {
                 code: 'CLI_INPUT_VALIDATION_FAILED',
                 message: 'invalid input',
-                exit_code: 3,
-                status: 422,
-                request_id: 'req_3',
-                field_issues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+                retryable: false,
+                details: {
+                    field_issues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
+                },
             },
+            meta: { status: 422, request_id: 'req_3' },
             next_steps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
         };
         expect(io.stdout.join('')).toBe(`${JSON.stringify(expectedPayload, undefined, 2)}\n`);
-        expect(io.stderr.join('')).toContain('Status: 422  Request-Id: req_3');
+        expect(io.stderr).toEqual([]);
     });
 
     it('decorates stderr metadata only when stderr is a TTY and color is enabled', () => {

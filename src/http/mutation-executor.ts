@@ -31,6 +31,22 @@ export interface IdempotentMutationRequest {
 
 /** Sends and classifies a mutation while preserving the same replay key after ambiguous transport failure. */
 export async function executeIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
+    const response = await sendIdempotentMutation(request);
+    let classificationOptions: MutationResponseClassificationOptions = {
+        secrets: request.secrets,
+        nextSteps: request.failureNextSteps,
+    };
+    if (request.retryStep !== undefined) {
+        classificationOptions = { ...classificationOptions, retryNextStep: request.retryStep };
+    }
+    if (request.idempotencyKey !== undefined) {
+        classificationOptions = { ...classificationOptions, idempotencyKey: request.idempotencyKey };
+    }
+    return classifyApiResponse(response, classificationOptions);
+}
+
+/** Sends an idempotent mutation while preserving replay guidance for transport failures, without classifying HTTP status. */
+export async function sendIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
     let response: CliHttpResponse;
     try {
         response = await sendApiRequest(request.fetchImplementation, request.url, request.init);
@@ -49,17 +65,7 @@ export async function executeIdempotentMutation(request: IdempotentMutationReque
         });
     }
 
-    let classificationOptions: MutationResponseClassificationOptions = {
-        secrets: request.secrets,
-        nextSteps: request.failureNextSteps,
-    };
-    if (request.retryStep !== undefined) {
-        classificationOptions = { ...classificationOptions, retryNextStep: request.retryStep };
-    }
-    if (request.idempotencyKey !== undefined) {
-        classificationOptions = { ...classificationOptions, idempotencyKey: request.idempotencyKey };
-    }
-    return classifyApiResponse(response, classificationOptions);
+    return response;
 }
 
 /** Reclassifies a post-send output failure without losing an already-applied mutation or its replay key. */
@@ -80,6 +86,9 @@ export function createAppliedMutationOutputFailure<Cause>(
     }
     return new CliExit(cause.message, cause.exitCode, {
         code: cause.code,
+        status: response.status,
+        requestId: response.headers.get('request-id') ?? response.headers.get('x-request-id') ?? undefined,
+        retryAfter: response.headers.get('retry-after') ?? undefined,
         idempotencyKey,
         safeDetails: mergeSafeDetails(cause.safeDetails, outcomeFields),
         nextSteps: [...replaySteps, ...cause.nextSteps],

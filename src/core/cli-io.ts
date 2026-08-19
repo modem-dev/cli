@@ -61,5 +61,7 @@ export interface CliIo {
     symlinkDirectory(target: string, path: string): Promise<void>;
     writeFile(path: string, contents: string, options?: CliWriteFileOptions): Promise<void>;
     writeStdout(text: string): void;
+    /** Writes native response bytes without a UTF-8 decode/re-encode round trip. */
+    writeStdoutBytes(bytes: Uint8Array): void;
     writeStderr(text: string): void;
 }

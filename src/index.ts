@@ -29,11 +29,7 @@ try {
     commandFailed = true;
     if (error instanceof CommanderError) {
         process.exitCode = error.exitCode === 0 ? 0 : 3;
-        // Commander's own stderr is suppressed whenever a format was requested, so every one of those
-        // formats needs its failure re-emitted here or the command exits nonzero with no output at all.
-        if (error.exitCode !== 0 && requestedFormat !== undefined) {
-            writeCliFailure(io, normalizeCommanderError(error, usageHelpArgv), requestedFormat);
-        }
+        if (error.exitCode !== 0) writeCliFailure(io, normalizeCommanderError(error, usageHelpArgv), requestedFormat);
     } else if (error instanceof CliExit) {
         writeCliFailure(io, error, requestedFormat);
         process.exitCode = error.exitCode;

@@ -91,8 +91,13 @@ describe('modem bin', () => {
         const result = await runModemBin(argv);
 
         expect(result.exitCode).toBe(3);
-        expect(result.stdout).toBe('');
-        expect(result.stderr).toContain('Positional help is not supported; append --help to the command path');
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            protocol_version: '1',
+            ok: false,
+            data: null,
+            error: { code: 'CLI_USAGE_ERROR', message: 'Positional help is not supported; append --help to the command path' },
+        });
+        expect(result.stderr).toBe('');
     });
 
     it('returns the canonical suffix help argv when positional help requests structured output', async () => {
@@ -126,10 +131,11 @@ describe('modem bin', () => {
         const result = await runModemBin(['list', 'artifact']);
 
         expect(result.exitCode).toBe(3);
-        expect(result.stdout).toBe('');
-        expect(result.stderr).toContain('Unknown command: list');
-        expect(result.stderr).toContain('modem <resource> <action>');
-        expect(result.stderr).toContain('modem --help');
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            error: { code: 'CLI_COMMAND_UNKNOWN', message: expect.stringContaining('Unknown command: list') },
+            next_steps: [{ action: 'show_help', argv: ['modem', '--help'] }],
+        });
+        expect(result.stderr).toBe('');
     });
 
     it.each([
@@ -141,9 +147,11 @@ describe('modem bin', () => {
         const result = await runModemBin(argv);
 
         expect(result.exitCode).toBe(3);
-        expect(result.stdout).toBe('');
-        expect(result.stderr).toContain(expected);
-        expect(result.stderr).toContain(`modem ${argv[0]} --help`);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            error: { code: 'CLI_COMMAND_ACTION_UNKNOWN', message: expect.stringContaining(expected) },
+            next_steps: [{ action: 'show_help', argv: ['modem', argv[0], '--help'] }],
+        });
+        expect(result.stderr).toBe('');
     });
 
     it('returns leaf help for a structured parser failure', async () => {
@@ -157,15 +165,15 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
-    it('rejects redundant JSONL pagination through the actual bin and keeps the failure off stdout', async () => {
+    it('rejects redundant JSONL pagination with a standard failure before streaming starts', async () => {
         const result = await runModemBin(['topics', 'list', '--all', '--format', 'jsonl']);
 
         expect(result.exitCode).toBe(3);
-        expect(result.stdout).toBe('');
-        expect(JSON.parse(result.stderr)).toMatchObject({
+        expect(JSON.parse(result.stdout)).toMatchObject({
             ok: false,
             error: { code: 'CLI_JSONL_PAGINATION_CONFLICT' },
         });
+        expect(result.stderr).toBe('');
     });
 
     it('labels schema-required input in command help', async () => {
@@ -176,7 +184,7 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
-    it('renders field-level schema failures in human-readable output', async () => {
+    it('renders field-level schema failures in the default structured envelope', async () => {
         const result = await runModemBin([
             'topics',
             'update',
@@ -187,10 +195,15 @@ describe('modem bin', () => {
         ]);
 
         expect(result.exitCode).toBe(3);
-        expect(result.stdout).toBe('');
-        expect(result.stderr).toContain('Invalid fields:');
-        expect(result.stderr).toContain('/priority: must be one of');
-        expect(result.stderr).toContain('"high"');
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            error: {
+                code: 'CLI_INPUT_VALIDATION_FAILED',
+                details: {
+                    field_issues: [expect.objectContaining({ path: '/priority', message: expect.stringContaining('"high"') })],
+                },
+            },
+        });
+        expect(result.stderr).toBe('');
     });
 
     it('keeps the full identify description on the command help page', async () => {
@@ -207,8 +220,11 @@ describe('modem bin', () => {
 
         expect(result.exitCode).toBe(3);
         expect(JSON.parse(result.stdout)).toMatchObject({
+            protocol_version: '1',
             ok: false,
-            error: { code: 'CLI_ARGUMENT_REQUIRED', exit_code: 3 },
+            data: null,
+            error: { code: 'CLI_ARGUMENT_REQUIRED', retryable: false, details: {} },
+            meta: {},
         });
         expect(result.stdout.trim().split('\n')).toHaveLength(1);
         expect(result.stderr).toBe('');
@@ -222,8 +238,7 @@ describe('modem bin', () => {
             ok: false,
             error: {
                 code: 'CLI_INPUT_VALIDATION_FAILED',
-                exit_code: 3,
-                field_issues: expect.arrayContaining([expect.objectContaining({ path: '/priority' })]),
+                details: { field_issues: expect.arrayContaining([expect.objectContaining({ path: '/priority' })]) },
             },
             next_steps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
         });

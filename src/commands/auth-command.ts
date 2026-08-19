@@ -120,10 +120,15 @@ async function verifyPastedCredential(
 ): Promise<z.infer<typeof whoamiResponseSchema>> {
     const credential = new RedactedCredential(apiKey);
     const response = classifyApiResponse(
-        await sendApiRequest(dependencies.fetchImplementation, new URL(WHOAMI_URL), {
-            method: 'GET',
-            headers: createApiRequestHeaders([], credential),
-        }),
+        await sendApiRequest(
+            dependencies.fetchImplementation,
+            new URL(WHOAMI_URL),
+            {
+                method: 'GET',
+                headers: createApiRequestHeaders([], credential),
+            },
+            { retryableTransportFailure: true },
+        ),
         {
             secrets: [apiKey],
             nextSteps: [retryLoginStep],

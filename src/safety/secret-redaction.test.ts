@@ -1,5 +1,8 @@
 import {
     createDecodedJsonRedactionResult,
+    decodedJsonContainsKnownSecret,
+    jsonEscapedTextContainsKnownSecret,
+    percentEncodedTextContainsKnownSecret,
     parseDecodedJsonText,
     redactDecodedJsonSecrets,
     redactKnownSecretText,
@@ -8,6 +11,23 @@ import {
 } from './secret-redaction.ts';
 
 describe('decoded secret redaction', () => {
+    it('finds known secrets after JSON escape sequences have been decoded', () => {
+        const secret = 'quoted-"and\\escaped';
+        const decoded = parseDecodedJsonText(JSON.stringify({ message: `Rejected ${secret}` }));
+
+        expect(decodedJsonContainsKnownSecret(decoded, [secret])).toBe(true);
+    });
+
+    it('distinguishes an escaped secret in malformed JSON from an innocent backslash', () => {
+        expect(jsonEscapedTextContainsKnownSecret('{"message":"\\u0073\\u0065\\u0063\\u0072\\u0065\\u0074"', ['secret'])).toBe(true);
+        expect(jsonEscapedTextContainsKnownSecret('{"path":"C:\\temp"', ['secret'])).toBe(false);
+    });
+
+    it('finds a known secret after mixed percent escapes are decoded', () => {
+        expect(percentEncodedTextContainsKnownSecret('Rejected abc%2Fdef-secret', ['abc/def-secret'])).toBe(true);
+        expect(percentEncodedTextContainsKnownSecret('Progress 50%', ['secret'])).toBe(false);
+    });
+
     it('redacts JSON-escaped credentials after decoding and credential-shaped fields recursively', () => {
         const decoded = parseDecodedJsonText(
             '{"message":"Bearer modem\\u005ftest\\u005fkey","field_modem_test_key":"named secret","nested":{"password":"unknown"},"items":[{"token":"value"}]}',

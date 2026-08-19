@@ -20,10 +20,15 @@ export async function resolveCredentialOrganization(
 ): Promise<OrganizationIdentity> {
     const apiKey = credential.reveal();
     const response = classifyApiResponse(
-        await sendApiRequest(fetchImplementation, new URL('whoami', MODEM_PRODUCTION_API_URL), {
-            method: 'GET',
-            headers: createApiRequestHeaders([], credential),
-        }),
+        await sendApiRequest(
+            fetchImplementation,
+            new URL('whoami', MODEM_PRODUCTION_API_URL),
+            {
+                method: 'GET',
+                headers: createApiRequestHeaders([], credential),
+            },
+            { retryableTransportFailure: true },
+        ),
         { secrets: [apiKey], nextSteps },
     );
     const result = organizationIdentitySchema.safeParse(response.parsedBody);

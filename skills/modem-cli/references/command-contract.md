@@ -57,29 +57,35 @@ One response is limited to 16 MiB in memory, all-pages JSON or JSONL is limited 
 
 ## Failure output
 
-With `--format json`, `--format jsonl`, or `--json`, failures use:
+Normal failures use the versioned envelope by default, write it only to stdout, and exit nonzero:
 
 ```json
 {
+    "protocol_version": "1",
     "ok": false,
+    "data": null,
     "error": {
         "code": "CLI_INPUT_VALIDATION_FAILED",
         "message": "…",
-        "exit_code": 3,
+        "retryable": false,
+        "details": {
+            "field_issues": [{ "path": "/field", "message": "…", "code": "…" }]
+        }
+    },
+    "meta": {
         "status": 422,
         "request_id": "…",
-        "retry_after": "…",
-        "field_issues": [{ "path": "/field", "message": "…", "code": "…" }]
+        "retry_after": "…"
     },
     "next_steps": [{ "action": "inspect_command_schema", "argv": ["modem", "describe", "topics", "update"] }]
 }
 ```
 
-Exit codes are stable: `1` runtime/network/server or partial batch failure, `2` authentication, `3` usage/validation/client errors, `4` not found, and `5` rate limited. Valid JSON errors are decoded before exact-secret and credential-field redaction, so JSON escapes cannot bypass redaction. Malformed or non-JSON error bodies are omitted and represented only by content type, byte count, and SHA-256. Human terminal output renders untrusted control bytes visibly; structured JSON preserves logical values through JSON serialization.
+`retryable` means the identical request could succeed later without modification. `details` and `meta` are always present; `next_steps` is omitted unless exact deterministic recovery is available. Exit codes are stable: `1` runtime/network/server or partial batch failure, `2` authentication, `3` usage/validation/client errors, `4` not found, and `5` rate limited. Valid JSON errors are decoded before exact-secret and credential-field redaction, so JSON escapes cannot bypass redaction. Non-object JSON diagnostics appear under `error.details.body`. Malformed or non-JSON error bodies are omitted and represented only by content type, byte count, and SHA-256. Interactive output pretty-prints the envelope and renders untrusted control bytes inert. JSONL failures use the same envelope on stderr so stdout remains record-only. A raw `modem api` HTTP failure writes exact response bytes to piped or redirected stdout and exits nonzero. Interactive output escapes control bytes, and a body that reflects a known request secret fails closed with the safe standard envelope. A CLI failure before any response also uses the standard envelope.
 
 ## Partial batch results
 
-Batch endpoints may return HTTP 200 while individual rows fail. The CLI preserves the full `results` array, adds:
+Batch endpoints may return HTTP 200 while individual rows fail. The standard failure envelope preserves the full `results` array and adds this summary under `error.details`:
 
 ```json
 {
@@ -91,7 +97,7 @@ Batch endpoints may return HTTP 200 while individual rows fail. The CLI preserve
 }
 ```
 
-and exits nonzero. When the failed rows map cleanly to request items, recovery includes a `retry_failed_items` argv containing only those rows.
+and exits nonzero. When the failed rows map cleanly to request items, recovery includes a `retry_failed_items` argv containing only those rows. Oversized failures keep a small `ok: false` envelope on stdout, place an automatic artifact receipt in `error.details.artifact`, and store the full failure envelope in that artifact. A partial failure never writes to an explicit success `--output-file` path.
 
 ## Mutation planning and retries
 

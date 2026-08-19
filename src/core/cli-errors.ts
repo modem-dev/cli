@@ -14,24 +14,6 @@ export interface CliNextStep {
     readonly argv: readonly string[];
 }
 
-/** Stable JSON failure envelope emitted when a command requests machine-readable output. */
-export interface CliFailurePayload {
-    readonly ok: false;
-    readonly error: {
-        readonly code: string;
-        readonly message: string;
-        readonly exit_code: CliExitCode;
-        readonly status?: number;
-        readonly request_id?: string;
-        readonly retry_after?: string;
-        readonly retryable?: boolean;
-        readonly idempotency_key?: string;
-        readonly field_issues?: readonly CliFieldIssue[];
-        readonly details?: unknown;
-    };
-    readonly next_steps: readonly CliNextStep[];
-}
-
 interface CliExitDetails {
     readonly code?: string;
     readonly status?: number;
@@ -39,25 +21,12 @@ interface CliExitDetails {
     readonly requestId?: string;
     readonly retryable?: boolean;
     readonly idempotencyKey?: string;
-    readonly safeBody?: string;
     readonly safeDetails?: unknown;
     readonly fieldIssues?: readonly CliFieldIssue[];
     readonly nextSteps?: readonly CliNextStep[];
     readonly outputAlreadyWritten?: boolean;
+    readonly failureStream?: 'stdout' | 'stderr';
     readonly cause?: unknown;
-}
-
-interface MutableCliFailureError {
-    code: string;
-    message: string;
-    exit_code: CliExitCode;
-    status?: number;
-    request_id?: string;
-    retry_after?: string;
-    retryable?: boolean;
-    idempotency_key?: string;
-    field_issues?: readonly CliFieldIssue[];
-    details?: unknown;
 }
 
 /** Carries safe, user-facing failure details from command execution to the bootstrap. */
@@ -69,11 +38,11 @@ export class CliExit extends Error {
     readonly requestId?: string;
     readonly retryable?: boolean;
     readonly idempotencyKey?: string;
-    readonly safeBody?: string;
     readonly safeDetails?: unknown;
     readonly fieldIssues: readonly CliFieldIssue[];
     readonly nextSteps: readonly CliNextStep[];
     readonly outputAlreadyWritten: boolean;
+    readonly failureStream: 'stdout' | 'stderr';
 
     constructor(message: string, exitCode: CliExitCode, details: CliExitDetails = {}) {
         super(message, details.cause === undefined ? undefined : { cause: details.cause });
@@ -85,12 +54,40 @@ export class CliExit extends Error {
         this.requestId = details.requestId;
         this.retryable = details.retryable;
         this.idempotencyKey = details.idempotencyKey;
-        this.safeBody = details.safeBody;
         this.safeDetails = details.safeDetails;
         this.fieldIssues = details.fieldIssues ?? [];
         this.nextSteps = details.nextSteps ?? [];
         this.outputAlreadyWritten = details.outputAlreadyWritten ?? false;
+        this.failureStream = details.failureStream ?? 'stdout';
     }
+}
+
+/** Copies a classified failure after native output has already represented it on a command stream. */
+export function markCliFailureOutputWritten(error: CliExit): CliExit {
+    return copyCliFailure(error, { outputAlreadyWritten: true });
+}
+
+/** Routes a failure to stderr after a JSONL stream has started writing records to stdout. */
+export function routeJsonlStreamFailure(error: CliExit): CliExit {
+    return copyCliFailure(error, { failureStream: 'stderr' });
+}
+
+/** Copies a classified failure while changing only its output disposition. */
+function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStream' | 'outputAlreadyWritten'>): CliExit {
+    return new CliExit(error.message, error.exitCode, {
+        code: error.code,
+        status: error.status,
+        retryAfter: error.retryAfter,
+        requestId: error.requestId,
+        retryable: error.retryable,
+        idempotencyKey: error.idempotencyKey,
+        safeDetails: error.safeDetails,
+        fieldIssues: error.fieldIssues,
+        nextSteps: error.nextSteps,
+        outputAlreadyWritten: output.outputAlreadyWritten ?? error.outputAlreadyWritten,
+        failureStream: output.failureStream ?? error.failureStream,
+        cause: error,
+    });
 }
 
 /** Converts an HTTP status into the CLI's documented process exit code. */
@@ -101,28 +98,6 @@ export function mapHttpStatusToExitCode(status: number): 0 | CliExitCode {
     if (status === 429) return 5;
     if (status >= 400 && status < 500) return 3;
     return 1;
-}
-
-/** Converts a classified CLI failure into the stable JSON error protocol. */
-export function createCliFailurePayload(error: CliExit): CliFailurePayload {
-    const failureError: MutableCliFailureError = {
-        code: error.code,
-        message: error.message,
-        exit_code: error.exitCode,
-    };
-    if (error.status !== undefined) failureError.status = error.status;
-    if (error.requestId !== undefined) failureError.request_id = error.requestId;
-    if (error.retryAfter !== undefined) failureError.retry_after = error.retryAfter;
-    if (error.retryable !== undefined) failureError.retryable = error.retryable;
-    if (error.idempotencyKey !== undefined) failureError.idempotency_key = error.idempotencyKey;
-    if (error.fieldIssues.length > 0) failureError.field_issues = error.fieldIssues;
-    if (error.safeDetails !== undefined) failureError.details = error.safeDetails;
-
-    return {
-        ok: false,
-        error: failureError,
-        next_steps: error.nextSteps,
-    };
 }
 
 /** Assigns a stable fallback code when the originating boundary has no more specific classification. */

@@ -15,6 +15,8 @@ export type CliFetch = (input: string | URL | Request, init?: RequestInit) => Pr
 export interface CliHttpResponse {
     readonly status: number;
     readonly headers: Headers;
+    /** Original buffered response bytes, present for transport-created non-streaming responses. */
+    readonly rawBytes?: Uint8Array;
     readonly rawText: string;
     readonly parsedBody: unknown;
 }

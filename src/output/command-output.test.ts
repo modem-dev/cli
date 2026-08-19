@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { CliExit } from '../core/cli-errors.ts';
 import { createTestCliIo } from '../core/test-cli-io.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
-import { reserveRawCommandOutput, writeBoundedCommandPayload } from './command-output.ts';
+import { createCliFailureEnvelope } from './cli-output.ts';
+import { externalizeCliFailureEnvelope, reserveRawCommandOutput, writeBoundedCommandPayload } from './command-output.ts';
 
 const HOSTILE_PATH_CONTROL = '\u009b';
 const successArtifactEnvelopeSchema = z.object({
@@ -24,6 +26,26 @@ function expectRawReceiptPathRendering(stdout: string, expectedPath: string, std
     expect(stdout).toContain(stdoutIsTTY ? '\\u009b' : HOSTILE_PATH_CONTROL);
     expect(stdout).not.toContain(stdoutIsTTY ? HOSTILE_PATH_CONTROL : '\\u009b');
 }
+
+it('uses pretty-printed bytes when deciding whether to externalize an interactive failure', async () => {
+    const envelope = createCliFailureEnvelope(
+        new CliExit('batch failed', 1, {
+            safeDetails: { items: Array.from({ length: 20 }, (_value, index) => ({ index, value: 'item' })) },
+        }),
+    );
+    const compactBytes = Buffer.byteLength(JSON.stringify(envelope));
+    const prettyBytes = Buffer.byteLength(JSON.stringify(envelope, undefined, 2));
+    const outputBudget = Math.floor((compactBytes + prettyBytes) / 2);
+    expect(prettyBytes).toBeGreaterThan(outputBudget);
+    expect(compactBytes).toBeLessThanOrEqual(outputBudget);
+
+    const prettyIo = createTestCliIo({ stdoutIsTTY: true, env: { MODEM_OUTPUT_BUDGET_BYTES: String(outputBudget) } });
+    const receipt = await externalizeCliFailureEnvelope(prettyIo, envelope);
+    expect(receipt).toMatchObject({ automatic: true });
+
+    const compactIo = createTestCliIo({ stdoutIsTTY: true, env: { MODEM_OUTPUT_BUDGET_BYTES: String(outputBudget) } });
+    await expect(externalizeCliFailureEnvelope(compactIo, envelope, 'json')).resolves.toBeUndefined();
+});
 
 describe.each([
     { label: 'interactive stdout', stdoutIsTTY: true },

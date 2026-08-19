@@ -1252,8 +1252,6 @@ describe('Modem agent-first commands', () => {
                 'bulk-update',
                 '--input',
                 '{"people":[{"personId":"101","isVip":true},{"personId":"202","displayName":"Missing"}]}',
-                '--format',
-                'json',
             ]);
         } catch (caught) {
             error = caught;
@@ -1262,26 +1260,32 @@ describe('Modem agent-first commands', () => {
         expect(error).toMatchObject({
             code: 'CLI_BATCH_PARTIAL_FAILURE',
             exitCode: 1,
-            outputAlreadyWritten: true,
+            outputAlreadyWritten: false,
             nextSteps: [expect.objectContaining({ action: 'retry_failed_items' })],
         } satisfies Partial<CliExit>);
 
         // Exactly what the bootstrap does with a caught CliExit, so this asserts on emitted bytes.
-        writeCliFailure(io, requireCliExit(error), 'json');
+        writeCliFailure(io, requireCliExit(error));
         const payload = parseTestJson(
             io.stdout.join(''),
             z.object({
-                results: z.array(testAgentJsonValueSchema),
-                batch_summary: z.object({
-                    success_count: z.number(),
-                    failure_count: z.number(),
-                    failed_identifiers: z.array(z.object({ index: z.number(), field: z.string(), value: z.string() })),
+                protocol_version: z.literal('1'),
+                ok: z.literal(false),
+                error: z.object({
+                    details: z.object({
+                        results: z.array(testAgentJsonValueSchema),
+                        batch_summary: z.object({
+                            success_count: z.number(),
+                            failure_count: z.number(),
+                            failed_identifiers: z.array(z.object({ index: z.number(), field: z.string(), value: z.string() })),
+                        }),
+                    }),
                 }),
                 next_steps: z.array(testNextStepSchema),
             }),
         );
-        expect(payload.results).toHaveLength(2);
-        expect(payload.batch_summary).toEqual({
+        expect(payload.error.details.results).toHaveLength(2);
+        expect(payload.error.details.batch_summary).toEqual({
             success_count: 1,
             failure_count: 1,
             failed_identifiers: [{ index: 1, field: 'personId', value: '202' }],
@@ -1298,7 +1302,7 @@ describe('Modem agent-first commands', () => {
         expect(retryArgv).not.toContain('--output-file');
     });
 
-    it('repeats the failed-only retry on the stdout receipt when batch results go to a file', async () => {
+    it('keeps an explicit success output path untouched when a batch partially fails', async () => {
         const io = createAuthenticatedTestCliIo();
         const command = createAgentTestCommand(io, async () =>
             Response.json({
@@ -1326,13 +1330,24 @@ describe('Modem agent-first commands', () => {
         } catch (caught) {
             error = caught;
         }
-        expect(error).toMatchObject({ code: 'CLI_BATCH_PARTIAL_FAILURE', outputAlreadyWritten: true } satisfies Partial<CliExit>);
+        expect(error).toMatchObject({ code: 'CLI_BATCH_PARTIAL_FAILURE', outputAlreadyWritten: false } satisfies Partial<CliExit>);
         writeCliFailure(io, requireCliExit(error), 'json');
 
-        // A caller reading only stdout still gets the retry, without opening the artifact.
-        const receipt = parseTestJson(io.stdout.join(''), z.object({ path: z.string(), next_steps: z.array(testNextStepSchema) }));
-        expect(receipt.next_steps.map(({ action }) => action)).toEqual(['read_output_artifact', 'retry_failed_items']);
-        const receiptRetryArgv = receipt.next_steps[1]?.argv ?? [];
+        const failure = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                ok: z.literal(false),
+                error: z.object({
+                    details: z.object({
+                        batch_summary: z.object({ failure_count: z.number() }),
+                    }),
+                }),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
+        expect(failure.error.details.batch_summary.failure_count).toBe(1);
+        expect(failure.next_steps.map(({ action }) => action)).toEqual(['retry_failed_items']);
+        const receiptRetryArgv = failure.next_steps[0]?.argv ?? [];
         expect(receiptRetryArgv).not.toContain('--output-file');
         const receiptRetryInput = receiptRetryArgv[receiptRetryArgv.indexOf('--input') + 1] ?? '';
         expect(receiptRetryInput).toMatch(/^@/u);
@@ -1340,15 +1355,45 @@ describe('Modem agent-first commands', () => {
             people: [{ personId: '202', displayName: 'Missing' }],
         });
 
-        const written = parseTestJson(
-            io.files.get('/workspace/batch.json') ?? '{}',
-            z.object({
-                batch_summary: z.object({ failure_count: z.number() }),
-                next_steps: z.array(z.object({ action: z.string() })),
+        expect(io.files.has('/workspace/batch.json')).toBe(false);
+    });
+
+    it('automatically externalizes a partial-batch failure that exceeds the output budget', async () => {
+        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({
+                results: [
+                    { personId: '101', success: true },
+                    { personId: '202', success: false, error: 'Person not found' },
+                ],
             }),
         );
-        expect(written.batch_summary.failure_count).toBe(1);
-        expect(written.next_steps.map(({ action }) => action)).toEqual(['retry_failed_items']);
+
+        const error = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'people',
+                'bulk-update',
+                '--input',
+                '{"people":[{"personId":"101","isVip":true},{"personId":"202","displayName":"Missing"}]}',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        writeCliFailure(io, requireCliExit(error));
+
+        const failure = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                ok: z.literal(false),
+                error: z.object({ details: z.object({ artifact: z.object({ path: z.string(), automatic: z.literal(true) }) }) }),
+                next_steps: z.array(testNextStepSchema),
+            }),
+        );
+        expect(failure.next_steps.map(({ action }) => action)).toEqual(['read_output_artifact', 'retry_failed_items']);
+        expect(io.files.has(failure.error.details.artifact.path)).toBe(true);
     });
 
     it.each([
@@ -1406,17 +1451,22 @@ describe('Modem agent-first commands', () => {
                 exitCode: 1,
                 nextSteps: [expect.objectContaining({ action: 'retry_failed_items' })],
             } satisfies Partial<CliExit>);
+            writeCliFailure(io, requireCliExit(error), 'json');
             const payload = parseTestJson(
                 io.stdout.join(''),
                 z.object({
-                    mergedCount: z.number(),
-                    results: z.array(testAgentJsonValueSchema),
-                    batch_summary: z.object({ failed_identifiers: z.array(testAgentJsonValueSchema) }),
+                    error: z.object({
+                        details: z.object({
+                            mergedCount: z.number(),
+                            results: z.array(testAgentJsonValueSchema),
+                            batch_summary: z.object({ failed_identifiers: z.array(testAgentJsonValueSchema) }),
+                        }),
+                    }),
                 }),
             );
-            expect(payload.mergedCount).toBe(1);
-            expect(payload.results).toEqual(results);
-            expect(payload.batch_summary.failed_identifiers).toEqual(expectedIdentifiers);
+            expect(payload.error.details.mergedCount).toBe(1);
+            expect(payload.error.details.results).toEqual(results);
+            expect(payload.error.details.batch_summary.failed_identifiers).toEqual(expectedIdentifiers);
 
             const retryArgv = requireCliExit(error).nextSteps[0]?.argv ?? [];
             const retryInputReference = retryArgv[retryArgv.indexOf('--input') + 1] ?? '';
@@ -1650,13 +1700,11 @@ describe('Modem agent-first commands', () => {
             z.object({
                 error: z.object({
                     code: z.string(),
-                    idempotency_key: z.string().optional(),
-                    details: testAgentJsonObjectSchema.optional(),
+                    details: testAgentJsonObjectSchema,
                 }),
                 next_steps: z.array(testNextStepSchema),
             }),
         );
-        expect(failure.error.idempotency_key).toBe('agent-retry-1');
         expect(failure.error.details).toMatchObject({
             path: '/workspace/update.json',
             request_outcome: 'applied',

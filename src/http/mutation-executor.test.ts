@@ -1,4 +1,5 @@
 import { CliExit } from '../core/cli-errors.ts';
+import { createCliFailureEnvelope } from '../output/cli-output.ts';
 import { createAppliedMutationOutputFailure, executeIdempotentMutation } from './mutation-executor.ts';
 
 const retryStep = {
@@ -61,15 +62,30 @@ describe('idempotent mutation executor', () => {
         const outputError = new CliExit('output failed', 1, { code: 'CLI_OUTPUT_WRITE_FAILED' });
         const wrapped = createAppliedMutationOutputFailure(
             outputError,
-            { status: 201, headers: new Headers(), rawText: '{}', parsedBody: {} },
+            {
+                status: 201,
+                headers: new Headers({ 'Request-Id': 'req_applied', 'Retry-After': '5' }),
+                rawText: '{}',
+                parsedBody: {},
+            },
             'same-key',
             retryStep,
         );
 
         expect(wrapped).toMatchObject({
+            status: 201,
+            requestId: 'req_applied',
+            retryAfter: '5',
             idempotencyKey: 'same-key',
             safeDetails: { request_outcome: 'applied', request_status: 201, idempotency_key: 'same-key' },
             nextSteps: [retryStep],
+        });
+        expect(wrapped).toBeInstanceOf(CliExit);
+        if (!(wrapped instanceof CliExit)) throw new Error('Expected applied mutation output failure to be a CliExit');
+        expect(createCliFailureEnvelope(wrapped).meta).toEqual({
+            status: 201,
+            request_id: 'req_applied',
+            retry_after: '5',
         });
     });
 });

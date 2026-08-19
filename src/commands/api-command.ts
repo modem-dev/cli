@@ -6,19 +6,21 @@ import { registerAgentCommands } from '../agent/agent-commands.ts';
 import { MODEM_PRODUCTION_API_URL, resolveCliCredential } from '../auth/cli-config.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, markCliFailureOutputWritten, type CliNextStep } from '../core/cli-errors.ts';
 import {
     classifyApiResponse,
     MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
     sendApiRequest,
+    type ClassifyApiResponseOptions,
     type CliHttpResponse,
 } from '../http/http-transport.ts';
 import { applyApiIdempotencyKey } from '../http/idempotency-key.ts';
-import { createAppliedMutationOutputFailure, executeIdempotentMutation } from '../http/mutation-executor.ts';
+import { createAppliedMutationOutputFailure, sendIdempotentMutation } from '../http/mutation-executor.ts';
 import {
     applyJsonFormatAlias,
     createCommanderOutput,
     parseCliOutputFormat,
+    writeRawCliResponseBody,
     writeJsonPayload,
     type CliOutputFormat,
 } from '../output/cli-output.ts';
@@ -34,7 +36,15 @@ import { removeRecoveryInputReference, type RecoveryInputReference } from '../re
 import { resolveApiRequestBody } from '../request/request-body.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
 import { resolveApiRequestUrl } from '../request/request-url.ts';
-import { parseDecodedJsonText, summarizeOpaqueBody, type DecodedJsonValue, type OpaqueBodySummary } from '../safety/secret-redaction.ts';
+import {
+    decodedJsonContainsKnownSecret,
+    jsonEscapedTextContainsKnownSecret,
+    parseDecodedJsonText,
+    percentEncodedTextContainsKnownSecret,
+    summarizeOpaqueBody,
+    type DecodedJsonValue,
+    type OpaqueBodySummary,
+} from '../safety/secret-redaction.ts';
 import { registerArtifactCommand } from './artifact-command.ts';
 import { registerAuthCommands } from './auth-command.ts';
 import { registerSkillCommand } from './skill-command.ts';
@@ -150,7 +160,7 @@ export function createModemCliCommand(dependencies: CliCommandDependencies): Com
         .exitOverride()
         .configureOutput({
             ...commanderOutput,
-            writeErr: dependencies.usageErrorFormat === undefined ? commanderOutput.writeErr : () => undefined,
+            writeErr: () => undefined,
         })
         .addHelpText(
             'after',
@@ -213,7 +223,7 @@ Examples:
                     ? await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256)
                     : execution.bodyFromManifest;
             applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
-            const responseSecrets = collectLiveResponseSecrets(headers, credential.reveal(), requestUrl, body);
+            const responseSecrets = collectLiveResponseSecrets(headers, execution.header, credential.reveal(), requestUrl, body);
             let expectedOrganizationId = execution.expectedOrgId;
             if (isMutation) {
                 const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential);
@@ -265,22 +275,25 @@ Examples:
                     : undefined;
             let response: CliHttpResponse;
             try {
+                let rawResponse: CliHttpResponse;
+                let classificationOptions: ClassifyApiResponseOptions;
                 if (!isMutation) {
-                    const rawResponse =
+                    rawResponse =
                         streamedOutput === undefined
-                            ? await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit)
+                            ? await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
+                                  retryableTransportFailure: true,
+                              })
                             : await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
                                   successfulBodyWriter: streamedOutput.write,
                                   maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+                                  retryableTransportFailure: true,
                               });
-                    response = classifyApiResponse(rawResponse, { secrets: responseSecrets });
+                    classificationOptions = { secrets: responseSecrets };
                 } else if (idempotencyKey === undefined) {
-                    response = classifyApiResponse(await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit), {
-                        secrets: responseSecrets,
-                        allowRetryNextSteps: false,
-                    });
+                    rawResponse = await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit);
+                    classificationOptions = { secrets: responseSecrets, allowRetry: false, allowRetryNextSteps: false };
                 } else {
-                    response = await executeIdempotentMutation({
+                    rawResponse = await sendIdempotentMutation({
                         fetchImplementation: dependencies.fetchImplementation,
                         url: requestUrl,
                         init: requestInit,
@@ -288,7 +301,9 @@ Examples:
                         idempotencyKey,
                         retryStep,
                     });
+                    classificationOptions = { secrets: responseSecrets, idempotencyKey, retryNextStep: retryStep };
                 }
+                response = classifyRawApiResponse(rawResponse, classificationOptions, dependencies.io);
             } catch (cause) {
                 await streamedOutput?.abort();
                 throw cause;
@@ -320,6 +335,59 @@ Examples:
 
     suppressHelpSubcommands(program);
     return program;
+}
+
+/** Preserves a raw API HTTP failure body on stdout while retaining its classified process exit. */
+function classifyRawApiResponse(
+    response: CliHttpResponse,
+    options: ClassifyApiResponseOptions,
+    io: CliCommandDependencies['io'],
+): CliHttpResponse {
+    try {
+        return classifyApiResponse(response, options);
+    } catch (cause) {
+        if (!(cause instanceof CliExit)) throw cause;
+        if (rawApiResponseContainsKnownSecret(response, options.secrets ?? [])) throw cause;
+        writeRawCliResponseBody(io, response);
+        throw markCliFailureOutputWritten(cause);
+    }
+}
+
+/** Detects direct and JSON-escaped reflections before a raw failure body can expose request secrets. */
+function rawApiResponseContainsKnownSecret(response: CliHttpResponse, secrets: readonly string[]): boolean {
+    const responseTexts = [response.rawText];
+    if (response.rawBytes !== undefined) {
+        const decodedBytes = decodeRawApiResponseBytes(response.rawBytes, response.headers);
+        if (decodedBytes === undefined) return true;
+        if (decodedBytes !== response.rawText) responseTexts.push(decodedBytes);
+    }
+    return responseTexts.some((responseText) => rawApiResponseTextContainsKnownSecret(responseText, secrets));
+}
+
+/** Checks one decoded representation for direct, JSON-decoded, or JSON-escaped request secrets. */
+function rawApiResponseTextContainsKnownSecret(responseText: string, secrets: readonly string[]): boolean {
+    if (secrets.some((secret) => secret.length > 0 && responseText.includes(secret))) return true;
+    if (percentEncodedTextContainsKnownSecret(responseText, secrets)) return true;
+    try {
+        return decodedJsonContainsKnownSecret(parseDecodedJsonText(responseText), secrets);
+    } catch {
+        return jsonEscapedTextContainsKnownSecret(responseText, secrets);
+    }
+}
+
+/** Decodes the exact raw bytes for secret scanning, or fails closed for unknown and invalid encodings. */
+function decodeRawApiResponseBytes(rawBytes: Uint8Array, headers: Headers): string | undefined {
+    const contentType = headers.get('content-type');
+    const charsetMatch = /(?:^|;)\s*charset\s*=\s*"?([^;"\s]+)/iu.exec(contentType ?? '');
+    const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
+    const declaredCharset = charsetMatch?.[1]?.toLowerCase();
+    if (declaredCharset === undefined && mediaType !== 'application/json' && !mediaType?.endsWith('+json')) return undefined;
+    const charset = declaredCharset ?? 'utf-8';
+    try {
+        return new TextDecoder(charset, { fatal: true }).decode(rawBytes);
+    } catch {
+        return undefined;
+    }
 }
 
 /**
@@ -522,22 +590,32 @@ function isSensitiveHeaderName(name: string): boolean {
 }
 
 /** Collects a complete bounded set of secret-like request values or rejects the request before transport. */
-function collectLiveResponseSecrets(headers: Headers, storedCredential: string, requestUrl: URL, body: string | undefined): string[] {
-    const secrets = new Set([storedCredential]);
+function collectLiveResponseSecrets(
+    headers: Headers,
+    originalHeaderEntries: readonly string[],
+    storedCredential: string,
+    requestUrl: URL,
+    body: string | undefined,
+): string[] {
+    const secrets = new Set([storedCredential, ...createPercentEncodedSecretVariants(storedCredential)]);
     for (const [name, value] of headers.entries()) {
         if (!value || !isSensitiveHeaderName(name)) continue;
         assertSafeSensitiveResponseSecret(value, 'header');
         secrets.add(value);
+        for (const encodedValue of createPercentEncodedSecretVariants(value)) secrets.add(encodedValue);
+    }
+    for (const headerEntry of originalHeaderEntries) {
+        const separatorIndex = headerEntry.indexOf(':');
+        const name = headerEntry.slice(0, separatorIndex).trim();
+        const value = headerEntry.slice(separatorIndex + 1).trim();
+        if (!value || !isSensitiveHeaderName(name)) continue;
+        assertSafeSensitiveResponseSecret(value, 'header');
+        secrets.add(value);
+        for (const encodedValue of createPercentEncodedSecretVariants(value)) secrets.add(encodedValue);
     }
     let retainedDerivedSecretBytes = 0;
     let retainedDerivedSecretCount = 0;
-    const retainDerivedSecret: RetainDerivedResponseSecret = (value, source, sensitiveName) => {
-        if (!value) return;
-        if (sensitiveName) {
-            assertSafeSensitiveResponseSecret(value, source);
-        } else if (!shouldRetainOrdinaryResponseSecret(value, source)) {
-            return;
-        }
+    const retainBoundedSecret = (value: string) => {
         if (secrets.has(value)) return;
         const valueBytes = Buffer.byteLength(value);
         if (retainedDerivedSecretCount >= MAX_REQUEST_DERIVED_SECRET_COUNT) {
@@ -556,13 +634,50 @@ function collectLiveResponseSecrets(headers: Headers, storedCredential: string, 
         retainedDerivedSecretCount += 1;
         retainedDerivedSecretBytes += valueBytes;
     };
+    const retainDerivedSecret: RetainDerivedResponseSecret = (value, source, sensitiveName) => {
+        if (!value) return;
+        if (sensitiveName) {
+            assertSafeSensitiveResponseSecret(value, source);
+        } else if (!shouldRetainOrdinaryResponseSecret(value, source)) {
+            return;
+        }
+        retainBoundedSecret(value);
+        for (const encodedValue of createPercentEncodedSecretVariants(value)) retainBoundedSecret(encodedValue);
+    };
 
     for (const [name, value] of requestUrl.searchParams.entries()) {
-        retainDerivedSecret(value, 'query', SENSITIVE_NAME_PATTERN.test(name));
+        const sensitiveName = SENSITIVE_NAME_PATTERN.test(name);
+        retainDerivedSecret(value, 'query', sensitiveName);
     }
+    collectExactRequestQuerySecrets(requestUrl, retainDerivedSecret);
     collectRequestPathSecrets(requestUrl, retainDerivedSecret);
     if (body !== undefined) collectRequestBodySecrets(headers, body, retainDerivedSecret);
     return [...secrets];
+}
+
+/** Returns canonical URI and form encodings that servers commonly use when reflecting request values. */
+function createPercentEncodedSecretVariants(value: string): string[] {
+    const variants = new Set([encodeURIComponent(value), new URLSearchParams([['value', value]]).toString().slice('value='.length)]);
+    variants.delete(value);
+    return [...variants];
+}
+
+/** Retains the exact query-value spelling because URL parsing preserves non-canonical percent escapes. */
+function collectExactRequestQuerySecrets(requestUrl: URL, retainSecret: RetainDerivedResponseSecret): void {
+    for (const queryEntry of requestUrl.search.slice(1).split('&')) {
+        if (!queryEntry) continue;
+        const separatorIndex = queryEntry.indexOf('=');
+        const encodedName = separatorIndex === -1 ? queryEntry : queryEntry.slice(0, separatorIndex);
+        const encodedValue = separatorIndex === -1 ? '' : queryEntry.slice(separatorIndex + 1);
+        if (!encodedValue) continue;
+        let decodedName = encodedName;
+        try {
+            decodedName = decodeURIComponent(encodedName.replaceAll('+', ' '));
+        } catch {
+            // The URL can preserve malformed escapes. The encoded name still supports conservative sensitivity matching.
+        }
+        retainSecret(encodedValue, 'query', SENSITIVE_NAME_PATTERN.test(decodedName));
+    }
 }
 
 /** Rejects sensitive named values too short to redact without corrupting unrelated response text. */
@@ -629,7 +744,7 @@ function collectRequestBodySecrets(headers: Headers, body: string, retainSecret:
         }
         return;
     }
-    collectDecodedRequestStringSecrets(body, retainSecret);
+    collectDecodedRequestSecrets(body, retainSecret);
 }
 
 /** Retains one form or opaque body plus delimiter-separated tokens under the shared candidate limits. */
@@ -663,8 +778,8 @@ interface PendingRequestSecretObject {
 
 type PendingRequestSecretTraversal = PendingRequestSecretValue | PendingRequestSecretArray | PendingRequestSecretObject;
 
-/** Visits bounded decoded request JSON and retains candidate strings without reserializing numbers or exposing the body. */
-function collectDecodedRequestStringSecrets(body: string, retainSecret: RetainDerivedResponseSecret): void {
+/** Visits bounded decoded request JSON and retains values that an error response could safely reflect. */
+function collectDecodedRequestSecrets(body: string, retainSecret: RetainDerivedResponseSecret): void {
     let decodedBody: DecodedJsonValue;
     try {
         decodedBody = parseDecodedJsonText(body);
@@ -717,6 +832,14 @@ function collectDecodedRequestStringSecrets(body: string, retainSecret: RetainDe
         }
         if (isDecodedRequestObject(value)) {
             pendingValues.push({ kind: 'object', entries: Object.entries(value)[Symbol.iterator](), sensitiveName });
+            continue;
+        }
+        if (!sensitiveName) continue;
+        if (isDecodedRequestNonStringScalar(value)) {
+            throw new CliExit('Raw API sensitive JSON fields must contain strings; request was not sent', 3, {
+                code: 'CLI_API_RESPONSE_SECRET_NON_STRING',
+                safeDetails: { source: 'body' },
+            });
         }
     }
 }
@@ -724,6 +847,12 @@ function collectDecodedRequestStringSecrets(body: string, retainSecret: RetainDe
 /** Narrows a decoded request JSON value to its string variant. */
 function isDecodedRequestString(value: DecodedJsonValue): value is string {
     return Object.prototype.toString.call(value) === '[object String]';
+}
+
+/** Identifies decoded JSON scalars whose exact source spelling was lost during parsing. */
+function isDecodedRequestNonStringScalar(value: DecodedJsonValue): value is number | boolean | null {
+    const tag = Object.prototype.toString.call(value);
+    return tag === '[object Number]' || tag === '[object Boolean]' || tag === '[object Null]';
 }
 
 /** Narrows a decoded request JSON value to its array variant. */

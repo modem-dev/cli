@@ -14,7 +14,7 @@ import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { decodeUtf8Prefix } from '../safety/utf8-prefix.ts';
 import type { CliFetch, CliHttpResponse } from './http-contracts.ts';
 
-const MAX_SAFE_ERROR_BODY_BYTES = 16_384;
+const MAX_SAFE_ERROR_DETAILS_BYTES = 16_384;
 const MAX_SAFE_ERROR_PRESENTATION_STRING_BYTES = 1_024;
 const MAX_SAFE_FIELD_ISSUES = 100;
 const MAX_SAFE_FIELD_ISSUE_BYTES = 16_384;
@@ -68,7 +68,6 @@ interface ClassifiedApiExitDetails {
     requestId?: string;
     retryable?: boolean;
     idempotencyKey?: string;
-    safeBody?: string;
     safeDetails?: SafeErrorDetails;
     fieldIssues?: readonly CliFieldIssue[];
     nextSteps: readonly CliNextStep[];
@@ -79,13 +78,15 @@ interface ClassifiedApiExitDetails {
 // use `sendApiRequest` / `classifyApiResponse` import everything from one place.
 export type { CliFetch, CliHttpResponse } from './http-contracts.ts';
 
-interface ClassifyApiResponseOptions {
+export interface ClassifyApiResponseOptions {
     readonly secrets?: readonly string[];
     readonly nextSteps?: readonly CliNextStep[];
     readonly retryNextStep?: CliNextStep;
     readonly idempotencyKey?: string;
     /** Disables executable retry guidance when replaying the request would be unsafe. */
     readonly allowRetryNextSteps?: boolean;
+    /** Disables retryability itself when repeating an ambiguous mutation could duplicate a side effect. */
+    readonly allowRetry?: boolean;
 }
 
 interface SendApiRequestOptions {
@@ -97,6 +98,8 @@ interface SendApiRequestOptions {
     readonly headerTimeoutMs?: number;
     readonly bodyIdleTimeoutMs?: number;
     readonly bodyTotalTimeoutMs?: number;
+    /** Marks transport failures safe to retry because the caller knows the request is read-only. */
+    readonly retryableTransportFailure?: boolean;
 }
 
 /** Parses response bodies only when the declared media type is JSON; a truly empty body is absent, not `null`. */
@@ -134,11 +137,16 @@ export async function sendApiRequest(
             fetchImplementation(requestUrl, { ...init, redirect: 'manual', signal: controller.signal }),
             controller,
             headerTimeoutMs,
+            options.retryableTransportFailure ?? false,
         );
     } catch (cause) {
         sourceSignal?.removeEventListener('abort', abortFromSource);
         if (cause instanceof CliExit) throw cause;
-        throw new CliExit('Network request failed', 1, { code: 'CLI_NETWORK_REQUEST_FAILED', cause });
+        throw new CliExit('Network request failed', 1, {
+            code: 'CLI_NETWORK_REQUEST_FAILED',
+            retryable: options.retryableTransportFailure ?? false,
+            cause,
+        });
     }
 
     try {
@@ -151,13 +159,23 @@ export async function sendApiRequest(
                 bodyTotalTimeoutMs,
                 controller,
                 options.successfulBodyWriter,
+                options.retryableTransportFailure ?? false,
             );
             return { status: response.status, headers: response.headers, rawText: '', parsedBody: undefined };
         }
-        const rawText = await readBoundedResponseText(response, maximumBodyBytes, bodyIdleTimeoutMs, bodyTotalTimeoutMs, controller);
+        const rawBytes = await readBoundedResponseBytes(
+            response,
+            maximumBodyBytes,
+            bodyIdleTimeoutMs,
+            bodyTotalTimeoutMs,
+            controller,
+            options.retryableTransportFailure ?? false,
+        );
+        const rawText = Buffer.from(rawBytes).toString('utf8');
         return {
             status: response.status,
             headers: response.headers,
+            rawBytes,
             rawText,
             parsedBody: parseApiResponseBody(response.headers, rawText),
         };
@@ -165,6 +183,7 @@ export async function sendApiRequest(
         if (cause instanceof CliExit) throw cause;
         throw new CliExit('Network response body could not be read', 1, {
             code: 'CLI_NETWORK_RESPONSE_READ_FAILED',
+            retryable: options.retryableTransportFailure ?? false,
             cause,
         });
     } finally {
@@ -180,14 +199,16 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
 
     const decodedBody = decodeClassifiedApiResponseBody(response);
     const decodedSafeDetails = createSafeErrorDetails(response, decodedBody, secrets);
-    const serializedSafeBody = decodedBody === undefined ? undefined : JSON.stringify(decodedSafeDetails);
-    const safeBody = serializedSafeBody === undefined ? undefined : truncateUtf8(serializedSafeBody, MAX_SAFE_ERROR_BODY_BYTES);
+    const serializedSafeDetails = decodedBody === undefined ? undefined : JSON.stringify(decodedSafeDetails);
     const safeDetails =
-        serializedSafeBody !== undefined && Buffer.byteLength(serializedSafeBody) > MAX_SAFE_ERROR_BODY_BYTES
-            ? { ...summarizeOpaqueBody(response.headers, response.rawText, secrets), omission_reason: 'safe_error_body_limit' }
+        serializedSafeDetails !== undefined && Buffer.byteLength(serializedSafeDetails) > MAX_SAFE_ERROR_DETAILS_BYTES
+            ? {
+                  ...summarizeOpaqueBody(response.headers, response.rawBytes ?? response.rawText, secrets),
+                  omission_reason: 'safe_error_body_limit',
+              }
             : decodedSafeDetails;
     const serverError = createSafeServerError(decodedBody, secrets);
-    const retryable = isRetryableHttpStatus(response.status);
+    const retryable = options.allowRetry !== false && isRetryableHttpStatus(response.status);
     const retryAfter = sanitizeResponseMetadata(response.headers.get('retry-after'), secrets);
     const requestId = sanitizeResponseMetadata(response.headers.get('request-id') ?? response.headers.get('x-request-id'), secrets);
     // A 401 is nearly always a dead credential, so lead with the command that replaces one.
@@ -212,7 +233,6 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
     };
     if (retryable) exitDetails.retryable = true;
     if (retryable && options.idempotencyKey !== undefined) exitDetails.idempotencyKey = options.idempotencyKey;
-    if (safeBody !== undefined) exitDetails.safeBody = safeBody;
     if (safeDetails !== undefined) exitDetails.safeDetails = safeDetails;
 
     throw new CliExit(serverError?.message ?? `API request failed with status ${response.status}`, exitCode, exitDetails);
@@ -271,7 +291,7 @@ function createSafeErrorDetails(
 ): SafeErrorDetails {
     if (decodedBody !== undefined) return redactDecodedJsonSecrets(decodedBody, secrets);
     if (response.rawText === '') return undefined;
-    return summarizeOpaqueBody(response.headers, response.rawText, secrets);
+    return summarizeOpaqueBody(response.headers, response.rawBytes ?? response.rawText, secrets);
 }
 
 /** Converts oRPC's flattened Zod issues into redacted, bounded path/message pairs. */
@@ -376,6 +396,7 @@ async function waitForResponseHeaders(
     responsePromise: Promise<Response>,
     controller: AbortController,
     timeoutMs: number,
+    retryable: boolean,
 ): Promise<Response> {
     let timeout: NodeJS.Timeout | undefined;
     try {
@@ -387,6 +408,7 @@ async function waitForResponseHeaders(
                     reject(
                         new CliExit(`API response headers exceeded the ${timeoutMs}ms timeout`, 1, {
                             code: 'CLI_HTTP_HEADER_TIMEOUT',
+                            retryable,
                             safeDetails: { timeout_ms: timeoutMs },
                         }),
                     );
@@ -407,6 +429,7 @@ async function writeResponseBodyToSink(
     totalTimeoutMs: number,
     controller: AbortController,
     writeChunk: (chunk: Uint8Array) => Promise<void>,
+    retryable: boolean,
 ): Promise<void> {
     if (response.body === null) return;
     const reader = response.body.getReader();
@@ -414,7 +437,7 @@ async function writeResponseBodyToSink(
     let byteCount = 0;
     try {
         while (true) {
-            const result = await readResponseChunk(reader, idleTimeoutMs, totalDeadline, totalTimeoutMs, controller);
+            const result = await readResponseChunk(reader, idleTimeoutMs, totalDeadline, totalTimeoutMs, controller, retryable);
             if (result.done) break;
             if (result.value.byteLength > maximumBodyBytes - byteCount) {
                 await reader.cancel('response body byte limit exceeded').catch(() => undefined);
@@ -431,22 +454,23 @@ async function writeResponseBodyToSink(
     }
 }
 
-/** Reads a response incrementally, cancelling immediately on byte overflow or an idle body. */
-async function readBoundedResponseText(
+/** Reads raw response bytes incrementally, cancelling immediately on byte overflow or an idle body. */
+async function readBoundedResponseBytes(
     response: Response,
     maximumBodyBytes: number,
     idleTimeoutMs: number,
     totalTimeoutMs: number,
     controller: AbortController,
-): Promise<string> {
-    if (response.body === null) return '';
+    retryable: boolean,
+): Promise<Uint8Array> {
+    if (response.body === null) return new Uint8Array();
     const reader = response.body.getReader();
     const totalDeadline = performance.now() + totalTimeoutMs;
     const chunks: Uint8Array[] = [];
     let byteCount = 0;
     try {
         while (true) {
-            const result = await readResponseChunk(reader, idleTimeoutMs, totalDeadline, totalTimeoutMs, controller);
+            const result = await readResponseChunk(reader, idleTimeoutMs, totalDeadline, totalTimeoutMs, controller, retryable);
             if (result.done) break;
             byteCount += result.value.byteLength;
             if (byteCount > maximumBodyBytes) {
@@ -464,7 +488,7 @@ async function readBoundedResponseText(
     return Buffer.concat(
         chunks.map((chunk) => Buffer.from(chunk)),
         byteCount,
-    ).toString('utf8');
+    );
 }
 
 /** Creates the stable response-too-large failure shared by in-memory and streamed body reads. */
@@ -482,6 +506,7 @@ async function readResponseChunk(
     totalDeadline: number,
     totalTimeoutMs: number,
     controller: AbortController,
+    retryable: boolean,
 ): Promise<ReadableStreamReadResult<Uint8Array>> {
     const remainingTotalMs = Math.max(0, totalDeadline - performance.now());
     const timeoutMs = Math.min(idleTimeoutMs, remainingTotalMs);
@@ -495,10 +520,12 @@ async function readResponseChunk(
                     const timeoutError = isTotalDeadline
                         ? new CliExit(`API response body exceeded the ${totalTimeoutMs}ms total deadline`, 1, {
                               code: 'CLI_HTTP_BODY_TOTAL_TIMEOUT',
+                              retryable,
                               safeDetails: { timeout_ms: totalTimeoutMs },
                           })
                         : new CliExit(`API response body was idle for ${idleTimeoutMs}ms`, 1, {
                               code: 'CLI_HTTP_BODY_TIMEOUT',
+                              retryable,
                               safeDetails: { timeout_ms: idleTimeoutMs },
                           });
                     reject(timeoutError);

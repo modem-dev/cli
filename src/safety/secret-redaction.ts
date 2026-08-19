@@ -106,6 +106,85 @@ export function redactKnownSecretText(value: string, secrets: readonly string[])
     return safeParts.join('');
 }
 
+/** Checks decoded JSON strings and keys for known secrets, failing closed if the traversal budget is exceeded. */
+export function decodedJsonContainsKnownSecret(value: DecodedJsonValue, secrets: readonly string[]): boolean {
+    const knownSecrets = [...new Set(secrets)].filter(Boolean);
+    if (knownSecrets.length === 0) return false;
+
+    const pendingValues: DecodedJsonValue[] = [value];
+    const visitedContainers = new Set<object>();
+    let visitedNodes = 0;
+    while (pendingValues.length > 0) {
+        visitedNodes += 1;
+        if (visitedNodes > MAX_REDACTION_VISITED_NODES) return true;
+        const currentValue = pendingValues.pop();
+        if (currentValue === undefined) continue;
+        if (isDecodedJsonString(currentValue)) {
+            if (knownSecrets.some((secret) => currentValue.includes(secret))) return true;
+            continue;
+        }
+        if (!isDecodedJsonContainer(currentValue)) continue;
+        if (visitedContainers.has(currentValue)) return true;
+        visitedContainers.add(currentValue);
+        if (isDecodedJsonArray(currentValue)) {
+            pendingValues.push(...currentValue);
+            continue;
+        }
+        for (const [name, childValue] of Object.entries(currentValue)) {
+            if (knownSecrets.some((secret) => name.includes(secret))) return true;
+            pendingValues.push(childValue);
+        }
+    }
+    return false;
+}
+
+/** Checks JSON escape sequences in incomplete text for known secrets and fails closed on invalid escapes. */
+export function jsonEscapedTextContainsKnownSecret(value: string, secrets: readonly string[]): boolean {
+    const knownSecrets = [...new Set(secrets)].filter(Boolean);
+    if (knownSecrets.length === 0 || !value.includes('\\')) return false;
+
+    let decoded = '';
+    for (let index = 0; index < value.length; index += 1) {
+        const character = value[index];
+        if (character !== '\\') {
+            decoded += character;
+            continue;
+        }
+        const escape = value[index + 1];
+        if (escape === undefined) return true;
+        const simpleEscape = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }[escape];
+        if (simpleEscape !== undefined) {
+            decoded += simpleEscape;
+            index += 1;
+            continue;
+        }
+        if (escape !== 'u') return true;
+        const hexadecimalCodeUnit = value.slice(index + 2, index + 6);
+        if (!/^[0-9a-fA-F]{4}$/u.test(hexadecimalCodeUnit)) return true;
+        decoded += String.fromCharCode(Number.parseInt(hexadecimalCodeUnit, 16));
+        index += 5;
+    }
+    return knownSecrets.some((secret) => decoded.includes(secret));
+}
+
+/** Decodes valid percent-escape runs and checks whether they reveal a known secret. */
+export function percentEncodedTextContainsKnownSecret(value: string, secrets: readonly string[]): boolean {
+    const knownSecrets = [...new Set(secrets)].filter(Boolean);
+    if (knownSecrets.length === 0 || !/%[0-9a-fA-F]{2}/u.test(value)) return false;
+
+    let invalidEncoding = false;
+    const decoded = value.replace(/(?:%[0-9a-fA-F]{2})+/gu, (encodedRun) => {
+        try {
+            return decodeURIComponent(encodedRun);
+        } catch {
+            invalidEncoding = true;
+            return encodedRun;
+        }
+    });
+    if (invalidEncoding) return true;
+    return knownSecrets.some((secret) => decoded.includes(secret) || decoded.replaceAll('+', ' ').includes(secret));
+}
+
 /** Decodes valid JSON text into the closed JSON domain used by redaction and transport code. */
 export function parseDecodedJsonText(serializedJson: string): DecodedJsonValue {
     // SAFETY: JSON.parse either throws or returns only null, booleans, finite numbers, strings, arrays, and string-keyed objects.
@@ -288,10 +367,11 @@ export function sanitizeResponseContentType(headers: Headers, secrets: readonly 
 }
 
 /** Describes an omitted opaque body without retaining attacker-controlled body bytes or media-type parameters. */
-export function summarizeOpaqueBody(headers: Headers, rawText: string, secrets: readonly string[] = []): OpaqueBodySummary {
+export function summarizeOpaqueBody(headers: Headers, rawBody: string | Uint8Array, secrets: readonly string[] = []): OpaqueBodySummary {
     const contentType = sanitizeResponseContentType(headers, secrets);
-    const byteCount = Buffer.byteLength(rawText);
-    const sha256 = createHash('sha256').update(rawText).digest('hex');
+    const rawBytes = Buffer.from(rawBody);
+    const byteCount = rawBytes.byteLength;
+    const sha256 = createHash('sha256').update(rawBytes).digest('hex');
     if (contentType) return { body_omitted: true, content_type: contentType, byte_count: byteCount, sha256 };
     return { body_omitted: true, byte_count: byteCount, sha256 };
 }

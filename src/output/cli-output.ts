@@ -3,13 +3,24 @@ import { chmod, constants, lstat, mkdir, open, readlink, rename, rm, rmdir, syml
 import { styleText } from 'node:util';
 import { InvalidArgumentError, type Command, type OutputConfiguration } from 'commander';
 import { z } from 'zod';
-import { createCliFailurePayload, CliExit } from '../core/cli-errors.ts';
+import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliCommandResult, CliIo, CliRunCommandOptions } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { readBoundedUtf8Chunks, readUtf8FileWithLimit } from '../safety/bounded-text-input.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 
 const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl']);
+const cliProtocolValueSchema: z.ZodType<CliProtocolValue> = z.lazy(() =>
+    z.union([
+        z.string(),
+        z.number(),
+        z.boolean(),
+        z.null(),
+        z.array(cliProtocolValueSchema),
+        z.record(z.string(), z.union([cliProtocolValueSchema, z.undefined()])),
+    ]),
+);
+const cliProtocolObjectSchema = z.record(z.string(), z.union([cliProtocolValueSchema, z.undefined()]));
 
 /** Terminal control characters handled while reading a masked secret in raw mode. */
 const CANCEL = '\u0003';
@@ -19,8 +30,16 @@ const DELETE = '\u007F';
 /** Stable output format names accepted by commands that emit JSON. */
 export type CliOutputFormat = z.infer<typeof cliOutputFormatSchema>;
 
+/** Recursive JSON values permitted in CLI protocol metadata and failure details. */
+export type CliProtocolValue = string | number | boolean | null | CliProtocolObject | readonly CliProtocolValue[];
+
+/** Extensible JSON object shared by protocol-owned metadata and error details. */
+export interface CliProtocolObject {
+    [field: string]: CliProtocolValue | undefined;
+}
+
 /** Recursive JSON values permitted in success-envelope metadata. */
-export type CliSuccessMetaValue = string | number | boolean | null | CliSuccessMeta | readonly CliSuccessMetaValue[];
+export type CliSuccessMetaValue = CliProtocolValue;
 
 /** Extensible but JSON-bounded metadata owned by the Modem success protocol. */
 export interface CliSuccessMeta {
@@ -35,9 +54,58 @@ export interface CliSuccessEnvelope<Data = unknown> {
     readonly meta: Readonly<CliSuccessMeta>;
 }
 
+/** Versioned failure document emitted by every normal Modem command. */
+export interface CliFailureEnvelope {
+    readonly protocol_version: '1';
+    readonly ok: false;
+    readonly data: null;
+    readonly error: {
+        readonly code: string;
+        readonly message: string;
+        readonly retryable: boolean;
+        readonly details: Readonly<CliProtocolObject>;
+    };
+    readonly meta: Readonly<CliSuccessMeta>;
+    readonly next_steps?: readonly CliNextStep[];
+}
+
 /** Builds the complete success document before projection, hashing, or output-file handling. */
 export function createCliSuccessEnvelope<Data>(data: Data, meta: Readonly<CliSuccessMeta> = {}): CliSuccessEnvelope<Data | null> {
     return { protocol_version: '1', ok: true, data: data === undefined ? null : data, meta };
+}
+
+/** Builds the complete failure document before stream-specific output routing. */
+export function createCliFailureEnvelope(error: CliExit): CliFailureEnvelope {
+    const safeDetailsResult = cliProtocolObjectSchema.safeParse(error.safeDetails);
+    const safeValueResult = cliProtocolValueSchema.safeParse(error.safeDetails);
+    const details: CliProtocolObject = safeDetailsResult.success
+        ? { ...safeDetailsResult.data }
+        : safeValueResult.success && error.safeDetails !== undefined
+          ? { body: safeValueResult.data }
+          : {};
+    if (error.fieldIssues.length > 0) {
+        details.field_issues = error.fieldIssues.map(({ path, message, code }) => ({ path, message, code }));
+    }
+    if (error.idempotencyKey !== undefined) details.idempotency_key = error.idempotencyKey;
+
+    const meta: CliSuccessMeta = {};
+    if (error.status !== undefined) meta.status = error.status;
+    if (error.requestId !== undefined) meta.request_id = error.requestId;
+    if (error.retryAfter !== undefined) meta.retry_after = error.retryAfter;
+
+    const envelope: CliFailureEnvelope = {
+        protocol_version: '1',
+        ok: false,
+        data: null,
+        error: {
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable ?? false,
+            details,
+        },
+        meta,
+    };
+    return error.nextSteps.length === 0 ? envelope : { ...envelope, next_steps: error.nextSteps };
 }
 
 /** Collects transport facts for a normal command's envelope metadata. */
@@ -108,6 +176,7 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             if (options?.mode !== undefined) await chmod(path, options.mode);
         },
         writeStdout: (text) => process.stdout.write(text),
+        writeStdoutBytes: (bytes) => process.stdout.write(bytes),
         writeStderr: (text) => process.stderr.write(text),
     };
 }
@@ -294,6 +363,16 @@ export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse,
     if (metadata) io.writeStderr(`${decorateMetadata(io, metadata)}\n`);
 }
 
+/** Writes native response bytes to a pipe, while making terminal control sequences inert for a TTY. */
+export function writeRawCliResponseBody(io: CliIo, response: CliHttpResponse): void {
+    if (io.stdoutIsTTY) {
+        io.writeStdout(renderTerminalSafeText(response.rawText, { preserveLineFeeds: true }));
+        return;
+    }
+    if (response.rawBytes !== undefined) io.writeStdoutBytes(response.rawBytes);
+    else if (response.rawText.length > 0) io.writeStdout(response.rawText);
+}
+
 /** Resolves the `--json` alias into `--format json` as a `preAction` hook, refusing a conflicting `--format`. */
 export function applyJsonFormatAlias(actionCommand: Command): void {
     if (actionCommand.getOptionValue('json') !== true) return;
@@ -345,31 +424,19 @@ export function detectCliOutputFormatArgv(argv: readonly string[]): CliOutputFor
     return undefined;
 }
 
-/** Writes a safe CLI failure as JSON on stdout when requested, otherwise as human text on stderr. */
+/** Writes a standard failure envelope to stdout, except JSONL failures which preserve record-only stdout. */
 export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFormat): void {
     if (error.outputAlreadyWritten) return;
 
-    const metadata = error.status === undefined ? '' : formatResponseMetadata(error.status, error.requestId, error.retryAfter);
-    if (format === 'jsonl') {
-        const payload = createCliFailurePayload(error);
+    const payload = createCliFailureEnvelope(error);
+    if (error.failureStream === 'stderr') {
         const serialized = JSON.stringify(payload);
         io.writeStderr(`${io.stderrIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
-        if (metadata) io.writeStderr(`${decorateFailure(io, metadata)}\n`);
         return;
     }
-    if (format === 'json' || format === 'pretty') {
-        const payload = createCliFailurePayload(error);
-        const serialized = JSON.stringify(payload, undefined, format === 'pretty' ? 2 : undefined);
-        io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
-        if (metadata) io.writeStderr(`${decorateFailure(io, metadata)}\n`);
-        return;
-    }
-
-    const fieldIssues = error.fieldIssues.map(({ path, message }) => `  ${path}: ${message}`).join('\n');
-    const lines = [error.message, fieldIssues && `Invalid fields:\n${fieldIssues}`, metadata, error.safeBody]
-        .filter((line): line is string => Boolean(line))
-        .map((line) => renderTerminalSafeText(line, { preserveLineFeeds: true }));
-    io.writeStderr(`${decorateFailure(io, lines.join('\n'))}\n`);
+    const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
+    const serialized = JSON.stringify(payload, undefined, effectiveFormat === 'pretty' ? 2 : undefined);
+    io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
 }
 
 /** Collects safe status and request-correlation metadata for stderr. */
@@ -397,9 +464,4 @@ function colorsEnabled(io: CliIo): boolean {
 /** Applies informational stderr color without changing the underlying text. */
 function decorateMetadata(io: CliIo, text: string): string {
     return colorsEnabled(io) ? styleText('cyan', text, { validateStream: false }) : text;
-}
-
-/** Applies failure stderr color without changing the underlying text. */
-function decorateFailure(io: CliIo, text: string): string {
-    return colorsEnabled(io) ? styleText('red', text, { validateStream: false }) : text;
 }

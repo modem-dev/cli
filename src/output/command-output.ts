@@ -14,6 +14,7 @@ import {
     writeCliSuccess,
     writeSuccessfulCliResponse,
     type CliSuccessMeta,
+    type CliFailureEnvelope,
     type CliOutputFormat,
 } from './cli-output.ts';
 
@@ -27,7 +28,7 @@ export interface CommandPayloadOptions<Payload, JsonLine = Payload> {
     readonly payload: Payload;
     /** Normal-command metadata. Ignored only by explicitly native output such as `modem api`. */
     readonly meta?: Readonly<CliSuccessMeta>;
-    /** Bypasses the success envelope for raw API responses and transitional failure output. */
+    /** Bypasses the success envelope for raw API responses. */
     readonly native?: boolean;
     /** Exact non-JSON response bytes; when present, serialization and artifact hashing use this text directly. */
     readonly rawContents?: string;
@@ -65,6 +66,56 @@ export interface CliOutputReceipt {
     readonly sha256: string;
     readonly automatic: boolean;
     readonly next_steps?: readonly CliNextStep[];
+}
+
+/** Writes a full failure envelope to an explicit or automatic artifact and returns its compact receipt. */
+export async function externalizeCliFailureEnvelope(
+    io: CliIo,
+    envelope: CliFailureEnvelope,
+    format?: CliOutputFormat,
+): Promise<CliOutputReceipt | undefined> {
+    const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
+    const serialized = JSON.stringify(envelope, undefined, effectiveFormat === 'pretty' ? 2 : undefined);
+    const byteCount = Buffer.byteLength(serialized);
+    const outputBudget = parseOutputBudget(io.env.MODEM_OUTPUT_BUDGET_BYTES);
+    if (byteCount <= outputBudget) return undefined;
+
+    const sha256 = createHash('sha256').update(serialized).digest('hex');
+    const outputPath = path.join(resolveModemCacheDirectory(io), 'artifacts', `${sha256}.json`);
+    try {
+        await io.mkdir(path.dirname(outputPath));
+        await writeSecureCommandOutput(io, outputPath, serialized, true);
+    } catch (cause) {
+        if (cause instanceof CliExit) throw cause;
+        throw new CliExit(`CLI failure artifact could not be written: ${outputPath}`, 1, {
+            code: 'CLI_OUTPUT_WRITE_FAILED',
+            cause,
+        });
+    }
+    return { path: outputPath, format: 'json', byte_count: byteCount, sha256, automatic: true };
+}
+
+/** Creates the deterministic command that reads one output artifact from byte zero. */
+export function createArtifactReadNextStep(receipt: Pick<CliOutputReceipt, 'format' | 'path' | 'sha256'>): CliNextStep {
+    return {
+        action: 'read_output_artifact',
+        argv: [
+            'modem',
+            'artifact',
+            'read',
+            receipt.path,
+            '--max-bytes',
+            String(DEFAULT_ARTIFACT_READ_BYTES),
+            '--cursor',
+            '0',
+            '--sha256',
+            receipt.sha256,
+            '--artifact-format',
+            receipt.format,
+            '--format',
+            'json',
+        ],
+    };
 }
 
 /** Incremental writer for a large successful raw response reserved before the request starts. */
@@ -286,28 +337,7 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
                 limit: options.pagination?.limit,
                 pages_fetched: options.pagination?.pagesFetched,
                 complete: options.pagination?.complete,
-                next_steps: [
-                    {
-                        action: 'read_output_artifact',
-                        argv: [
-                            'modem',
-                            'artifact',
-                            'read',
-                            outputPath,
-                            '--max-bytes',
-                            String(DEFAULT_ARTIFACT_READ_BYTES),
-                            '--cursor',
-                            '0',
-                            '--sha256',
-                            sha256,
-                            '--artifact-format',
-                            extension,
-                            '--format',
-                            'json',
-                        ],
-                    },
-                    ...(options.nextSteps ?? []),
-                ],
+                next_steps: [createArtifactReadNextStep({ path: outputPath, sha256, format: extension }), ...(options.nextSteps ?? [])],
             });
             writeResponseMetadata(io, options.response);
             return;

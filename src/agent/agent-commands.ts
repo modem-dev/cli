@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL, resolveCliCredential, type RedactedCredential } from '../auth/cli-config.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, routeJsonlStreamFailure, type CliNextStep } from '../core/cli-errors.ts';
 import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../http/http-transport.ts';
 import { applyApiIdempotencyKey } from '../http/idempotency-key.ts';
 import {
@@ -13,12 +13,18 @@ import {
 } from '../http/mutation-executor.ts';
 import {
     applyJsonFormatAlias,
+    createCliFailureEnvelope,
     parseCliOutputFormat,
     writeCliSuccess,
     writeJsonPayload,
     type CliSuccessMeta,
 } from '../output/cli-output.ts';
-import { assertCommandOutputWritable, writeBoundedCommandPayload } from '../output/command-output.ts';
+import {
+    assertCommandOutputWritable,
+    createArtifactReadNextStep,
+    externalizeCliFailureEnvelope,
+    writeBoundedCommandPayload,
+} from '../output/command-output.ts';
 import {
     assertRecoveryArtifactFresh,
     assertRecoveryInputSha256,
@@ -358,7 +364,9 @@ function createPostResponseMutationFailure(
                   nextSteps: [describeCommandNextStep(definition)],
                   cause,
               });
-    if (definition.sideEffect !== 'mutation' || failure.outputAlreadyWritten) return failure;
+    if (definition.sideEffect !== 'mutation' || failure.outputAlreadyWritten || failure.code === 'CLI_BATCH_PARTIAL_FAILURE') {
+        return failure;
+    }
 
     const replayStep =
         idempotencyKey === undefined
@@ -395,48 +403,57 @@ async function executeAllPages(
     const allItems: AgentJsonValue[] = [];
     const streamJsonLines = options.format === 'jsonl' && options.outputFile === undefined;
 
-    while (true) {
-        const { response } = await sendClassifiedAgentRequest(
-            definition,
-            undefined,
-            requestPath,
-            { ...(input ?? {}), page: nextPage },
-            options,
-            credential,
-            dependencies,
-        );
-        assertAgentResponseJsonWithinBudget(getDecodedAgentResponseBody(response));
-        aggregateResponseBytes = addAllPagesResponseBytes(aggregateResponseBytes, Buffer.byteLength(response.rawText));
-        const envelope = parsePaginatedEnvelope(definition, response.parsedBody);
-        const responseItems = prepareAgentResponseItems(definition, envelope.data, options, dependencies.io);
-        finalResponse = response;
-        totalCount = envelope.totalCount;
-        finalLimit = envelope.limit;
+    try {
+        while (true) {
+            const { response } = await sendClassifiedAgentRequest(
+                definition,
+                undefined,
+                requestPath,
+                { ...(input ?? {}), page: nextPage },
+                options,
+                credential,
+                dependencies,
+            );
+            assertAgentResponseJsonWithinBudget(getDecodedAgentResponseBody(response));
+            aggregateResponseBytes = addAllPagesResponseBytes(aggregateResponseBytes, Buffer.byteLength(response.rawText));
+            const envelope = parsePaginatedEnvelope(definition, response.parsedBody);
+            const responseItems = prepareAgentResponseItems(definition, envelope.data, options, dependencies.io);
+            finalResponse = response;
+            totalCount = envelope.totalCount;
+            finalLimit = envelope.limit;
 
-        // Reject a repeated or older page before its rows can be emitted or counted as progress.
-        if (envelope.page < nextPage) {
-            throw new CliExit(`Pagination stopped making progress at page ${envelope.page}`, 1, {
-                code: 'CLI_PAGINATION_NO_PROGRESS',
-            });
-        }
+            // Reject a repeated or older page before its rows can be emitted or counted as progress.
+            if (envelope.page < nextPage) {
+                throw new CliExit(`Pagination stopped making progress at page ${envelope.page}`, 1, {
+                    code: 'CLI_PAGINATION_NO_PROGRESS',
+                });
+            }
 
-        if (streamJsonLines) {
-            for (const item of responseItems) writeJsonPayload(dependencies.io, item, 'jsonl');
-            streamedCount += responseItems.length;
-        } else {
-            allItems.push(...responseItems);
-        }
+            if (streamJsonLines) {
+                for (const item of responseItems) {
+                    writeJsonPayload(dependencies.io, item, 'jsonl');
+                    streamedCount += 1;
+                }
+            } else {
+                allItems.push(...responseItems);
+            }
 
-        // Count what was actually received, never what the envelope's page/limit implies: a short page
-        // (the API computes totalCount and the rows in two unsynchronised queries) would otherwise make
-        // the streaming path stop early and still report a complete collection.
-        if ((streamJsonLines ? streamedCount : allItems.length) >= totalCount) break;
-        if (envelope.data.length === 0) {
-            throw new CliExit(`Pagination stopped making progress at page ${envelope.page}`, 1, {
-                code: 'CLI_PAGINATION_NO_PROGRESS',
-            });
+            // Count what was actually received, never what the envelope's page/limit implies: a short page
+            // (the API computes totalCount and the rows in two unsynchronised queries) would otherwise make
+            // the streaming path stop early and still report a complete collection.
+            if ((streamJsonLines ? streamedCount : allItems.length) >= totalCount) break;
+            if (envelope.data.length === 0) {
+                throw new CliExit(`Pagination stopped making progress at page ${envelope.page}`, 1, {
+                    code: 'CLI_PAGINATION_NO_PROGRESS',
+                });
+            }
+            nextPage = envelope.page + 1;
         }
-        nextPage = envelope.page + 1;
+    } catch (cause) {
+        if (!streamJsonLines || (streamedCount === 0 && nextPage === 1)) throw cause;
+        const failure =
+            cause instanceof CliExit ? cause : new CliExit('Unexpected JSONL stream failure', 1, { code: 'CLI_UNEXPECTED_FAILURE', cause });
+        throw routeJsonlStreamFailure(failure);
     }
 
     if (streamJsonLines) return;
@@ -524,10 +541,15 @@ async function sendClassifiedAgentRequest(
     const response =
         definition.sideEffect === 'mutation'
             ? await executeIdempotentMutation(mutationRequest)
-            : classifyApiResponse(await sendApiRequest(dependencies.fetchImplementation, request.url, requestInit), {
-                  secrets: [apiKey],
-                  nextSteps: [describeCommandNextStep(definition)],
-              });
+            : classifyApiResponse(
+                  await sendApiRequest(dependencies.fetchImplementation, request.url, requestInit, {
+                      retryableTransportFailure: true,
+                  }),
+                  {
+                      secrets: [apiKey],
+                      nextSteps: [describeCommandNextStep(definition)],
+                  },
+              );
 
     if (idempotencyKey === undefined) return { response };
     return { response, idempotencyKey };
@@ -702,16 +724,7 @@ function throwIndeterminateBatchResponse(
     });
 }
 
-/**
- * Writes a per-item batch failure and then exits non-zero.
- *
- * The API answers HTTP 200 with failures inside the envelope, so the full results are written first
- * and the exit carries only the summary — a caller that ignores the exit code still sees every row.
- *
- * The recovery step has to travel inside that written payload: the exit sets `outputAlreadyWritten`,
- * which stops the failure writer from emitting a second document, so steps left only on the error are
- * never printed. When the payload lands in a file, the same step is repeated on the stdout receipt.
- */
+/** Converts HTTP-200 per-item failures into one standard failure envelope with exact subset recovery. */
 async function writeFailedBatchMutation(
     definition: AgentCommandDefinition,
     response: CliHttpResponse,
@@ -744,28 +757,26 @@ async function writeFailedBatchMutation(
                       ),
                   },
               ];
-    const batchPayload =
-        nextSteps.length === 0
-            ? { ...envelope, batch_summary: batchSummary }
-            : { ...envelope, batch_summary: batchSummary, next_steps: nextSteps };
-    await writeBoundedCommandPayload(dependencies.io, {
-        payload: batchPayload,
-        native: true,
-        response,
-        format: options.format,
-        outputFile: options.outputFile,
+    const message = `Batch mutation completed with ${batchSummary.failure_count} failed item${batchSummary.failure_count === 1 ? '' : 's'}`;
+    const transportDetails = {
+        code: 'CLI_BATCH_PARTIAL_FAILURE',
+        status: response.status,
+        requestId: response.headers.get('request-id') ?? response.headers.get('x-request-id') ?? undefined,
+        retryAfter: response.headers.get('retry-after') ?? undefined,
+    };
+    const failure = new CliExit(message, 1, {
+        ...transportDetails,
+        safeDetails: { ...envelope, batch_summary: batchSummary },
         nextSteps,
     });
-    throw new CliExit(
-        `Batch mutation completed with ${batchSummary.failure_count} failed item${batchSummary.failure_count === 1 ? '' : 's'}`,
-        1,
-        {
-            code: 'CLI_BATCH_PARTIAL_FAILURE',
-            safeDetails: { batch_summary: batchSummary },
-            nextSteps,
-            outputAlreadyWritten: true,
-        },
-    );
+    const artifact = await externalizeCliFailureEnvelope(dependencies.io, createCliFailureEnvelope(failure), options.format);
+    if (artifact === undefined) throw failure;
+
+    throw new CliExit(message, 1, {
+        ...transportDetails,
+        safeDetails: { artifact },
+        nextSteps: [createArtifactReadNextStep(artifact), ...nextSteps],
+    });
 }
 
 /** Reads and validates a digest-bound JSON object from a literal, `@file`, or standard input. */
