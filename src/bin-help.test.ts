@@ -4,9 +4,9 @@ import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'n
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { createModemCliCommand } from './api-command.ts';
-import { createProcessCliIo } from './cli-output.ts';
-import { loadAgentCommandDefinitions } from './openapi-command-catalog.ts';
+import { loadAgentCommandDefinitions } from './agent/openapi-command-catalog.ts';
+import { createModemCliCommand } from './commands/api-command.ts';
+import { createProcessCliIo } from './output/cli-output.ts';
 
 interface ModemBinResult {
     readonly exitCode: number;

@@ -1,7 +1,7 @@
 import { CommanderError, type Command } from 'commander';
-import { createModemCliCommand } from './api-command.ts';
-import { CliExit } from './cli-errors.ts';
-import { createProcessCliIo, detectCliOutputFormatArgv, writeCliFailure } from './cli-output.ts';
+import { createModemCliCommand } from './commands/api-command.ts';
+import { CliExit } from './core/cli-errors.ts';
+import { createProcessCliIo, detectCliOutputFormatArgv, writeCliFailure } from './output/cli-output.ts';
 
 let commandFailed = false;
 // A consumer that closes the pipe early (`| head`) is not an error — but it must not mask one either.
