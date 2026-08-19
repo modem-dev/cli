@@ -37,6 +37,7 @@ export function registerAgentCommandDiscovery(program: Command, dependencies: Cl
                 {
                     capabilities: {
                         describe: ['compact', 'input_only', 'field_projection'],
+                        jsonl: createJsonlDiscoveryContract(),
                         topic_shortcuts: [
                             {
                                 command: 'topics archive',
@@ -116,9 +117,10 @@ function describeCommand(definition: AgentCommandDefinition, options: DescribeCo
         ...describeCommandIdentity(definition),
         capabilities: getAgentCommandCapabilities(definition),
     };
+    const outputAwareIdentity = definition.paginated ? { ...identity, jsonl: createJsonlDiscoveryContract() } : identity;
     if (options.inputOnly) {
         return {
-            ...identity,
+            ...outputAwareIdentity,
             path_parameters: definition.pathParameters.map(({ name, schema }) => ({
                 name,
                 schema: parseCatalogJsonValue(definition, schema),
@@ -129,7 +131,7 @@ function describeCommand(definition: AgentCommandDefinition, options: DescribeCo
         };
     }
     const common = {
-        ...identity,
+        ...outputAwareIdentity,
         method: definition.method,
         path: definition.path,
         input_destination: definition.inputDestination,
@@ -155,6 +157,19 @@ function describeCommand(definition: AgentCommandDefinition, options: DescribeCo
               output_schema: parseCatalogJsonValue(definition, definition.outputSchema),
               examples: parseCatalogJsonValue(definition, definition.examples),
           };
+}
+
+/** Describes JSONL as an all-pages stream whose completion is proven by its exit code. */
+function createJsonlDiscoveryContract() {
+    return {
+        argv: ['--format', 'jsonl'],
+        scope: 'all_pages',
+        stdout: 'resource_records',
+        partial_stdout_on_error: true,
+        check_exit_code: true,
+        incompatible_options: ['--all', '--page'],
+        incompatible_input_fields: ['page'],
+    };
 }
 
 /** The naming fields every discovery and description payload leads with. */

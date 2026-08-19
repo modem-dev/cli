@@ -189,6 +189,11 @@ describe('Modem agent-first commands', () => {
         const discovery = z
             .object({
                 capabilities: z.object({
+                    jsonl: z.object({
+                        scope: z.literal('all_pages'),
+                        partial_stdout_on_error: z.literal(true),
+                        check_exit_code: z.literal(true),
+                    }),
                     topic_shortcuts: z.array(
                         z.object({
                             command: z.string(),
@@ -218,6 +223,11 @@ describe('Modem agent-first commands', () => {
             client_side: true,
         });
         expect(discovery.capabilities.topic_shortcuts).not.toContainEqual(expect.objectContaining({ command: 'topics open' }));
+        expect(discovery.capabilities.jsonl).toMatchObject({
+            scope: 'all_pages',
+            partial_stdout_on_error: true,
+            check_exit_code: true,
+        });
         expect(discovery.commands).toContainEqual(
             expect.objectContaining({
                 command: 'topics update',
@@ -270,6 +280,29 @@ describe('Modem agent-first commands', () => {
         expect(description.examples[0]?.argv).toContain('--dry-run');
         expect(envelope.meta.provenance.artifact).toBe('openapi/openapi.json');
         expect(description.capabilities).toEqual(expect.arrayContaining(['dry_run', 'idempotency']));
+    });
+
+    it('describes JSONL as an implicit all-pages stream whose exit code proves completion', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await command.parseAsync(['node', 'modem', 'describe', 'topics', 'list']);
+
+        const description = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({
+                jsonl: z.object({
+                    argv: z.tuple([z.literal('--format'), z.literal('jsonl')]),
+                    scope: z.literal('all_pages'),
+                    stdout: z.literal('resource_records'),
+                    partial_stdout_on_error: z.literal(true),
+                    check_exit_code: z.literal(true),
+                    incompatible_options: z.tuple([z.literal('--all'), z.literal('--page')]),
+                    incompatible_input_fields: z.tuple([z.literal('page')]),
+                }),
+            }),
+        ).data;
+        expect(description.jsonl.scope).toBe('all_pages');
     });
 
     it('describes the groups list exactly-one input schema without authentication or network access', async () => {
@@ -993,7 +1026,7 @@ describe('Modem agent-first commands', () => {
         expect(maxPayload).not.toHaveProperty('next_steps');
     });
 
-    it('streams JSONL items for --all without wrapping the page envelope', async () => {
+    it('streams every JSONL page without wrapping the page envelope', async () => {
         const io = createAuthenticatedTestCliIo();
         const command = createAgentTestCommand(io, async (input) => {
             const page = new URL(String(input)).searchParams.get('page') ?? '1';
@@ -1004,9 +1037,110 @@ describe('Modem agent-first commands', () => {
             );
         });
 
-        await command.parseAsync(['node', 'modem', 'companies', 'list', '--all', '--limit', '1', '--fields', 'name', '--format', 'jsonl']);
+        await command.parseAsync(['node', 'modem', 'companies', 'list', '--limit', '1', '--fields', 'name', '--format', 'jsonl']);
 
         expect(io.stdout.join('')).toBe('{"name":"One"}\n{"name":"Two"}\n');
+    });
+
+    it.each([
+        { label: '--all', paginationArguments: ['--all'] },
+        { label: '--page', paginationArguments: ['--page', '2'] },
+        { label: 'page input', paginationArguments: ['--input', '{"page":2}'] },
+    ])('rejects $label with JSONL before reading credentials or fetching', async ({ paginationArguments }) => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'companies', 'list', ...paginationArguments, '--format', 'jsonl']),
+        ).rejects.toMatchObject({ code: 'CLI_JSONL_PAGINATION_CONFLICT' } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
+    });
+
+    it('emits no stdout bytes for an empty JSONL result', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => Response.json({ data: [], totalCount: 0, page: 1, limit: 100 }));
+
+        await command.parseAsync(['node', 'modem', 'companies', 'list', '--format', 'jsonl']);
+
+        expect(io.stdout.join('')).toBe('');
+        expect(io.stderr.join('')).toBe('');
+    });
+
+    it('never auto-spills JSONL when records exceed the inline output budget', async () => {
+        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '1' } });
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({ data: [{ id: '1', name: 'One' }], totalCount: 1, page: 1, limit: 100 }),
+        );
+
+        await command.parseAsync(['node', 'modem', 'companies', 'list', '--format', 'jsonl']);
+
+        expect(io.stdout.join('')).toBe('{"id":"1","name":"One"}\n');
+        expect([...io.files.keys()].some((filePath) => filePath.includes('/artifacts/'))).toBe(false);
+    });
+
+    it('atomically writes explicit JSONL output and returns a JSON artifact receipt', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async (input) => {
+            const page = new URL(String(input)).searchParams.get('page') ?? '1';
+            return Response.json(
+                page === '1'
+                    ? { data: [{ id: '1' }], totalCount: 2, page: 1, limit: 1 }
+                    : { data: [{ id: '2' }], totalCount: 2, page: 2, limit: 1 },
+            );
+        });
+
+        await command.parseAsync([
+            'node',
+            'modem',
+            'companies',
+            'list',
+            '--limit',
+            '1',
+            '--format',
+            'jsonl',
+            '--output-file',
+            'companies.jsonl',
+        ]);
+
+        expect(io.files.get('/workspace/companies.jsonl')).toBe('{"id":"1"}\n{"id":"2"}\n');
+        expect(JSON.parse(io.stdout.join(''))).toMatchObject({
+            protocol_version: '1',
+            ok: true,
+            data: { artifact: { path: '/workspace/companies.jsonl', format: 'jsonl', automatic: false } },
+            meta: { operation_id: 'companies.list', item_count: 2 },
+        });
+        expect(io.stderr.join('')).toBe('');
+    });
+
+    it('does not create an explicit JSONL output file when a later page fails', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async (input) => {
+            const page = new URL(String(input)).searchParams.get('page') ?? '1';
+            return page === '1'
+                ? Response.json({ data: [{ id: '1' }], totalCount: 2, page: 1, limit: 1 })
+                : Response.json({ code: 'UPSTREAM_FAILED', message: 'Second page failed' }, { status: 503 });
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'companies',
+                'list',
+                '--limit',
+                '1',
+                '--format',
+                'jsonl',
+                '--output-file',
+                'companies.jsonl',
+            ]),
+        ).rejects.toMatchObject({ code: 'UPSTREAM_FAILED' } satisfies Partial<CliExit>);
+        expect(io.files.has('/workspace/companies.jsonl')).toBe(false);
+        expect(io.stdout.join('')).toBe('');
     });
 
     it('makes streamed JSONL terminal-safe while preserving the U+009B value', async () => {
@@ -1015,7 +1149,7 @@ describe('Modem agent-first commands', () => {
             Response.json({ data: [{ id: '1', name: '\u009B' }], totalCount: 1, page: 1, limit: 1 }),
         );
 
-        await command.parseAsync(['node', 'modem', 'companies', 'list', '--all', '--limit', '1', '--format', 'jsonl']);
+        await command.parseAsync(['node', 'modem', 'companies', 'list', '--limit', '1', '--format', 'jsonl']);
 
         const line = io.stdout.join('');
         expect(line).not.toContain('\u009B');
@@ -1025,7 +1159,7 @@ describe('Modem agent-first commands', () => {
 
     it('streams every item when a page is shorter than limit, matching the non-streaming path exactly', async () => {
         // The API computes totalCount and the page rows in two unsynchronised queries, so a short first
-        // page is real. Deriving progress from (page-1)*limit made --all stop early for jsonl only.
+        // page is real. Deriving progress from (page-1)*limit made all-pages output stop early for JSONL only.
         const pages = new Map([
             ['1', { data: [{ id: '1' }], totalCount: 4, page: 1, limit: 2 }],
             ['2', { data: [{ id: '2' }, { id: '3' }], totalCount: 4, page: 2, limit: 2 }],
@@ -1039,7 +1173,6 @@ describe('Modem agent-first commands', () => {
             'modem',
             'companies',
             'list',
-            '--all',
             '--limit',
             '2',
             '--fields',
@@ -1084,7 +1217,7 @@ describe('Modem agent-first commands', () => {
 
         let error: unknown;
         try {
-            await command.parseAsync(['node', 'modem', 'companies', 'list', '--all', '--limit', '1', '--format', 'jsonl']);
+            await command.parseAsync(['node', 'modem', 'companies', 'list', '--limit', '1', '--format', 'jsonl']);
         } catch (caught) {
             error = caught;
         }

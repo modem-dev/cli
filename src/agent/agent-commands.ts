@@ -192,7 +192,7 @@ function registerAgentEndpointCommand(
         command.option('--input-sha256 <digest>', 'require resolved input bytes to match SHA-256');
     }
 
-    addSharedCommandOptions(command, 'json, pretty, or jsonl');
+    addSharedCommandOptions(command, definition.paginated ? 'json, pretty, or jsonl (streams all pages)' : 'json or pretty');
 
     if (definition.sideEffect === 'none') {
         command.option('--fields <fields>', 'comma-separated response fields to retain', (value) =>
@@ -209,7 +209,7 @@ function registerAgentEndpointCommand(
         command
             .option('--page <number>', 'page number for one-page reads', parsePositiveInteger)
             .option('--limit <number>', 'page size, capped by the API at 100', parsePositiveInteger)
-            .option('--all', 'fetch every page explicitly');
+            .option('--all', 'fetch every page in one JSON result');
     }
     if (pathParameter === undefined) {
         command.action(async (options: AgentCommandOptions) => {
@@ -299,7 +299,7 @@ async function executeAgentEndpointCommand(
         assertExpectedOrganizationId(options.expectedOrgId, identity.organization.id);
         executionOptions = { ...options, expectedOrgId: identity.organization.id };
     }
-    if (definition.paginated && executionOptions.all) {
+    if (definition.paginated && (executionOptions.all || executionOptions.format === 'jsonl')) {
         await executeAllPages(definition, requestPath, input, executionOptions, credential, dependencies);
         return;
     }
@@ -818,6 +818,11 @@ function applyPaginationOptions(
     }
     if (options.limit !== undefined && input?.limit !== undefined) {
         throw new CliExit('Limit cannot be provided through both --limit and --input', 3, { code: 'CLI_PAGINATION_CONFLICT' });
+    }
+    if (options.format === 'jsonl' && (options.all || options.page !== undefined || input?.page !== undefined)) {
+        throw new CliExit('JSONL streams all pages automatically and cannot be combined with --all or page input', 3, {
+            code: 'CLI_JSONL_PAGINATION_CONFLICT',
+        });
     }
     if (options.all && (options.page !== undefined || input?.page !== undefined)) {
         throw new CliExit('--all always starts at page 1 and cannot be combined with page input', 3, {

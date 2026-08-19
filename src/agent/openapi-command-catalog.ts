@@ -194,7 +194,7 @@ const COMMAND_OVERLAY = {
         examples: [
             {
                 description: 'Stream every matching topic as JSON Lines',
-                argv: ['modem', 'topics', 'list', '--input', '{"search":"billing"}', '--all', '--format', 'jsonl'],
+                argv: ['modem', 'topics', 'list', '--input', '{"search":"billing"}', '--format', 'jsonl'],
             },
         ],
     },

@@ -157,6 +157,17 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
+    it('rejects redundant JSONL pagination through the actual bin and keeps the failure off stdout', async () => {
+        const result = await runModemBin(['topics', 'list', '--all', '--format', 'jsonl']);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.stdout).toBe('');
+        expect(JSON.parse(result.stderr)).toMatchObject({
+            ok: false,
+            error: { code: 'CLI_JSONL_PAGINATION_CONFLICT' },
+        });
+    });
+
     it('labels schema-required input in command help', async () => {
         const result = await runModemBin(['groups', 'list', '--help']);
 

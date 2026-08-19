@@ -155,7 +155,7 @@ describe('topic dashboard commands', () => {
             },
         });
 
-        await command.parseAsync(['node', 'modem', 'topics', 'list', '--include-url', '--all', '--limit', '1', '--format', 'jsonl']);
+        await command.parseAsync(['node', 'modem', 'topics', 'list', '--include-url', '--limit', '1', '--format', 'jsonl']);
 
         expect(io.stdout.map((line) => JSON.parse(line))).toEqual([
             {
