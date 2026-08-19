@@ -77,7 +77,7 @@ describe('modem skill', () => {
     it('reports but refuses to automatically repair a stale link', async () => {
         const io = createTestCliIo({ cwd: '/repo' });
         const installPath = '/repo/.agents/skills/modem-cli';
-        const previousTarget = '/usr/local/lib/node_modules/@modem/cli-0.0.1/skills/modem-cli';
+        const previousTarget = '/usr/local/lib/node_modules/@modem-dev/cli-0.0.1/skills/modem-cli';
         io.links.set(installPath, previousTarget);
         const command = createModemCliCommand({ io, fetchImplementation: async () => new Response() });
 

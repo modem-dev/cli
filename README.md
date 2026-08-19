@@ -1,4 +1,4 @@
-# @modem/cli
+# @modem-dev/cli
 
 Agent-friendly command-line access to the [Modem](https://modem.dev) public API.
 
@@ -10,7 +10,7 @@ Agent-friendly command-line access to the [Modem](https://modem.dev) public API.
 ## Install
 
 ```bash
-npm install --global @modem/cli
+npm install --global @modem-dev/cli
 ```
 
 Confirm the installed version:
