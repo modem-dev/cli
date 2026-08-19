@@ -127,9 +127,12 @@ function toCliFieldIssue(issue: ErrorObject): CliFieldIssue {
         : missingPropertyResult.success
           ? `/${missingPropertyResult.data}`
           : '';
+    const allowedValuesResult = z.array(agentJsonValueSchema).safeParse(issue.keyword === 'enum' ? issue.params.allowedValues : undefined);
     return {
         path: `${issue.instancePath}${suffix}` || '/',
-        message: issue.message ?? 'Invalid value',
+        message: allowedValuesResult.success
+            ? `must be one of ${allowedValuesResult.data.map((value) => JSON.stringify(value)).join(', ')}`
+            : (issue.message ?? 'Invalid value'),
         code: issue.keyword,
     };
 }

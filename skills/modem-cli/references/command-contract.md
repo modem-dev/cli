@@ -10,7 +10,7 @@ The only credential source is `~/.modem/credentials.json`. Its exact schema is `
 
 ## Discovery
 
-`modem commands [resource]` is unauthenticated and returns an envelope containing generated command metadata, capabilities, and bundled OpenAPI provenance. `modem describe <resource> [action]` returns the exact bundled schemas and the same provenance; use `--input-only`, `--compact`, or `--fields` to bound discovery output. Regenerate the bundled artifact whenever the canonical public OpenAPI document changes.
+`modem commands list [resource]` is unauthenticated and returns an envelope containing generated command metadata, capabilities, and bundled OpenAPI provenance. `modem describe <resource> <action>` returns the exact bundled schemas and the same provenance; omit the action only for single-operation root commands such as `identify` and `whoami`, and use `--input-only`, `--compact`, or `--fields` to bound discovery output. Human-readable usage always appends `--help` to the ordinary command path, for example `modem topics --help` or `modem topics list --help`; positional `help` pseudo-commands are not supported. Regenerate the bundled artifact whenever the canonical public OpenAPI document changes.
 
 ## Input
 

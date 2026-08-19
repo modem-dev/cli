@@ -146,7 +146,7 @@ export function createModemCliCommand(dependencies: CliCommandDependencies): Com
             `
 Examples:
   modem auth login
-  modem commands topics
+  modem commands list topics
   modem topics list --input '{"search":"billing","priorities":["high"]}'
   modem topics url <topicId> --org <orgSlug>
   modem topics update <topicId> --input '{"priority":"high"}'
@@ -306,21 +306,20 @@ Examples:
             }
         });
 
-    restoreHelpSubcommands(program);
+    suppressHelpSubcommands(program);
     return program;
 }
 
 /**
- * Restores Commander's implicit help command for every command group in the completed tree.
+ * Keeps help syntax uniform by removing Commander's positional help pseudo-command everywhere.
  *
- * Commander suppresses a parent's help subcommand when that parent has an action handler. Modem's
- * groups deliberately use actions so bare invocations print help with exit 0, so opt every command
- * with children back into the standard `help [command]` behavior before parsing begins.
+ * Human-readable usage always appends `--help` to the ordinary command path. Bare groups retain
+ * their explicit actions that print an overview, while agents use `commands` and `describe` for
+ * structured discovery.
  */
-function restoreHelpSubcommands(command: Command): void {
-    if (command.commands.length === 0) return;
-    command.helpCommand(true);
-    for (const childCommand of command.commands) restoreHelpSubcommands(childCommand);
+function suppressHelpSubcommands(command: Command): void {
+    command.helpCommand(false);
+    for (const childCommand of command.commands) suppressHelpSubcommands(childCommand);
 }
 
 /** Applies an optional private replay manifest while rejecting ambiguous request overrides. */

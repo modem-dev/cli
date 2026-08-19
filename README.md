@@ -40,9 +40,11 @@ modem whoami --json
 Discover the generated resource commands:
 
 ```bash
-modem commands topics
+modem commands list topics
 modem describe topics list
 ```
+
+Command paths use noun-first order: `modem <resource> <action>`. Append `--help` to an ordinary command path for human-readable usage, such as `modem topics --help` or `modem topics list --help`. Agents should use `commands` and `describe` for structured discovery rather than positional forms such as `modem help topics` or `modem topics help`.
 
 Run resource commands with JSON input:
 
@@ -59,7 +61,7 @@ Send a lower-level authenticated request when a generated command is not suitabl
 modem api GET /topics --query limit=10
 ```
 
-Use `--json` or `--format pretty` when output must be machine-readable. Raw API dry runs are shape-only: stdout contains the method, path/query/header counts, body byte count, a finite `json|form|text|other` body kind, and body/recovery SHA-256 values. It never echoes caller-supplied request paths, query entries, headers, content types, idempotency keys, or bodies; the exact request stays in mode-`0600`, digest-bound replay artifacts. Generated replay argv attempts to remove those private artifacts after successful response output and retains unexpired artifacts when the request or output fails. Generated and raw mutations also bind retries to the organization returned by `GET /v1/whoami`; server-side revision preconditions are deferred, so `--plan` reports `concurrency_protection: "unavailable"`.
+Use `--json` or `--format pretty` on execution commands when output must be machine-readable. `commands list` and `describe` always emit JSON without an output flag. Raw API dry runs are shape-only: stdout contains the method, path/query/header counts, body byte count, a finite `json|form|text|other` body kind, and body/recovery SHA-256 values. It never echoes caller-supplied request paths, query entries, headers, content types, idempotency keys, or bodies; the exact request stays in mode-`0600`, digest-bound replay artifacts. Generated replay argv attempts to remove those private artifacts after successful response output and retains unexpired artifacts when the request or output fails. Generated and raw mutations also bind retries to the organization returned by `GET /v1/whoami`; server-side revision preconditions are deferred, so `--plan` reports `concurrency_protection: "unavailable"`.
 
 Responses are capped at 16 MiB in memory and `--all` at 64 MiB across pages, with 30-second header/body-idle deadlines and a five-minute total body deadline. Numeric `Retry-After` metadata is retained, but executable `sleep` guidance is emitted only for delays of at most five minutes. Use `--output-file <new-path>` for raw `GET`/`HEAD` exports up to 1 GiB; the CLI streams the response to a reserved mode-`0600` file and returns a digest receipt. Run `modem --help` for the complete command list.
 

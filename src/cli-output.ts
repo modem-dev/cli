@@ -325,7 +325,8 @@ export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFor
         return;
     }
 
-    const lines = [error.message, metadata, error.safeBody]
+    const fieldIssues = error.fieldIssues.map(({ path, message }) => `  ${path}: ${message}`).join('\n');
+    const lines = [error.message, fieldIssues && `Invalid fields:\n${fieldIssues}`, metadata, error.safeBody]
         .filter((line): line is string => Boolean(line))
         .map((line) => renderTerminalSafeText(line, { preserveLineFeeds: true }));
     io.writeStderr(`${decorateFailure(io, lines.join('\n'))}\n`);

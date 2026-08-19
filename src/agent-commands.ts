@@ -195,7 +195,7 @@ function registerAgentEndpointCommand(
             definition.inputDestination === 'query'
                 ? 'JSON object literal, @file, or - for query input'
                 : 'JSON object literal, @file, or - for request body';
-        if (definition.inputRequired) command.requiredOption('--input <value>', inputDescription);
+        if (definition.inputRequired) command.requiredOption('--input <value>', `${inputDescription} (required)`);
         else command.option('--input <value>', inputDescription);
         command.option('--input-sha256 <digest>', 'require resolved input bytes to match SHA-256');
     }

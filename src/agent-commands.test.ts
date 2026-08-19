@@ -156,7 +156,7 @@ describe('Modem agent-first commands', () => {
             return new Response();
         });
 
-        await command.parseAsync(['node', 'modem', 'commands', 'topics']);
+        await command.parseAsync(['node', 'modem', 'commands', 'list', 'topics']);
 
         const rawOutput = io.stdout.join('');
         const rawDiscovery = parseTestJson(rawOutput, testAgentJsonObjectSchema);
@@ -193,7 +193,7 @@ describe('Modem agent-first commands', () => {
         expect(discovery.commands).toContainEqual(
             expect.objectContaining({
                 command: 'topics update',
-                argv: ['modem', 'topics', 'update'],
+                argv: ['modem', 'topics', 'update', '<topicId>', '--input', '<json>'],
                 operation_id: 'topics.update',
                 method: 'PATCH',
                 path: '/topics/{topicId}',
@@ -257,10 +257,12 @@ describe('Modem agent-first commands', () => {
             io.stdout.join(''),
             z.object({
                 operation_id: z.string(),
+                input_required: z.boolean(),
                 input_schema: z.object({ oneOf: z.array(testAgentJsonObjectSchema) }),
             }),
         );
         expect(description.operation_id).toBe('groups.list');
+        expect(description.input_required).toBe(true);
         expect(description.input_schema.oneOf).toEqual([
             { required: ['companyId'], not: { required: ['personId'] } },
             { required: ['personId'], not: { required: ['companyId'] } },
@@ -268,9 +270,31 @@ describe('Modem agent-first commands', () => {
         expect(fetchCalls).toBe(0);
     });
 
+    it('requires an action when describing a multi-command resource', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await expect(command.parseAsync(['node', 'modem', 'describe', 'topics'])).rejects.toMatchObject({
+            code: 'CLI_COMMAND_ACTION_REQUIRED',
+            safeDetails: { candidates: expect.arrayContaining(['topics list', 'topics update']) },
+            nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list', 'topics'] }],
+        } satisfies Partial<CliExit>);
+    });
+
+    it('routes an unknown describe resource back to the unfiltered command list', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await expect(command.parseAsync(['node', 'modem', 'describe', 'artifact'])).rejects.toMatchObject({
+            code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
+            safeDetails: { resources: expect.arrayContaining(['topics', 'companies']) },
+            nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list'] }],
+        } satisfies Partial<CliExit>);
+    });
+
     it('keeps full identify prose in discovery while exposing a separate help summary', async () => {
         const commandsIo = createTestCliIo();
-        await createAgentTestCommand(commandsIo, async () => new Response()).parseAsync(['node', 'modem', 'commands']);
+        await createAgentTestCommand(commandsIo, async () => new Response()).parseAsync(['node', 'modem', 'commands', 'list']);
         const discovery = parseTestJson(
             commandsIo.stdout.join(''),
             z.object({ commands: z.array(z.object({ command: z.string(), description: z.string(), help_summary: z.string() })) }),
@@ -1910,7 +1934,7 @@ describe('Modem agent-first commands', () => {
     it('keeps the generated command catalog complete against the bundled OpenAPI artifact', async () => {
         const io = createTestCliIo();
         const command = createAgentTestCommand(io, async () => new Response());
-        await command.parseAsync(['node', 'modem', 'commands']);
+        await command.parseAsync(['node', 'modem', 'commands', 'list']);
 
         const discovery = parseTestJson(io.stdout.join(''), z.object({ commands: z.array(z.object({ command: z.string() })) }));
         const catalog = discovery.commands;

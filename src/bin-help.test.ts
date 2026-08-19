@@ -18,6 +18,7 @@ const helpCommandGroups = [
     'auth',
     'skill',
     'artifact',
+    'commands',
     ...new Set(
         loadAgentCommandDefinitions()
             .filter(({ action }) => action !== undefined)
@@ -36,6 +37,7 @@ describe('modem bin', () => {
         expect(result.stdout).toContain('Usage: modem');
         expect(result.stdout).toContain('modem topics list --input');
         expect(result.stdout).toContain('auth');
+        expect(result.stdout).not.toContain('help [command]');
         // One informative line, not the bare summary and not the multi-paragraph description.
         const identifyLine = result.stdout
             .split('\n')
@@ -58,28 +60,122 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
-    it('prints root help through the standard help subcommand', async () => {
-        const result = await runModemBin(['help']);
+    it.each(helpCommandGroups)('prints %s help only through the suffix --help option', async (group) => {
+        const result = await runModemBin([group, '--help']);
 
         expect(result.exitCode).toBe(0);
-        expect(result.stdout).toContain('Usage: modem');
+        expect(result.stdout).toContain(`Usage: modem ${group}`);
+        expect(result.stdout).not.toContain('help [command]');
         expect(result.stderr).toBe('');
     });
 
-    it.each(helpCommandGroups)('prints %s help when help follows the group', async (group) => {
-        const result = await runModemBin([group, 'help']);
+    it.each(['auth', 'topics'])('keeps the bare %s group overview', async (group) => {
+        const result = await runModemBin([group]);
 
         expect(result.exitCode).toBe(0);
         expect(result.stdout).toContain(`Usage: modem ${group}`);
         expect(result.stderr).toBe('');
     });
 
-    it.each(helpCommandGroups)('prints %s help when help precedes the group', async (group) => {
-        const result = await runModemBin(['help', group]);
+    it.each([
+        { command: 'modem help', argv: ['help'] },
+        { command: 'modem help topics', argv: ['help', 'topics'] },
+        { command: 'modem topics help', argv: ['topics', 'help'] },
+        { command: 'modem help topics list', argv: ['help', 'topics', 'list'] },
+        { command: 'modem topics help list', argv: ['topics', 'help', 'list'] },
+    ])('rejects the positional help form: $command', async ({ argv }) => {
+        const result = await runModemBin(argv);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('Positional help is not supported; append --help to the command path');
+    });
+
+    it('returns the canonical suffix help argv when positional help requests structured output', async () => {
+        const result = await runModemBin(['help', 'topics', 'list', '--json']);
+
+        expect(result.exitCode).toBe(3);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            error: { code: 'CLI_USAGE_ERROR' },
+            next_steps: [{ action: 'show_help', argv: ['modem', 'topics', 'list', '--json', '--help'] }],
+        });
+        expect(result.stderr).toBe('');
+    });
+
+    it('prints nested action help by appending --help to the ordinary command path', async () => {
+        const result = await runModemBin(['topics', 'list', '--help']);
 
         expect(result.exitCode).toBe(0);
-        expect(result.stdout).toContain(`Usage: modem ${group}`);
+        expect(result.stdout).toContain('Usage: modem topics list');
         expect(result.stderr).toBe('');
+    });
+
+    it('advertises commands list from the commands group help', async () => {
+        const result = await runModemBin(['commands', '--help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('list [resource]');
+        expect(result.stderr).toBe('');
+    });
+
+    it('explains noun-first routing for an unknown root command', async () => {
+        const result = await runModemBin(['list', 'artifact']);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('Unknown command: list');
+        expect(result.stderr).toContain('modem <resource> <action>');
+        expect(result.stderr).toContain('modem --help');
+    });
+
+    it.each([
+        { argv: ['artifact', 'list'], expected: 'Unknown artifact action: list' },
+        { argv: ['auth', 'logn'], expected: 'Unknown auth action: logn' },
+        { argv: ['topics', 'lits'], expected: 'Unknown topics action: lits' },
+        { argv: ['commands', 'topics'], expected: 'Unknown commands action: topics' },
+    ])('points an unknown group action to that group help: $expected', async ({ argv, expected }) => {
+        const result = await runModemBin(argv);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain(expected);
+        expect(result.stderr).toContain(`modem ${argv[0]} --help`);
+    });
+
+    it('returns leaf help for a structured parser failure', async () => {
+        const result = await runModemBin(['topics', 'list', '--unknown-option', '--json']);
+
+        expect(result.exitCode).toBe(3);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            error: { code: 'CLI_OPTION_UNKNOWN' },
+            next_steps: [{ action: 'show_help', argv: ['modem', 'topics', 'list', '--help'] }],
+        });
+        expect(result.stderr).toBe('');
+    });
+
+    it('labels schema-required input in command help', async () => {
+        const result = await runModemBin(['groups', 'list', '--help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toMatch(/query input\s+\(required\)/u);
+        expect(result.stderr).toBe('');
+    });
+
+    it('renders field-level schema failures in human-readable output', async () => {
+        const result = await runModemBin([
+            'topics',
+            'update',
+            '11111111-1111-4111-8111-111111111111',
+            '--input',
+            '{"priority":"urgent"}',
+            '--dry-run',
+        ]);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toContain('Invalid fields:');
+        expect(result.stderr).toContain('/priority: must be one of');
+        expect(result.stderr).toContain('"high"');
     });
 
     it('keeps the full identify description on the command help page', async () => {
@@ -97,7 +193,7 @@ describe('modem bin', () => {
         expect(result.exitCode).toBe(3);
         expect(JSON.parse(result.stdout)).toMatchObject({
             ok: false,
-            error: { code: 'CLI_USAGE_ERROR', exit_code: 3 },
+            error: { code: 'CLI_ARGUMENT_REQUIRED', exit_code: 3 },
         });
         expect(result.stdout.trim().split('\n')).toHaveLength(1);
         expect(result.stderr).toBe('');

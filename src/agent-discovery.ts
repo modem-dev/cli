@@ -33,8 +33,10 @@ export function supportsServerAwareMutationPlan(definition: AgentCommandDefiniti
 
 /** Registers stable JSON discovery for all commands or one resource without resolving authentication. */
 export function registerAgentCommandDiscovery(program: Command, dependencies: CliCommandDependencies): void {
-    program
-        .command('commands')
+    const commands = program.command('commands').description('Discover generated agent-first commands');
+    commands.action(() => commands.outputHelp());
+    commands
+        .command('list')
         .description('List generated agent-first commands as JSON')
         .argument('[resource]', 'filter by resource')
         .action((resource: string | undefined) => {
@@ -80,17 +82,25 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
         .command('describe')
         .description('Describe one command with input/output JSON Schema')
         .argument('<resource>', 'command resource')
-        .argument('[action]', 'resource action')
+        .argument('[action]', 'resource action; omit only for a single-operation root command')
         .option('--compact', 'omit full schemas and examples')
         .option('--input-only', 'return only metadata needed to construct valid input')
         .option('--fields <fields>', 'comma-separated top-level description fields', (value) => parseFieldList(value, 'field name'))
         .action((resource: string, action: string | undefined, options: DescribeCommandOptions) => {
             const definition = findAgentCommandDefinition(resource, action);
             if (definition === undefined) {
+                const candidates = filterAgentCommandDefinitions(resource).map(({ command }) => command);
+                if (action === undefined) {
+                    throw new CliExit(`Action required for command resource: ${resource}`, 3, {
+                        code: 'CLI_COMMAND_ACTION_REQUIRED',
+                        safeDetails: { candidates },
+                        nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list', resource] }],
+                    });
+                }
                 throw new CliExit(`Unknown command: ${[resource, action].filter(Boolean).join(' ')}`, 3, {
                     code: 'CLI_COMMAND_UNKNOWN',
-                    safeDetails: { candidates: filterAgentCommandDefinitions(resource).map(({ command }) => command) },
-                    nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', resource] }],
+                    safeDetails: { candidates },
+                    nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list', resource] }],
                 });
             }
             if (options.compact && options.inputOnly) {
@@ -209,6 +219,6 @@ function filterAgentCommandDefinitions(resource: string | undefined): readonly A
     throw new CliExit(`Unknown command resource: ${resource}; expected ${resources.join(', ')}`, 3, {
         code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
         safeDetails: { resources },
-        nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands'] }],
+        nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list'] }],
     });
 }

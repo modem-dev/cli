@@ -173,8 +173,12 @@ describe('modem auth login', () => {
             loginCommand(io, async () => {
                 fetchCalls += 1;
                 return jsonResponse(WHOAMI_BODY);
-            }).parseAsync(['node', 'modem', 'auth', 'login']),
-        ).rejects.toMatchObject({ code: 'CLI_LOGIN_NO_KEY', exitCode: 3 });
+            }).parseAsync(['node', 'modem', 'auth', 'login', '--no-open', '--json']),
+        ).rejects.toMatchObject({
+            code: 'CLI_LOGIN_NO_KEY',
+            exitCode: 3,
+            nextSteps: [{ action: 'retry_login', argv: ['modem', 'auth', 'login', '--no-open', '--format', 'json'] }],
+        });
 
         expect(fetchCalls).toBe(0);
         expect(storedCredentialFile(io)).toBe(existingCredential);

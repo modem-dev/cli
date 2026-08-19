@@ -8,11 +8,13 @@ description: Use the Modem CLI safely from an agent for public API discovery, va
 Use this skill when an agent needs to read or update Modem through the public API. The CLI is self-describing; command
 schemas bundled with the installed CLI version are authoritative, while this file teaches the stable workflow.
 
+Command paths use noun-first order: `modem <resource> <action>`. Use `modem <command path> --help` only for human-readable usage. Do not place `help` before or after a command path. Agents should use `modem commands list [resource]` and `modem describe <resource> [action]` for structured discovery.
+
 ## Workflow
 
 1. Run `modem --version` before debugging local configuration.
-2. Run `modem commands [resource]` to discover stable command names and inspect the returned OpenAPI provenance and capability metadata. Do not guess endpoint paths when a resource command exists.
-3. Run `modem describe <resource> [action] --input-only` before constructing unfamiliar input. Omit `--input-only` when output schema details are also needed; use `--compact` for names and capabilities only.
+2. Run `modem commands list [resource]` to discover stable command names and inspect the returned OpenAPI provenance and capability metadata. Do not guess endpoint paths when a resource command exists.
+3. Run `modem describe <resource> <action> --input-only` before constructing unfamiliar input. Omit the action only for single-operation root commands such as `identify` and `whoami`. Omit `--input-only` when output schema details are also needed; use `--compact` for names and capabilities only.
 4. Supply one JSON object through `--input '<json>'`, `--input @file.json`, or `--input -`. Prefer `@file` for large or sensitive payloads. Stdin and file input are capped at 16 MiB; file input must be a regular file, not a link, directory, pipe, device, or socket.
 5. For mutations, run the same command with `--dry-run --format json` first. For a supported single-resource PATCH, use `--plan` when current server state and a before/requested diff are needed; planning verifies the active organization, performs a GET, and sends no mutation. Plans explicitly report `concurrency_protection: "unavailable"` because the API does not yet expose atomic revision preconditions. Reuse the returned `next_steps[].argv` array; it references digest-bound private input instead of embedding resolved payloads. An ambiguous failure returns the same input reference, organization ID, and idempotency key.
 6. Treat nonzero exits as structured protocol results when `--format json` or `--json` is present. A batch can return HTTP 200 but exit nonzero when individual rows failed; inspect `batch_summary` and retry only the returned failed-item argv.

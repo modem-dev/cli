@@ -2,7 +2,7 @@ import { Command } from 'commander';
 import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, RedactedCredential } from './cli-config.ts';
 import type { CliCommandDependencies } from './cli-dependencies.ts';
-import { CliExit } from './cli-errors.ts';
+import { CliExit, type CliNextStep } from './cli-errors.ts';
 import type { CliIo } from './cli-io.ts';
 import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliOutputFormat } from './cli-output.ts';
 import { deleteStoredCredential, resolveCredentialFilePath, writeStoredCredential } from './credential-store.ts';
@@ -73,6 +73,7 @@ function applyAuthOutputFormat(actionCommand: Command): void {
 /** Opens the key-creation page, collects one masked paste, verifies it, then atomically replaces the stored credential. */
 async function executeAuthLogin(options: AuthLoginOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
+    const retryLoginStep = createRetryLoginStep(options);
     if (!io.stdinIsTTY) {
         throw new CliExit('`modem auth login` needs an interactive terminal', 3, {
             code: 'CLI_LOGIN_NOT_INTERACTIVE',
@@ -85,11 +86,11 @@ async function executeAuthLogin(options: AuthLoginOptions, dependencies: CliComm
     if (!apiKey) {
         throw new CliExit('No API key was entered; nothing was stored', 3, {
             code: 'CLI_LOGIN_NO_KEY',
-            nextSteps: [{ action: 'retry_login', argv: ['modem', 'auth', 'login'] }],
+            nextSteps: [retryLoginStep],
         });
     }
 
-    const identity = await verifyPastedCredential(apiKey, dependencies);
+    const identity = await verifyPastedCredential(apiKey, retryLoginStep, dependencies);
     await writeStoredCredential(io, apiKey);
     writeLoginResult(io, {
         credentialPath,
@@ -113,7 +114,11 @@ async function announceLoginUrl(io: CliIo, open: boolean): Promise<void> {
 }
 
 /** Verifies a pasted credential against the fixed production `GET /v1/whoami`; failures never expose or persist it. */
-async function verifyPastedCredential(apiKey: string, dependencies: CliCommandDependencies): Promise<z.infer<typeof whoamiResponseSchema>> {
+async function verifyPastedCredential(
+    apiKey: string,
+    retryLoginStep: CliNextStep,
+    dependencies: CliCommandDependencies,
+): Promise<z.infer<typeof whoamiResponseSchema>> {
     const credential = new RedactedCredential(apiKey);
     const response = classifyApiResponse(
         await sendApiRequest(dependencies.fetchImplementation, new URL(WHOAMI_URL), {
@@ -122,7 +127,7 @@ async function verifyPastedCredential(apiKey: string, dependencies: CliCommandDe
         }),
         {
             secrets: [apiKey],
-            nextSteps: [{ action: 'retry_login', argv: ['modem', 'auth', 'login'] }],
+            nextSteps: [retryLoginStep],
         },
     );
 
@@ -130,10 +135,24 @@ async function verifyPastedCredential(apiKey: string, dependencies: CliCommandDe
     if (!parsed.success) {
         throw new CliExit('The Modem API returned an unrecognized identity response; nothing was stored', 1, {
             code: 'CLI_LOGIN_VERIFY_UNEXPECTED_RESPONSE',
-            nextSteps: [{ action: 'retry_login', argv: ['modem', 'auth', 'login'] }],
+            nextSteps: [retryLoginStep],
         });
     }
     return parsed.data;
+}
+
+/** Preserves noninteractive and output behavior when suggesting a login retry. */
+function createRetryLoginStep(options: AuthLoginOptions): CliNextStep {
+    return {
+        action: 'retry_login',
+        argv: [
+            'modem',
+            'auth',
+            'login',
+            ...(options.open ? [] : ['--no-open']),
+            ...(options.format === undefined ? [] : ['--format', options.format]),
+        ],
+    };
 }
 
 /** Reports the verified organization and credential path without rendering the API key. */

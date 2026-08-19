@@ -302,6 +302,10 @@ function createAgentCommandDefinition(
     const inputDestination = requestSchema !== undefined ? 'body' : queryParameters.length > 0 ? 'query' : 'none';
     const queryInputSchema = createAgentQueryInputSchema(operation.operationId, operationParameters);
     const inputSchema = requestSchema ?? queryInputSchema;
+    const inputRequired =
+        operation.requestBody?.required === true ||
+        queryParameters.some((parameter) => parameter.required === true) ||
+        getAgentExactlyOneQueryFields(operation.operationId) !== undefined;
     const outputSchema = operation.responses['200']?.content?.['application/json']?.schema ?? null;
     const outputSchemaResult = unknownRecordSchema.safeParse(outputSchema);
     const sideEffect = method === 'GET' ? 'none' : 'mutation';
@@ -311,7 +315,7 @@ function createAgentCommandDefinition(
         resource,
         action: commandArgv[1],
         command: commandArgv.join(' '),
-        argv: ['modem', ...commandArgv],
+        argv: ['modem', ...commandArgv, ...pathParameters.map(({ name }) => `<${name}>`), ...(inputRequired ? ['--input', '<json>'] : [])],
         operationId: operation.operationId,
         description,
         helpSummary: deriveAgentCommandHelpSummary(operation.summary, description),
@@ -319,7 +323,7 @@ function createAgentCommandDefinition(
         path: pathname,
         pathParameters,
         inputDestination,
-        inputRequired: operation.requestBody?.required === true,
+        inputRequired,
         inputSchema,
         outputSchema,
         sideEffect,
