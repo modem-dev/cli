@@ -15,7 +15,6 @@ import {
     applyJsonFormatAlias,
     createCliFailureEnvelope,
     parseCliOutputFormat,
-    writeCliSuccess,
     writeJsonPayload,
     type CliSuccessMeta,
 } from '../output/cli-output.ts';
@@ -25,6 +24,7 @@ import {
     externalizeCliFailureEnvelope,
     writeBoundedCommandPayload,
 } from '../output/command-output.ts';
+import { addJqOutputOption } from '../output/jq-output.ts';
 import {
     assertRecoveryArtifactFresh,
     assertRecoveryInputSha256,
@@ -38,7 +38,6 @@ import { summarizeOpaqueBody } from '../safety/secret-redaction.ts';
 import {
     createAgentExecutionArgv,
     describeCommandNextStep,
-    parseFieldList,
     agentJsonObjectSchema,
     agentJsonValueSchema,
     assertAgentResponseJsonWithinBudget,
@@ -48,7 +47,6 @@ import {
 } from './agent-command-invocation.ts';
 import { registerAgentCommandDescription, registerAgentCommandDiscovery } from './agent-discovery.ts';
 import {
-    assertAgentResponseFields,
     createBatchMutationSummary,
     createFailedBatchRetryInput,
     createHistoryTruncationAnnotation,
@@ -154,11 +152,13 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
 
 /** Adds the output controls every generated command shares. */
 function addSharedCommandOptions(command: Command, formatDescription: string): Command {
-    return command
-        .option('--format <format>', formatDescription, parseCliOutputFormat)
-        .option('--json', 'alias for --format json')
-        .option('--output-file <path>', 'write full output to a secure local file')
-        .hook('preAction', applyJsonFormatAlias);
+    return addJqOutputOption(
+        command
+            .option('--format <format>', formatDescription, parseCliOutputFormat)
+            .option('--json', 'alias for --format json')
+            .option('--output-file <path>', 'write full output to a secure local file')
+            .hook('preAction', applyJsonFormatAlias),
+    );
 }
 
 /** Adds the write-safety controls shared by generated mutations and the topic archive sugar. */
@@ -200,11 +200,6 @@ function registerAgentEndpointCommand(
 
     addSharedCommandOptions(command, definition.paginated ? 'json, pretty, or jsonl (streams all pages)' : 'json or pretty');
 
-    if (definition.sideEffect === 'none') {
-        command.option('--fields <fields>', 'comma-separated response fields to retain', (value) =>
-            parseFieldList(value, 'response field name'),
-        );
-    }
     if (supportsDashboardUrl(definition)) {
         command
             .option('--include-url', 'add the production Modem dashboard URL to each topic')
@@ -280,7 +275,6 @@ async function executeAgentEndpointCommand(
     const input = applyPaginationOptions(definition, resolvedInput?.value, options);
     assertAgentCommandInput(definition, input);
     assertAgentCommandPathParameter(definition, pathId);
-    assertAgentResponseFields(definition, options.fields);
     if (options.includeUrl) resolveTopicDashboardLocation(options, dependencies.io);
     const requestPath = resolveAgentCommandPath(definition, pathId);
     const recoveryInput =
@@ -289,7 +283,7 @@ async function executeAgentEndpointCommand(
             : undefined;
 
     if (options.dryRun) {
-        writeAgentDryRun(definition, requestPath, input, options, dependencies);
+        await writeAgentDryRun(definition, requestPath, input, options, dependencies);
         return;
     }
 
@@ -467,6 +461,7 @@ async function executeAllPages(
         response: finalResponse,
         format: options.format,
         outputFile: options.outputFile,
+        jq: options.jq,
         itemCount: allItems.length,
         pagination: { totalCount, page: 1, limit: finalLimit, pagesFetched: nextPage, complete: true },
     };
@@ -556,13 +551,13 @@ async function sendClassifiedAgentRequest(
 }
 
 /** Emits a no-network mutation request plan with a reusable idempotency key and executable argv. */
-function writeAgentDryRun(
+async function writeAgentDryRun(
     definition: AgentCommandDefinition,
     requestPath: string,
     input: AgentJsonObject | undefined,
     options: AgentCommandOptions,
     dependencies: CliCommandDependencies,
-): void {
+): Promise<void> {
     const request = createAgentRequestPlan(definition, requestPath, input, options, undefined);
     const body = request.body === undefined ? undefined : agentJsonValueSchema.parse(JSON.parse(request.body));
     const requestDetails: AgentDryRunRequest = {
@@ -571,9 +566,9 @@ function writeAgentDryRun(
         headers: Object.fromEntries([...request.headers.entries()].filter(([name]) => name.toLowerCase() !== 'authorization')),
     };
     if (body !== undefined) requestDetails.body = body;
-    writeCliSuccess(
-        dependencies.io,
-        {
+    // Dry runs never reserve or write --output-file; their request plan remains an inline-only preview.
+    await writeBoundedCommandPayload(dependencies.io, {
+        payload: {
             dry_run: true,
             sent: false,
             tenant_binding: 'unavailable',
@@ -581,9 +576,11 @@ function writeAgentDryRun(
             request: requestDetails,
             validation: { schema: definition.operationId, valid: true },
         },
-        { operation_id: definition.operationId },
-        options.format,
-    );
+        meta: { operation_id: definition.operationId },
+        format: options.format,
+        jq: options.jq,
+        allowAutomaticArtifact: false,
+    });
 }
 
 /** Assembles query/body/headers identically for dry-run and real execution. */
@@ -649,6 +646,7 @@ async function writeAgentCommandResponse(
             response,
             format: options.format,
             outputFile: options.outputFile,
+            jq: options.jq,
             itemCount: responseItems.length,
             pagination: {
                 totalCount: envelope.totalCount,
@@ -695,6 +693,7 @@ async function writeAgentCommandResponse(
         response,
         format: options.format,
         outputFile: options.outputFile,
+        jq: options.jq,
     });
 }
 

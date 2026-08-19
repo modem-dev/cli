@@ -324,9 +324,33 @@ describe('CLI child processes', () => {
         const startedAt = Date.now();
         const result = await io.runCommand('sleep', ['30'], { timeoutMs: 250 });
 
-        // `code: null` is the same signal a missing binary produces, so callers already degrade cleanly.
-        expect(result.code).toBeNull();
+        expect(result).toMatchObject({ code: null, termination: 'timeout' });
         expect(Date.now() - startedAt).toBeLessThan(10_000);
+    });
+
+    it('writes bounded stdin to a child process without a shell', async () => {
+        const result = await io.runCommand(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], {
+            stdin: '{"ok":true}',
+            maximumOutputBytes: 100,
+        });
+
+        expect(result).toEqual({ code: 0, stdout: '{"ok":true}', stderr: '' });
+    });
+
+    it('replaces rather than extends the inherited child environment', async () => {
+        const result = await io.runCommand(
+            process.execPath,
+            ['-e', 'process.stdout.write(`${process.env.MODEM_CHILD_ENV}:${process.env.PATH ?? "missing"}`)'],
+            { env: { MODEM_CHILD_ENV: 'isolated' } },
+        );
+
+        expect(result).toEqual({ code: 0, stdout: 'isolated:missing', stderr: '' });
+    });
+
+    it('retains the launch error code for a missing executable', async () => {
+        const result = await io.runCommand('modem-command-that-does-not-exist', []);
+
+        expect(result).toMatchObject({ code: null, termination: 'spawn_error', errorCode: 'ENOENT' });
     });
 });
 

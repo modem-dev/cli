@@ -62,6 +62,29 @@ describe('modem skill', () => {
         });
     });
 
+    it('reports the linked state when jq fails after creating the skill link', async () => {
+        const installPath = '/repo/.agents/skills/modem-cli';
+        const io = createTestCliIo({
+            cwd: '/repo',
+            env: { HOME: '/home/test' },
+            runCommand: () => ({ code: 3, stdout: '', stderr: 'jq syntax error' }),
+        });
+        const command = createModemCliCommand({ io, fetchImplementation: async () => new Response() });
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link', '--jq', 'invalid(']),
+        ).rejects.toMatchObject({
+            code: 'CLI_JQ_FAILED',
+            safeDetails: {
+                jq_exit_code: 3,
+                local_state_outcome: 'applied',
+                skill_state: 'linked',
+                path: installPath,
+            },
+        });
+        expect(io.links.get(installPath)).toBe(path.resolve(import.meta.dirname, '../../skills/modem-cli'));
+    });
+
     it('reports project and user installation states as machine-readable JSON', async () => {
         const io = createTestCliIo({ cwd: '/repo', env: { HOME: '/home/test' } });
         const command = createModemCliCommand({ io, fetchImplementation: async () => new Response() });

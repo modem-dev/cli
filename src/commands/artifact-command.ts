@@ -7,8 +7,13 @@ import { z } from 'zod';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import { writeCliSuccess } from '../output/cli-output.ts';
-import { DEFAULT_ARTIFACT_READ_BYTES, isNodeErrorCode, isProcessBackedCliIo } from '../output/command-output.ts';
+import {
+    DEFAULT_ARTIFACT_READ_BYTES,
+    isNodeErrorCode,
+    isProcessBackedCliIo,
+    writeBoundedCommandPayload,
+} from '../output/command-output.ts';
+import { addJqOutputOption } from '../output/jq-output.ts';
 import { decodeUtf8Prefix } from '../safety/utf8-prefix.ts';
 
 const MAXIMUM_ARTIFACT_READ_BYTES = 65_536;
@@ -33,6 +38,7 @@ interface ArtifactReadOptions {
     readonly format: 'json';
     readonly artifactFormat?: ArtifactFormat;
     readonly verifiedIdentity?: string;
+    readonly jq?: string;
 }
 
 interface ArtifactContents {
@@ -53,19 +59,20 @@ export function registerArtifactCommand(program: Command, dependencies: CliComma
     const artifact = program.command('artifact').description('Read CLI output artifacts without flooding agent context');
     artifact.action(() => artifact.outputHelp());
 
-    artifact
-        .command('read')
-        .description('Read one bounded artifact chunk and report integrity and continuation metadata')
-        .argument('<path>', 'artifact or explicit output path')
-        .option('--max-bytes <number>', 'maximum source bytes to return', parseArtifactMaximumBytes, DEFAULT_ARTIFACT_READ_BYTES)
-        .option('--cursor <number>', 'zero-based byte cursor', parseArtifactCursor, 0)
-        .option('--sha256 <hash>', 'expected full-file SHA-256 digest', parseArtifactSha256)
-        .option('--artifact-format <format>', 'source artifact format: json, jsonl, or raw', parseArtifactSourceFormat)
-        .option('--verified-identity <receipt>', 'file identity emitted by the preceding verified chunk')
-        .option('--format <format>', 'machine-readable output format (json)', parseArtifactFormat, 'json')
-        .action(async (artifactPath: string, options: ArtifactReadOptions) => {
-            await readArtifactChunk(artifactPath, options, dependencies);
-        });
+    addJqOutputOption(
+        artifact
+            .command('read')
+            .description('Read one bounded artifact chunk and report integrity and continuation metadata')
+            .argument('<path>', 'artifact or explicit output path')
+            .option('--max-bytes <number>', 'maximum source bytes to return', parseArtifactMaximumBytes, DEFAULT_ARTIFACT_READ_BYTES)
+            .option('--cursor <number>', 'zero-based byte cursor', parseArtifactCursor, 0)
+            .option('--sha256 <hash>', 'expected full-file SHA-256 digest', parseArtifactSha256)
+            .option('--artifact-format <format>', 'source artifact format: json, jsonl, or raw', parseArtifactSourceFormat)
+            .option('--verified-identity <receipt>', 'file identity emitted by the preceding verified chunk')
+            .option('--format <format>', 'machine-readable output format (json)', parseArtifactFormat, 'json'),
+    ).action(async (artifactPath: string, options: ArtifactReadOptions) => {
+        await readArtifactChunk(artifactPath, options, dependencies);
+    });
 }
 
 /** Reads and hashes an artifact through one no-follow descriptor before emitting a bounded UTF-8 chunk. */
@@ -131,7 +138,13 @@ async function readArtifactChunk(artifactPath: string, options: ArtifactReadOpti
             complete,
         },
     };
-    writeCliSuccess(dependencies.io, payload, { operation_id: 'artifact.read' }, options.format);
+    await writeBoundedCommandPayload(dependencies.io, {
+        payload,
+        meta: { operation_id: 'artifact.read' },
+        format: options.format,
+        jq: options.jq,
+        allowAutomaticArtifact: false,
+    });
 }
 
 /**

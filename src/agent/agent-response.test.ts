@@ -1,22 +1,8 @@
-import {
-    assertAgentResponseJsonWithinBudget,
-    agentJsonObjectSchema,
-    defineAgentJsonOwnField,
-    type AgentJsonValue,
-} from './agent-command-invocation.ts';
+import { assertAgentResponseJsonWithinBudget, agentJsonObjectSchema, type AgentJsonValue } from './agent-command-invocation.ts';
 import { validateBatchMutationResultBinding } from './agent-response.ts';
 import { findAgentCommandDefinition } from './openapi-command-catalog.ts';
 
 describe('generated agent response shaping', () => {
-    it('defines an own __proto__ projection field without changing the result prototype', () => {
-        const projected: { [field: string]: AgentJsonValue } = {};
-        defineAgentJsonOwnField(projected, '__proto__', 'retained');
-
-        expect(Object.hasOwn(projected, '__proto__')).toBe(true);
-        expect(Object.getPrototypeOf(projected)).toBe(Object.prototype);
-        expect(JSON.stringify(projected)).toBe('{"__proto__":"retained"}');
-    });
-
     it('enforces the decoded response node budget without recursive traversal', () => {
         expect(() => assertAgentResponseJsonWithinBudget([1, 2, 3], 100, 3)).toThrow(
             expect.objectContaining({ code: 'CLI_RESPONSE_STRUCTURE_LIMIT' }),

@@ -29,6 +29,14 @@ interface CliExitDetails {
     readonly cause?: unknown;
 }
 
+/** Known local state after a success result could not be rendered. */
+export interface AppliedLocalStateDetails {
+    readonly local_state_outcome: 'applied';
+    readonly credential_state?: 'absent' | 'stored';
+    readonly skill_state?: 'linked';
+    readonly path?: string;
+}
+
 /** Carries safe, user-facing failure details from command execution to the bootstrap. */
 export class CliExit extends Error {
     readonly code: string;
@@ -70,6 +78,25 @@ export function markCliFailureOutputWritten(error: CliExit): CliExit {
 /** Routes a failure to stderr after a JSONL stream has started writing records to stdout. */
 export function routeJsonlStreamFailure(error: CliExit): CliExit {
     return copyCliFailure(error, { failureStream: 'stderr' });
+}
+
+/** Preserves a completed local state change when only rendering its success result failed. */
+export function createAppliedLocalStateOutputFailure<Cause>(cause: Cause, outcomeDetails: AppliedLocalStateDetails): Cause | CliExit {
+    if (!(cause instanceof CliExit) || cause.outputAlreadyWritten) return cause;
+    const existingDetails = cliSafeDetailsObjectSchema.safeParse(cause.safeDetails);
+    const safeDetails = existingDetails.success ? { ...existingDetails.data, ...outcomeDetails } : outcomeDetails;
+    return new CliExit(cause.message, cause.exitCode, {
+        code: cause.code,
+        status: cause.status,
+        retryAfter: cause.retryAfter,
+        requestId: cause.requestId,
+        retryable: cause.retryable,
+        idempotencyKey: cause.idempotencyKey,
+        safeDetails,
+        fieldIssues: cause.fieldIssues,
+        nextSteps: cause.nextSteps,
+        cause,
+    });
 }
 
 /** Copies a classified failure while changing only its output disposition. */
@@ -115,3 +142,6 @@ function defaultCliErrorCode(exitCode: CliExitCode): string {
             return 'CLI_RATE_LIMITED';
     }
 }
+import { z } from 'zod';
+
+const cliSafeDetailsObjectSchema = z.record(z.string(), z.unknown());

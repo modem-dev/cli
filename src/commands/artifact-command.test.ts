@@ -35,7 +35,7 @@ describe('modem artifact read', () => {
     it('returns bounded content, full-file integrity, and an executable continuation', async () => {
         const contents = '{"records":[1,2,3,4]}';
         const sha256 = createHash('sha256').update(contents).digest('hex');
-        const io = createTestCliIo({ files: { 'result.json': contents } });
+        const io = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '1' }, files: { 'result.json': contents } });
         const command = createModemCliCommand({ io, fetchImplementation: async () => new Response() });
 
         await command.parseAsync([
@@ -66,6 +66,7 @@ describe('modem artifact read', () => {
             complete: false,
         });
         expect(payload).not.toHaveProperty('next_steps');
+        expect([...io.files.keys()]).toEqual(['/workspace/result.json']);
     });
 
     it('fails closed on a mismatched hash and a symlink target', async () => {

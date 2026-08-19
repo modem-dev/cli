@@ -16,6 +16,7 @@ import {
     type CliFailureEnvelope,
     type CliOutputFormat,
 } from './cli-output.ts';
+import { projectCliSuccessWithJq } from './jq-output.ts';
 
 const DEFAULT_OUTPUT_BUDGET_BYTES = 40_000;
 /** Default chunk size for `modem artifact read`, also baked into the continuation argv this module emits. */
@@ -31,9 +32,13 @@ export interface CommandPayloadOptions<Payload, JsonLine = Payload> {
     readonly native?: boolean;
     /** Exact non-JSON response bytes; when present, serialization and artifact hashing use this text directly. */
     readonly rawContents?: string;
-    readonly response: CliHttpResponse;
+    readonly response?: CliHttpResponse;
     readonly format?: CliOutputFormat;
+    /** System jq expression applied to the complete success envelope before output size handling. */
+    readonly jq?: string;
     readonly outputFile?: string;
+    /** False for commands whose result must remain inline even when it exceeds the normal output budget. */
+    readonly allowAutomaticArtifact?: boolean;
     readonly itemCount?: number;
     readonly pagination?: {
         readonly totalCount: number;
@@ -291,19 +296,45 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
     options: CommandPayloadOptions<Payload, JsonLine>,
 ): Promise<void> {
     const effectiveFormat = options.format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
-    const responseMeta = createCliResponseMeta(options.response, options.meta);
+    const responseMeta = options.response === undefined ? { ...options.meta } : createCliResponseMeta(options.response, options.meta);
     const envelopeOutput = options.native !== true && effectiveFormat !== 'jsonl';
-    const outputPayload = envelopeOutput ? createCliSuccessEnvelope(options.payload, responseMeta) : options.payload;
-    const serialized =
-        options.rawContents === undefined
-            ? serializeCommandPayload(outputPayload, effectiveFormat, options.jsonLines)
-            : options.rawContents;
+    const successEnvelope = envelopeOutput ? createCliSuccessEnvelope(options.payload, responseMeta) : undefined;
+    const outputPayload = successEnvelope ?? options.payload;
+    let serialized: string;
+    if (options.jq !== undefined) {
+        if (successEnvelope === undefined) {
+            throw new CliExit('jq requires a standard success envelope', 3, { code: 'CLI_JQ_OUTPUT_UNSUPPORTED' });
+        }
+        serialized = await projectCliSuccessWithJq(io, successEnvelope, options.jq);
+    } else {
+        serialized =
+            options.rawContents === undefined
+                ? serializeCommandPayload(outputPayload, effectiveFormat, options.jsonLines)
+                : options.rawContents;
+    }
     const byteCount = Buffer.byteLength(serialized);
     const outputBudget = parseOutputBudget(io.env.MODEM_OUTPUT_BUDGET_BYTES);
-    const shouldCreateArtifact = options.outputFile === undefined && effectiveFormat !== 'jsonl' && byteCount > outputBudget;
+    if (options.jq !== undefined && options.allowAutomaticArtifact === false && byteCount > outputBudget) {
+        throw new CliExit('jq output exceeds the inline output budget for this command', 1, {
+            code: 'CLI_JQ_OUTPUT_BUDGET_EXCEEDED',
+            safeDetails: { byte_count: byteCount, output_budget_bytes: outputBudget },
+        });
+    }
+    const shouldCreateArtifact =
+        options.allowAutomaticArtifact !== false &&
+        options.outputFile === undefined &&
+        effectiveFormat !== 'jsonl' &&
+        byteCount > outputBudget;
 
     if (options.outputFile !== undefined || shouldCreateArtifact) {
-        const extension = options.rawContents === undefined ? (effectiveFormat === 'jsonl' ? 'jsonl' : 'json') : 'raw';
+        const extension =
+            options.jq !== undefined
+                ? 'json'
+                : options.rawContents === undefined
+                  ? effectiveFormat === 'jsonl'
+                      ? 'jsonl'
+                      : 'json'
+                  : 'raw';
         const sha256 = createHash('sha256').update(serialized).digest('hex');
         const outputPath = options.outputFile
             ? path.resolve(io.cwd(), options.outputFile)
@@ -347,7 +378,7 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
 
     // Files and receipts stay byte-exact; only direct human-terminal rendering escapes controls.
     const inlineContents = io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized;
-    if (inlineContents) io.writeStdout(inlineContents.endsWith('\n') ? inlineContents : `${inlineContents}\n`);
+    if (inlineContents) io.writeStdout(options.jq !== undefined || inlineContents.endsWith('\n') ? inlineContents : `${inlineContents}\n`);
 }
 
 /** Writes a receipt byte-faithfully for pipes and with terminal controls escaped for interactive stdout. */

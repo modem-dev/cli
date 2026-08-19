@@ -25,12 +25,20 @@ export interface CliCommandResult {
     readonly code: number | null;
     readonly stdout: string;
     readonly stderr: string;
+    readonly termination?: 'spawn_error' | 'timeout' | 'output_limit';
+    readonly errorCode?: string;
 }
 
 /** Options accepted when running a child process. */
 export interface CliRunCommandOptions {
-    /** Kills the child and reports `code: null` when the browser opener hangs. */
+    /** Text written to the child process stdin before it is closed. */
+    readonly stdin?: string;
+    /** Kills the child and reports a timeout termination when it hangs. */
     readonly timeoutMs?: number;
+    /** Kills the child when either captured output stream crosses this UTF-8 byte limit. */
+    readonly maximumOutputBytes?: number;
+    /** Complete child environment override; omitted variables are not inherited. */
+    readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Minimal process-independent IO boundary used by configuration, output, credential, and skill commands. */
@@ -55,7 +63,7 @@ export interface CliIo {
     removeDirectoryLink(path: string): Promise<void>;
     /** Atomically replaces `path` with `temporaryPath`, so a credential is never half-written. */
     renameFile(temporaryPath: string, path: string): Promise<void>;
-    /** Runs a child process without a shell — the only path the CLI has to the default browser opener. */
+    /** Runs a bounded child process directly without a shell. */
     runCommand(command: string, args: readonly string[], options?: CliRunCommandOptions): Promise<CliCommandResult>;
     /** Links a directory. Windows gets a junction, which needs none of the privileges a directory symlink does. */
     symlinkDirectory(target: string, path: string): Promise<void>;

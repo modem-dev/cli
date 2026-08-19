@@ -306,6 +306,23 @@ describe('modem auth login', () => {
         expect(`${io.stdout.join('')}\n${io.stderr.join('')}`).not.toContain(VALID_API_KEY);
         expect(storedCredentialFile(io)).toBeUndefined();
     });
+
+    it('reports the stored credential state when jq fails after login', async () => {
+        const io = createTestCliIo({
+            env: { HOME: TEST_CLI_HOME },
+            stdinIsTTY: true,
+            secrets: [VALID_API_KEY],
+            runCommand: () => ({ code: 3, stdout: '', stderr: 'jq syntax error' }),
+        });
+
+        await expect(
+            loginCommand(io, async () => jsonResponse(WHOAMI_BODY)).parseAsync(['node', 'modem', 'auth', 'login', '--jq', 'invalid(']),
+        ).rejects.toMatchObject({
+            code: 'CLI_JQ_FAILED',
+            safeDetails: { jq_exit_code: 3, local_state_outcome: 'applied', credential_state: 'stored' },
+        });
+        expect(JSON.parse(storedCredentialFile(io) ?? '')).toEqual({ api_key: VALID_API_KEY });
+    });
 });
 
 describe('modem auth logout', () => {
@@ -378,5 +395,28 @@ describe('modem auth logout', () => {
             data: { removed: false, revoke_url: REVOKE_URL },
             meta: { operation_id: 'auth.logout' },
         });
+    });
+
+    it('reports the absent credential state when jq fails after logout', async () => {
+        const io = createTestCliIo({
+            env: { HOME: TEST_CLI_HOME },
+            files: { [CREDENTIAL_PATH]: '{"api_key":"modem_key"}\n' },
+            runCommand: () => ({ code: 3, stdout: '', stderr: 'jq syntax error' }),
+        });
+
+        await expect(
+            createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync([
+                'node',
+                'modem',
+                'auth',
+                'logout',
+                '--jq',
+                'invalid(',
+            ]),
+        ).rejects.toMatchObject({
+            code: 'CLI_JQ_FAILED',
+            safeDetails: { jq_exit_code: 3, local_state_outcome: 'applied', credential_state: 'absent' },
+        });
+        expect(storedCredentialFile(io)).toBeUndefined();
     });
 });

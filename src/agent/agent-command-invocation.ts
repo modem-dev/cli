@@ -1,4 +1,3 @@
-import { InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliOutputFormat } from '../output/cli-output.ts';
@@ -96,16 +95,6 @@ function isAgentJsonArray(value: readonly AgentJsonValue[] | AgentJsonObject): v
     return Array.isArray(value);
 }
 
-/** Defines an own enumerable JSON field without invoking legacy prototype setters such as `__proto__`. */
-export function defineAgentJsonOwnField(target: { [field: string]: AgentJsonValue }, field: string, value: AgentJsonValue): void {
-    Object.defineProperty(target, field, {
-        configurable: true,
-        enumerable: true,
-        value,
-        writable: true,
-    });
-}
-
 /** Every option a generated resource command can accept, across read, mutation, and pagination variants. */
 export interface AgentCommandOptions {
     readonly input?: string;
@@ -118,7 +107,7 @@ export interface AgentCommandOptions {
     readonly page?: number;
     readonly limit?: number;
     readonly all?: boolean;
-    readonly fields?: readonly string[];
+    readonly jq?: string;
     readonly includeUrl?: boolean;
     readonly org?: string;
     readonly outputFile?: string;
@@ -145,7 +134,6 @@ export function createAgentExecutionArgv(
             : recoveryInput === undefined
               ? ['--input', JSON.stringify(input)]
               : ['--input', recoveryInput.argument, '--input-sha256', recoveryInput.sha256]),
-        ...(options.fields === undefined ? [] : ['--fields', options.fields.join(',')]),
         ...(options.includeUrl ? ['--include-url'] : []),
         ...(options.org === undefined ? [] : ['--org', options.org]),
         ...(options.expectedOrgId === undefined ? [] : ['--expected-org-id', options.expectedOrgId]),
@@ -166,18 +154,4 @@ export function describeCommandNextStep(definition: AgentCommandDefinition): Cli
         action: 'inspect_command_schema',
         argv: ['modem', 'describe', definition.resource, ...(definition.action === undefined ? [] : [definition.action])],
     };
-}
-
-/** Parses and deduplicates a comma-separated field projection, preserving the caller's order. */
-export function parseFieldList(value: string, subject: string): readonly string[] {
-    const fields = [
-        ...new Set(
-            value
-                .split(',')
-                .map((field) => field.trim())
-                .filter(Boolean),
-        ),
-    ];
-    if (fields.length === 0) throw new InvalidArgumentError(`fields must contain at least one ${subject}`);
-    return fields;
 }

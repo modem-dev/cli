@@ -4,7 +4,9 @@ import { MODEM_PRODUCTION_DASHBOARD_URL } from '../auth/cli-config.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import { applyJsonFormatAlias, parseCliOutputFormat, writeCliSuccess, type CliOutputFormat } from '../output/cli-output.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat } from '../output/cli-output.ts';
+import { writeBoundedCommandPayload } from '../output/command-output.ts';
+import { addJqOutputOption } from '../output/jq-output.ts';
 
 const organizationSlugSchema = z
     .string()
@@ -22,6 +24,7 @@ type TopicResponseValue = z.input<typeof topicResponseValueSchema>;
 interface TopicDashboardCommandOptions {
     readonly org?: string;
     readonly format?: CliOutputFormat;
+    readonly jq?: string;
 }
 
 /** Parsed dashboard location used to create topic links without an API request. */
@@ -33,10 +36,10 @@ interface ResolvedTopicDashboardLocation {
 export function registerTopicDashboardCommands(topicsCommand: Command, dependencies: CliCommandDependencies): void {
     configureTopicDashboardCommand(topicsCommand.command('url').description('Print the Modem dashboard URL for a topic'))
         .argument('<topicId>', 'topicId path identifier')
-        .action((topicId: string, options: TopicDashboardCommandOptions) => {
+        .action(async (topicId: string, options: TopicDashboardCommandOptions) => {
             const location = resolveTopicDashboardLocation(options, dependencies.io);
             const dashboardUrl = createTopicDashboardUrl(topicId, location);
-            writeTopicDashboardUrlResult(topicId, dashboardUrl, location.organizationSlug, options, dependencies.io);
+            await writeTopicDashboardUrlResult(topicId, dashboardUrl, location.organizationSlug, options, dependencies.io);
         });
 }
 
@@ -105,18 +108,20 @@ export function addTopicDashboardUrl(
 
 /** Adds dashboard location options and structured output controls to topic URL commands. */
 function configureTopicDashboardCommand(command: Command): Command {
-    return command
-        .option('--org <slug>', 'organization slug, or MODEM_ORG_SLUG')
-        .option('--format <format>', 'json or pretty', parseCliOutputFormat)
-        .option('--json', 'emit a machine-readable result')
-        .hook('preAction', (actionCommand) => {
-            if (actionCommand.getOptionValue('format') === 'jsonl') {
-                throw new CliExit('Topic URL commands do not emit JSONL', 3, {
-                    code: 'CLI_JSONL_REQUIRES_RECORDS',
-                });
-            }
-            applyJsonFormatAlias(actionCommand);
-        });
+    return addJqOutputOption(
+        command
+            .option('--org <slug>', 'organization slug, or MODEM_ORG_SLUG')
+            .option('--format <format>', 'json or pretty', parseCliOutputFormat)
+            .option('--json', 'emit a machine-readable result')
+            .hook('preAction', (actionCommand) => {
+                if (actionCommand.getOptionValue('format') === 'jsonl') {
+                    throw new CliExit('Topic URL commands do not emit JSONL', 3, {
+                        code: 'CLI_JSONL_REQUIRES_RECORDS',
+                    });
+                }
+                applyJsonFormatAlias(actionCommand);
+            }),
+    );
 }
 
 /** Writes a standard topic dashboard URL result for both agents and interactive terminals. */
@@ -126,11 +131,11 @@ function writeTopicDashboardUrlResult(
     organizationSlug: string,
     options: TopicDashboardCommandOptions,
     io: CliIo,
-): void {
-    writeCliSuccess(
-        io,
-        { topic_id: topicId, organization_slug: organizationSlug, dashboard_url: dashboardUrl.toString() },
-        { operation_id: 'topics.url' },
-        options.format,
-    );
+): Promise<void> {
+    return writeBoundedCommandPayload(io, {
+        payload: { topic_id: topicId, organization_slug: organizationSlug, dashboard_url: dashboardUrl.toString() },
+        meta: { operation_id: 'topics.url' },
+        format: options.format,
+        jq: options.jq,
+    });
 }

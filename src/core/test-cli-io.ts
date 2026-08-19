@@ -13,6 +13,8 @@ export const TEST_CLI_CREDENTIAL_PATH = `${TEST_CLI_HOME}/.modem/credentials.jso
 export interface TestCliCommandCall {
     readonly command: string;
     readonly args: readonly string[];
+    readonly stdin?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Scripted child-process behaviour keyed by the command name the CLI would spawn. */
@@ -112,14 +114,21 @@ export function createTestCliIo(
             files.delete(from);
             files.set(normalizeTestPath(filePath, currentDirectory), contents);
         },
-        runCommand: async (command, args) => {
-            const call: TestCliCommandCall = {
-                command,
-                args: [...args],
-            };
+        runCommand: async (command, args, commandOptions) => {
+            let call: TestCliCommandCall = { command, args: [...args] };
+            if (commandOptions?.stdin !== undefined) call = { ...call, stdin: commandOptions.stdin };
+            if (commandOptions?.env !== undefined) call = { ...call, env: commandOptions.env };
             commands.push(call);
             // No handler behaves like a host without a default browser opener.
-            return options.runCommand?.(call) ?? { code: null, stdout: '', stderr: '' };
+            return (
+                options.runCommand?.(call) ?? {
+                    code: null,
+                    stdout: '',
+                    stderr: '',
+                    termination: 'spawn_error',
+                    errorCode: 'ENOENT',
+                }
+            );
         },
         symlinkDirectory: async (target, filePath) => {
             links.set(normalizeTestPath(filePath, currentDirectory), target);

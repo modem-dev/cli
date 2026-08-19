@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import {
-    defineAgentJsonOwnField,
     describeCommandNextStep,
     agentJsonObjectSchema,
     agentJsonValueSchema,
@@ -53,29 +52,6 @@ export function supportsDashboardUrl(definition: AgentCommandDefinition): boolea
     return DASHBOARD_URL_OPERATION_IDS.has(definition.operationId);
 }
 
-/** Validates a response field projection against the bundled output schema before any authenticated request is sent. */
-export function assertAgentResponseFields(definition: AgentCommandDefinition, fields: readonly string[] | undefined): void {
-    if (fields === undefined) return;
-    const availableFields = getAgentResponseFieldNames(definition);
-    const unknownFields = fields.filter((field) => !availableFields.includes(field));
-    if (unknownFields.length === 0) return;
-    throw new CliExit(`Unknown response field${unknownFields.length === 1 ? '' : 's'}: ${unknownFields.join(', ')}`, 3, {
-        code: 'CLI_RESPONSE_FIELD_UNKNOWN',
-        safeDetails: { available_fields: availableFields },
-        nextSteps: [describeCommandNextStep(definition)],
-    });
-}
-
-/** Returns projectable object fields, using paginated item fields rather than list envelope metadata. */
-export function getAgentResponseFieldNames(definition: AgentCommandDefinition): readonly string[] {
-    const outputSchemaResult = agentJsonObjectSchema.safeParse(definition.outputSchema);
-    if (!outputSchemaResult.success) return [];
-    if (!definition.paginated) return getSchemaPropertyNames(outputSchemaResult.data);
-    const outputPropertiesResult = agentJsonObjectSchema.safeParse(outputSchemaResult.data.properties);
-    const dataSchemaResult = agentJsonObjectSchema.safeParse(outputPropertiesResult.success ? outputPropertiesResult.data.data : undefined);
-    return getSchemaPropertyNames(dataSchemaResult.success ? dataSchemaResult.data.items : undefined);
-}
-
 /** Returns top-level JSON Schema property names, flattening `anyOf`/`oneOf` variants. */
 export function getSchemaPropertyNames(schema: AgentCommandDefinition['inputSchema']): readonly string[] {
     const schemaResult = agentJsonObjectSchema.safeParse(schema);
@@ -87,63 +63,27 @@ export function getSchemaPropertyNames(schema: AgentCommandDefinition['inputSche
     return [...new Set([...directProperties, ...variantProperties])];
 }
 
-/**
- * Projects requested fields and joins dashboard URLs onto a list response.
- *
- * Both transforms read from the untouched server items — the URL is derived from `id`, which a field
- * projection is free to have dropped — so they are applied together rather than chained.
- */
+/** Adds requested dashboard URLs to complete list response objects before shared output projection. */
 export function prepareAgentResponseItems(
     definition: AgentCommandDefinition,
     items: readonly AgentJsonValue[],
     options: AgentCommandOptions,
     io: CliIo,
 ): readonly AgentJsonValue[] {
-    const fields = options.fields;
-    const projected = fields === undefined ? items : items.map((item, index) => projectRecord(definition, item, fields, `/data/${index}`));
-    if (!supportsDashboardUrl(definition) || !options.includeUrl) return projected;
+    if (!supportsDashboardUrl(definition) || !options.includeUrl) return items;
     const location = resolveTopicDashboardLocation(options, io);
-    return projected.map((item, index) =>
-        agentJsonObjectSchema.parse(addTopicDashboardUrl(items[index], item, location, `/data/${index}`)),
-    );
+    return items.map((item, index) => agentJsonObjectSchema.parse(addTopicDashboardUrl(item, item, location, `/data/${index}`)));
 }
 
-/** Projects requested fields and joins the dashboard URL onto one non-list response. */
+/** Adds a requested dashboard URL to one complete response object before shared output projection. */
 export function prepareAgentResponseObject(
     definition: AgentCommandDefinition,
     payload: AgentJsonValue,
     options: AgentCommandOptions,
     io: CliIo,
 ): AgentJsonValue {
-    const shouldProject = definition.sideEffect === 'none' && options.fields !== undefined;
-    const projected = shouldProject ? projectRecord(definition, payload, options.fields ?? [], '/') : payload;
-    if (!supportsDashboardUrl(definition) || !options.includeUrl) return projected;
-    return agentJsonObjectSchema.parse(addTopicDashboardUrl(payload, projected, resolveTopicDashboardLocation(options, io), '/'));
-}
-
-/** Retains requested fields in caller order and reports malformed server objects as operation failures. */
-function projectRecord(
-    definition: AgentCommandDefinition,
-    value: AgentJsonValue,
-    fields: readonly string[],
-    responsePath: string,
-): AgentJsonObject {
-    const recordResult = agentJsonObjectSchema.safeParse(value);
-    if (!recordResult.success) {
-        throw new CliExit(`Response field projection expected an object for ${definition.command}`, 1, {
-            code: 'CLI_FIELD_PROJECTION_RESPONSE_INVALID',
-            safeDetails: { path: responsePath },
-            nextSteps: [describeCommandNextStep(definition)],
-        });
-    }
-    const projectedRecord: { [field: string]: AgentJsonValue } = {};
-    for (const field of fields) {
-        const fieldValue = recordResult.data[field];
-        if (Object.hasOwn(recordResult.data, field) && fieldValue !== undefined) {
-            defineAgentJsonOwnField(projectedRecord, field, fieldValue);
-        }
-    }
-    return projectedRecord;
+    if (!supportsDashboardUrl(definition) || !options.includeUrl) return payload;
+    return agentJsonObjectSchema.parse(addTopicDashboardUrl(payload, payload, resolveTopicDashboardLocation(options, io), '/'));
 }
 
 /** Reports bounded get-history truncation as metadata without prescribing a successful next action. */

@@ -2,10 +2,10 @@ import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit } from '../core/cli-errors.ts';
+import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
 import type { CliPathState } from '../core/cli-io.ts';
-import { writeCliSuccess } from '../output/cli-output.ts';
-import { isProcessBackedCliIo } from '../output/command-output.ts';
+import { isProcessBackedCliIo, writeBoundedCommandPayload } from '../output/command-output.ts';
+import { addJqOutputOption } from '../output/jq-output.ts';
 import { MODEM_CLI_SKILL_PATH } from '../package-assets.ts';
 import { assertNoSymlinkOrJunctionAncestors, pathsResolveToSameRealIdentity } from '../safety/fs-containment.ts';
 
@@ -24,12 +24,14 @@ const DEFAULT_SKILL_HOST: SkillHost = 'agents';
 
 interface SkillStatusOptions {
     readonly json?: boolean;
+    readonly jq?: string;
 }
 
 interface SkillInstallOptions {
     readonly scope: SkillInstallScope;
     readonly host: SkillHost;
     readonly link: boolean;
+    readonly jq?: string;
 }
 
 /** Registers canonical skill path, installation status, and safe symlink installation commands. */
@@ -44,28 +46,30 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
             dependencies.io.writeStdout(`${MODEM_CLI_SKILL_PATH}\n`);
         });
 
-    skill
-        .command('status')
-        .description('Report project and user skill installation state')
-        .option('--json', 'emit compact machine-readable output')
-        .action(async (options: SkillStatusOptions) => {
-            writeCliSuccess(
-                dependencies.io,
-                await createSkillStatusReport(dependencies),
-                { operation_id: 'skill.status' },
-                options.json ? 'json' : undefined,
-            );
+    addJqOutputOption(
+        skill
+            .command('status')
+            .description('Report project and user skill installation state')
+            .option('--json', 'emit compact machine-readable output'),
+    ).action(async (options: SkillStatusOptions) => {
+        await writeBoundedCommandPayload(dependencies.io, {
+            payload: await createSkillStatusReport(dependencies),
+            meta: { operation_id: 'skill.status' },
+            format: options.json ? 'json' : undefined,
+            jq: options.jq,
         });
+    });
 
-    skill
-        .command('install')
-        .description('Link the bundled skill into a standard agent skill directory')
-        .requiredOption('--scope <scope>', 'project or user', parseSkillScope)
-        .option('--host <host>', 'agents, claude, codex, cursor, or gemini', parseSkillHost, DEFAULT_SKILL_HOST)
-        .requiredOption('--link', 'install a link so CLI upgrades update the skill; stale links require manual removal')
-        .action(async (options: SkillInstallOptions) => {
-            await installBundledSkill(options, dependencies);
-        });
+    addJqOutputOption(
+        skill
+            .command('install')
+            .description('Link the bundled skill into a standard agent skill directory')
+            .requiredOption('--scope <scope>', 'project or user', parseSkillScope)
+            .option('--host <host>', 'agents, claude, codex, cursor, or gemini', parseSkillHost, DEFAULT_SKILL_HOST)
+            .requiredOption('--link', 'install a link so CLI upgrades update the skill; stale links require manual removal'),
+    ).action(async (options: SkillInstallOptions) => {
+        await installBundledSkill(options, dependencies);
+    });
 }
 
 /** Returns the canonical skill location and every host's state; `installations` repeats the default host under a stable name. */
@@ -149,7 +153,20 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         path: installPath,
         canonical_path: MODEM_CLI_SKILL_PATH,
     };
-    writeCliSuccess(dependencies.io, payload, { operation_id: 'skill.install' });
+    try {
+        await writeBoundedCommandPayload(dependencies.io, {
+            payload,
+            meta: { operation_id: 'skill.install' },
+            jq: options.jq,
+        });
+    } catch (cause) {
+        if (!payload.installed) throw cause;
+        throw createAppliedLocalStateOutputFailure(cause, {
+            local_state_outcome: 'applied',
+            skill_state: 'linked',
+            path: installPath,
+        });
+    }
 }
 
 /** Inspects one host's scope target without following unrelated symlinks. */

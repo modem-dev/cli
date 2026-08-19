@@ -47,6 +47,89 @@ it('uses pretty-printed bytes when deciding whether to externalize an interactiv
     await expect(externalizeCliFailureEnvelope(compactIo, envelope, 'json')).resolves.toBeUndefined();
 });
 
+it('applies jq before spilling and hashes the exact transformed bytes', async () => {
+    const transformed = '{"id":"topic-1"}\n{"id":"topic-2"}\n';
+    const io = createTestCliIo({
+        env: { MODEM_OUTPUT_BUDGET_BYTES: '1' },
+        runCommand: () => ({ code: 0, stdout: transformed, stderr: '' }),
+    });
+
+    await writeBoundedCommandPayload(io, {
+        payload: [{ id: 'topic-1' }, { id: 'topic-2' }],
+        meta: { operation_id: 'topics.list' },
+        jq: '.data[]',
+    });
+
+    const receiptEnvelope = successArtifactEnvelopeSchema.parse(JSON.parse(io.stdout.join('')));
+    const receipt = receiptEnvelope.data.artifact;
+    expect(io.files.get(receipt.path)).toBe(transformed);
+    expect(receipt).toMatchObject({
+        byte_count: Buffer.byteLength(transformed),
+        sha256: createHash('sha256').update(transformed).digest('hex'),
+    });
+    expect(io.commands[0]?.stdin).toContain('"protocol_version":"1"');
+});
+
+it('writes exact jq stdout to an explicit output file without projecting its receipt', async () => {
+    const transformed = '"topic-1"\n"topic-2"\n';
+    const io = createTestCliIo({
+        runCommand: () => ({ code: 0, stdout: transformed, stderr: '' }),
+    });
+
+    await writeBoundedCommandPayload(io, {
+        payload: [{ id: 'topic-1' }, { id: 'topic-2' }],
+        jq: '.data[].id',
+        outputFile: 'ids.json',
+    });
+
+    expect(io.files.get('/workspace/ids.json')).toBe(transformed);
+    expect(JSON.parse(io.stdout.join(''))).toMatchObject({
+        protocol_version: '1',
+        ok: true,
+        data: {
+            artifact: {
+                path: '/workspace/ids.json',
+                automatic: false,
+                byte_count: Buffer.byteLength(transformed),
+                sha256: createHash('sha256').update(transformed).digest('hex'),
+            },
+        },
+    });
+    expect(io.commands).toHaveLength(1);
+});
+
+it('preserves exact inline jq bytes including multiple values and empty output', async () => {
+    const outputs = ['1\n2\n', ''];
+    const io = createTestCliIo({
+        runCommand: () => ({ code: 0, stdout: outputs.shift() ?? '', stderr: '' }),
+    });
+
+    await writeBoundedCommandPayload(io, { payload: [1, 2], jq: '.data[]' });
+    await writeBoundedCommandPayload(io, { payload: [], jq: '.data[]' });
+
+    expect(io.stdout.join('')).toBe('1\n2\n');
+});
+
+it('rejects over-budget jq expansion when a command cannot create another artifact', async () => {
+    const io = createTestCliIo({
+        env: { MODEM_OUTPUT_BUDGET_BYTES: '4' },
+        runCommand: () => ({ code: 0, stdout: '12345', stderr: '' }),
+    });
+
+    await expect(
+        writeBoundedCommandPayload(io, {
+            payload: { id: 'topic-1' },
+            jq: '.data',
+            allowAutomaticArtifact: false,
+        }),
+    ).rejects.toMatchObject({
+        code: 'CLI_JQ_OUTPUT_BUDGET_EXCEEDED',
+        safeDetails: { byte_count: 5, output_budget_bytes: 4 },
+    });
+    expect(io.stdout).toEqual([]);
+    expect(io.files.size).toBe(0);
+});
+
 describe.each([
     { label: 'interactive stdout', stdoutIsTTY: true },
     { label: 'piped stdout', stdoutIsTTY: false },

@@ -108,8 +108,12 @@ describe('topic dashboard commands', () => {
         ).rejects.toMatchObject({ code: 'CLI_ORG_SLUG_INVALID', exitCode: 3 } satisfies Partial<CliExit>);
     });
 
-    it('adds production dashboard URLs to projected topic list rows', async () => {
-        const io = createAuthenticatedTestCliIo({ env: { MODEM_ORG_SLUG: 'acme' } });
+    it('adds production dashboard URLs before jq projects topic list rows', async () => {
+        const transformed = `{"title":"Billing issue","dashboard_url":"https://app.modem.dev/acme/topics/${TOPIC_ID}"}\n`;
+        const io = createAuthenticatedTestCliIo({
+            env: { MODEM_ORG_SLUG: 'acme' },
+            runCommand: () => ({ code: 0, stdout: transformed, stderr: '' }),
+        });
         const command = createTopicDashboardTestCommand(io, {
             fetchImplementation: async () =>
                 Response.json({
@@ -120,23 +124,10 @@ describe('topic dashboard commands', () => {
                 }),
         });
 
-        await command.parseAsync(['node', 'modem', 'topics', 'list', '--include-url', '--fields', 'title', '--format', 'json']);
+        await command.parseAsync(['node', 'modem', 'topics', 'list', '--include-url', '--jq', '.data[] | {title, dashboard_url}']);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({
-            protocol_version: '1',
-            ok: true,
-            data: [
-                {
-                    title: 'Billing issue',
-                    dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
-                },
-            ],
-            meta: {
-                operation_id: 'topics.list',
-                status: 200,
-                pagination: { total_count: 1, page: 1, limit: 10, pages_fetched: 1, complete: true },
-            },
-        });
+        expect(io.stdout.join('')).toBe(transformed);
+        expect(io.commands[0]?.stdin).toContain(`https://app.modem.dev/acme/topics/${TOPIC_ID}`);
         expect(io.stderr).toEqual([]);
     });
 
@@ -171,8 +162,11 @@ describe('topic dashboard commands', () => {
         ]);
     });
 
-    it('adds a production dashboard URL to a projected topic GET response', async () => {
-        const io = createAuthenticatedTestCliIo();
+    it('adds a production dashboard URL before jq projects a topic GET response', async () => {
+        const transformed = `{"title":"Billing issue","dashboard_url":"https://app.modem.dev/acme/topics/${TOPIC_ID}"}\n`;
+        const io = createAuthenticatedTestCliIo({
+            runCommand: () => ({ code: 0, stdout: transformed, stderr: '' }),
+        });
         const command = createTopicDashboardTestCommand(io, {
             fetchImplementation: async () => Response.json({ id: TOPIC_ID, title: 'Billing issue' }),
         });
@@ -186,20 +180,12 @@ describe('topic dashboard commands', () => {
             '--include-url',
             '--org',
             'acme',
-            '--fields',
-            'title',
-            '--json',
+            '--jq',
+            '.data | {title, dashboard_url}',
         ]);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({
-            protocol_version: '1',
-            ok: true,
-            data: {
-                title: 'Billing issue',
-                dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
-            },
-            meta: { operation_id: 'topics.get', status: 200 },
-        });
+        expect(io.stdout.join('')).toBe(transformed);
+        expect(io.commands[0]?.stdin).toContain(`https://app.modem.dev/acme/topics/${TOPIC_ID}`);
         expect(io.stderr).toEqual([]);
     });
 

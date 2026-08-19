@@ -116,6 +116,32 @@ describe('modem bin', () => {
 
         expect(result.exitCode).toBe(0);
         expect(result.stdout).toContain('Usage: modem topics list');
+        expect(result.stdout).toContain('--jq <expression>');
+        expect(result.stdout).not.toContain('--fields');
+        expect(result.stderr).toBe('');
+    });
+
+    it.each([
+        ['commands', 'list', '--help'],
+        ['describe', '--help'],
+        ['auth', 'logout', '--help'],
+        ['skill', 'status', '--help'],
+        ['artifact', 'read', '--help'],
+        ['topics', 'url', '--help'],
+    ])('advertises jq on standard success output: modem %s', async (...argv) => {
+        const result = await runModemBin(argv);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('--jq <expression>');
+        expect(result.stdout).not.toContain('--fields');
+        expect(result.stderr).toBe('');
+    });
+
+    it('keeps jq off native raw API output', async () => {
+        const result = await runModemBin(['api', '--help']);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).not.toContain('--jq');
         expect(result.stderr).toBe('');
     });
 
@@ -123,7 +149,7 @@ describe('modem bin', () => {
         const result = await runModemBin(['commands', '--help']);
 
         expect(result.exitCode).toBe(0);
-        expect(result.stdout).toContain('list [resource]');
+        expect(result.stdout).toContain('list [options] [resource]');
         expect(result.stderr).toBe('');
     });
 

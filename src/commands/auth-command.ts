@@ -3,10 +3,12 @@ import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, RedactedCredential } from '../auth/cli-config.ts';
 import { deleteStoredCredential, resolveCredentialFilePath, writeStoredCredential } from '../auth/credential-store.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, createAppliedLocalStateOutputFailure, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { classifyApiResponse, sendApiRequest } from '../http/http-transport.ts';
-import { applyJsonFormatAlias, parseCliOutputFormat, writeCliSuccess, type CliOutputFormat } from '../output/cli-output.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat } from '../output/cli-output.ts';
+import { writeBoundedCommandPayload } from '../output/command-output.ts';
+import { addJqOutputOption } from '../output/jq-output.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
 
 /** A browser handler that has not returned this quickly is wedged; the printed URL covers the user. */
@@ -26,10 +28,12 @@ const whoamiResponseSchema = z.object({
 interface AuthLoginOptions {
     readonly open: boolean;
     readonly format?: CliOutputFormat;
+    readonly jq?: string;
 }
 
 interface AuthLogoutOptions {
     readonly format?: CliOutputFormat;
+    readonly jq?: string;
 }
 
 /** Registers interactive file-backed login and local-only logout commands. */
@@ -37,26 +41,28 @@ export function registerAuthCommands(program: Command, dependencies: CliCommandD
     const authCommand = program.command('auth').description('Manage the stored Modem credential');
     authCommand.action(() => authCommand.outputHelp());
 
-    authCommand
-        .command('login')
-        .description('Create an API key in the dashboard, then verify and store it')
-        .option('--no-open', 'print the login URL instead of opening a browser')
-        .option('--format <format>', 'json or pretty', parseCliOutputFormat)
-        .option('--json', 'alias for --format json')
-        .hook('preAction', applyAuthOutputFormat)
-        .action(async (options: AuthLoginOptions) => {
-            await executeAuthLogin(options, dependencies);
-        });
+    addJqOutputOption(
+        authCommand
+            .command('login')
+            .description('Create an API key in the dashboard, then verify and store it')
+            .option('--no-open', 'print the login URL instead of opening a browser')
+            .option('--format <format>', 'json or pretty', parseCliOutputFormat)
+            .option('--json', 'alias for --format json')
+            .hook('preAction', applyAuthOutputFormat),
+    ).action(async (options: AuthLoginOptions) => {
+        await executeAuthLogin(options, dependencies);
+    });
 
-    authCommand
-        .command('logout')
-        .description('Delete the locally stored Modem credential')
-        .option('--format <format>', 'json or pretty', parseCliOutputFormat)
-        .option('--json', 'alias for --format json')
-        .hook('preAction', applyAuthOutputFormat)
-        .action(async (options: AuthLogoutOptions) => {
-            await executeAuthLogout(options, dependencies);
-        });
+    addJqOutputOption(
+        authCommand
+            .command('logout')
+            .description('Delete the locally stored Modem credential')
+            .option('--format <format>', 'json or pretty', parseCliOutputFormat)
+            .option('--json', 'alias for --format json')
+            .hook('preAction', applyAuthOutputFormat),
+    ).action(async (options: AuthLogoutOptions) => {
+        await executeAuthLogout(options, dependencies);
+    });
 }
 
 /** Applies auth output aliases and rejects the record-stream format these commands cannot emit. */
@@ -91,11 +97,19 @@ async function executeAuthLogin(options: AuthLoginOptions, dependencies: CliComm
 
     const identity = await verifyPastedCredential(apiKey, retryLoginStep, dependencies);
     await writeStoredCredential(io, apiKey);
-    writeLoginResult(io, {
-        credentialPath,
-        identity,
-        format: options.format,
-    });
+    try {
+        await writeLoginResult(io, {
+            credentialPath,
+            identity,
+            format: options.format,
+            jq: options.jq,
+        });
+    } catch (cause) {
+        throw createAppliedLocalStateOutputFailure(cause, {
+            local_state_outcome: 'applied',
+            credential_state: 'stored',
+        });
+    }
 }
 
 /** Opens the fixed production login page unless `--no-open` asks for a printable URL only. */
@@ -166,21 +180,34 @@ function writeLoginResult(
         credentialPath: string;
         identity: z.infer<typeof whoamiResponseSchema>;
         format?: CliOutputFormat;
+        jq?: string;
     },
-): void {
-    writeCliSuccess(
-        io,
-        { organization: result.identity.organization, credential_path: result.credentialPath },
-        { operation_id: 'auth.login' },
-        result.format,
-    );
+): Promise<void> {
+    return writeBoundedCommandPayload(io, {
+        payload: { organization: result.identity.organization, credential_path: result.credentialPath },
+        meta: { operation_id: 'auth.login' },
+        format: result.format,
+        jq: result.jq,
+    });
 }
 
 /** Deletes only the local credential file and always points revocation at the production dashboard. */
 async function executeAuthLogout(options: AuthLogoutOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
     const removed = await deleteStoredCredential(io);
-    writeCliSuccess(io, { removed, revoke_url: API_KEYS_REVOKE_URL }, { operation_id: 'auth.logout' }, options.format);
+    try {
+        await writeBoundedCommandPayload(io, {
+            payload: { removed, revoke_url: API_KEYS_REVOKE_URL },
+            meta: { operation_id: 'auth.logout' },
+            format: options.format,
+            jq: options.jq,
+        });
+    } catch (cause) {
+        throw createAppliedLocalStateOutputFailure(cause, {
+            local_state_outcome: 'applied',
+            credential_state: 'absent',
+        });
+    }
 }
 
 /** Opens a URL with the platform's default handler. Returns false when no handler is available. */

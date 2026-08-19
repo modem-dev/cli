@@ -55,6 +55,15 @@ modem topics list --input '{"search":"billing","priorities":["high"]}'
 modem topics update <topic-id> --input '{"priority":"high"}'
 ```
 
+Use the system `jq` executable to transform a successful envelope directly:
+
+```bash
+modem topics list --jq '.data[] | {id, title}'
+modem describe topics list --jq '.data.input_schema'
+```
+
+`--jq` is an explicit escape from the standard success envelope. Command failures keep the normal failure envelope unchanged. jq syntax or runtime failures return `CLI_JQ_FAILED`; a missing executable returns `CLI_JQ_NOT_FOUND`. jq cannot be combined with JSONL. Mutation dry runs remain inline previews and ignore `--output-file`, including when jq is used.
+
 Request input from stdin or `@file` is capped at 16 MiB. File input must name a regular file; links, directories, pipes, devices, and sockets are refused.
 
 Send a lower-level authenticated request when a generated command is not suitable:
@@ -69,7 +78,7 @@ Successful commands keep status, request ID, pagination, retry, and warning fact
 
 For incremental list processing, `--format jsonl` streams every page as one compact resource record per line. It cannot be combined with `--all`, `--page`, or a `page` field in `--input`; use `--limit` only to tune the request page size. If a later page fails, prior records remain on stdout, structured failure JSON is written to stderr, and the process exits nonzero. Always check the exit code before treating a JSONL stream as complete. JSONL never spills automatically; an explicit `--output-file` is written atomically and returns a normal JSON artifact receipt.
 
-Responses are capped at 16 MiB in memory and all-pages JSON or JSONL at 64 MiB across pages, with 30-second header/body-idle deadlines and a five-minute total body deadline. Numeric `Retry-After` metadata is retained, but executable `sleep` guidance is emitted only for delays of at most five minutes. Use `--output-file <new-path>` for raw `GET`/`HEAD` exports up to 1 GiB; the CLI streams the response to a reserved mode-`0600` file and returns a digest receipt. Run `modem --help` for the complete command list.
+Responses are capped at 16 MiB in memory and all-pages JSON or JSONL at 64 MiB across pages, with 30-second header/body-idle deadlines and a five-minute total body deadline. Numeric `Retry-After` metadata is retained, but executable `sleep` guidance is emitted only for delays of at most five minutes. jq runs before output spilling, so an explicit output file or automatic artifact contains the exact transformed bytes. Use `--output-file <new-path>` for raw `GET`/`HEAD` exports up to 1 GiB; the CLI streams the response to a reserved mode-`0600` file and returns a digest receipt. Run `modem --help` for the complete command list.
 
 ## Install the bundled agent skill
 

@@ -132,7 +132,7 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             throw error;
         });
     }
-    return {
+    const processIo: CliIo = {
         env: process.env,
         stdoutIsTTY: Boolean(process.stdout.isTTY),
         stderrIsTTY: Boolean(process.stderr.isTTY),
@@ -166,7 +166,7 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
         },
         removeDirectoryLink: (path) => removeDirectoryLink(path),
         renameFile: (temporaryPath, path) => rename(temporaryPath, path),
-        runCommand: (command, args, options) => runChildProcess(command, args, options),
+        runCommand: (command, args, options) => runChildProcess(command, args, processIo.env, options),
         symlinkDirectory: async (target, path) => {
             await symlink(target, path, directoryLinkType(process.platform));
         },
@@ -178,6 +178,7 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
         writeStdoutBytes: (bytes) => process.stdout.write(bytes),
         writeStderr: (text) => process.stderr.write(text),
     };
+    return processIo;
 }
 
 /** Preserves the legacy unbounded stdin behavior for callers that do not opt into a byte limit. */
@@ -219,32 +220,67 @@ async function removeDirectoryLink(path: string): Promise<void> {
     }
 }
 
-/** Runs a browser opener without a shell, bounding hangs and treating launch failures as `code: null`. */
-function runChildProcess(command: string, args: readonly string[], options?: CliRunCommandOptions): Promise<CliCommandResult> {
+/** Runs one child without a shell, bounding hangs and captured output. */
+function runChildProcess(
+    command: string,
+    args: readonly string[],
+    environment: CliIo['env'],
+    options?: CliRunCommandOptions,
+): Promise<CliCommandResult> {
     return new Promise((resolve) => {
-        const child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(command, [...args], {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: { ...(options?.env ?? environment) },
+        });
         let stdout = '';
         let stderr = '';
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        let settled = false;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        const settle = (result: CliCommandResult) => {
+            if (settled) return;
+            settled = true;
+            if (timeout !== undefined) clearTimeout(timeout);
+            resolve(result);
+        };
         child.stdout.setEncoding('utf8');
         child.stderr.setEncoding('utf8');
         child.stdout.on('data', (chunk: string) => {
+            stdoutBytes += Buffer.byteLength(chunk);
+            if (options?.maximumOutputBytes !== undefined && stdoutBytes > options.maximumOutputBytes) {
+                child.kill('SIGKILL');
+                settle({ code: null, stdout: '', stderr: '', termination: 'output_limit' });
+                return;
+            }
             stdout += chunk;
         });
         child.stderr.on('data', (chunk: string) => {
+            stderrBytes += Buffer.byteLength(chunk);
+            if (options?.maximumOutputBytes !== undefined && stderrBytes > options.maximumOutputBytes) {
+                child.kill('SIGKILL');
+                settle({ code: null, stdout: '', stderr: '', termination: 'output_limit' });
+                return;
+            }
             stderr += chunk;
         });
-        const timeout =
+        child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+            if (error.code !== 'EPIPE') {
+                child.kill('SIGKILL');
+                settle({ code: null, stdout: '', stderr: '', termination: 'spawn_error', errorCode: error.code });
+            }
+        });
+        child.stdin.end(options?.stdin);
+        timeout =
             options?.timeoutMs === undefined
                 ? undefined
                 : setTimeout(() => {
                       child.kill('SIGKILL');
-                      resolve({ code: null, stdout, stderr });
+                      settle({ code: null, stdout: '', stderr: '', termination: 'timeout' });
                   }, options.timeoutMs);
-        const settle = (result: CliCommandResult) => {
-            if (timeout !== undefined) clearTimeout(timeout);
-            resolve(result);
-        };
-        child.on('error', () => settle({ code: null, stdout, stderr }));
+        child.on('error', (error: NodeJS.ErrnoException) =>
+            settle({ code: null, stdout, stderr, termination: 'spawn_error', errorCode: error.code }),
+        );
         child.on('close', (code) => settle({ code, stdout, stderr }));
     });
 }
