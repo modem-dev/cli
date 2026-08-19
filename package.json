@@ -18,7 +18,7 @@
         "url": "git+https://github.com/modem-dev/cli.git"
     },
     "bin": {
-        "modem": "./dist/modem.js"
+        "modem": "dist/modem.js"
     },
     "files": [
         "dist",

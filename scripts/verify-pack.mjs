@@ -4,7 +4,7 @@
  *
  * This is a release-time check rather than a unit test: it shells out to `pnpm pack`, which runs the
  * full `prepack` and takes the pnpm store lock, so it stays separate from the test suite. Run it
- * before `pnpm run release`; the two things it catches are a published manifest pnpm cannot resolve,
+ * before `pnpm run release`; the things it catches are npm manifest normalization, a published manifest pnpm cannot resolve,
  * and a `files` list that omits an artifact the
  * CLI needs at runtime. It installs the tarball in a separate consumer project instead of borrowing
  * this checkout's node_modules, so missing production dependencies cannot be masked.
@@ -26,18 +26,19 @@ function check(condition, message) {
 }
 
 try {
-    // Resolve the repository's pinned package manager even when an unrelated global pnpm appears
-    // first on PATH. Node 24 ships Corepack, and package.json supplies the exact pnpm version.
-    const tarball = execFileSync('corepack', ['pnpm', 'pack', '--pack-destination', workspace], {
+    // Pack with npm because npm publish normalizes the registry manifest differently from pnpm.
+    const packedFilename = execFileSync('npm', ['pack', '--pack-destination', workspace], {
         cwd: packageRoot,
         encoding: 'utf8',
     })
         .trim()
         .split('\n')
         .at(-1);
+    const tarball = path.resolve(workspace, String(packedFilename));
     execFileSync('tar', ['xzf', String(tarball)], { cwd: workspace });
     const packedPackageDirectory = path.join(workspace, 'package');
     const manifest = JSON.parse(readFileSync(path.join(packedPackageDirectory, 'package.json'), 'utf8'));
+    check(manifest.bin?.modem === 'dist/modem.js', 'npm stripped or rewrote the modem executable from the packed manifest');
 
     // Concrete registry specifiers keep both npm and pnpm publish paths installable. Catch any
     // workspace-only dependency protocol before it reaches a release.

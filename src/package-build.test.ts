@@ -60,7 +60,7 @@ describe('publishable package', () => {
         // `files`, or the CLI exits CLI_CATALOG_UNAVAILABLE before it can do anything.
         expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'openapi', 'skills']));
 
-        // The end-to-end pack/install check runs `pnpm pack`, then installs the generated tarball in
+        // The end-to-end pack/install check runs `npm pack`, then installs the generated tarball in
         // an otherwise empty production-only consumer project. It stays separate from the test runner
         // because packing runs the full prepack and the production install uses pnpm's shared store.
         expect(existsSync(path.join(packageRoot, 'scripts/verify-pack.mjs'))).toBe(true);
