@@ -297,7 +297,7 @@ describe('modem bin', () => {
             ).rejects.toMatchObject({ code: 'CLI_OUTPUT_SYMLINK_REJECTED' });
             expect((await lstat(symlinkPath)).isSymbolicLink()).toBe(true);
             expect(fetchCalls).toBe(1);
-            expect(stderr.join('')).toBe('Status: 200\n');
+            expect(stderr).toEqual([]);
         } finally {
             if (originalHome === undefined) delete process.env.HOME;
             else process.env.HOME = originalHome;

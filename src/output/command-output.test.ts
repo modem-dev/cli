@@ -100,7 +100,7 @@ describe.each([
 
         await reservation.write(new TextEncoder().encode('first'));
         await reservation.write(new TextEncoder().encode('-second'));
-        await reservation.complete(successfulResponse());
+        await reservation.complete();
 
         expect(io.files.get(expectedPath)).toBe('first-second');
         expectRawReceiptPathRendering(io.stdout.join(''), expectedPath, stdoutIsTTY);
@@ -108,7 +108,7 @@ describe.each([
             format: 'raw',
             next_steps: [{ argv: expect.arrayContaining(['--artifact-format', 'raw']) }],
         });
-        expect(io.stderr.join('')).toBe('Status: 200  Request-Id: req_output_receipt\n');
+        expect(io.stderr).toEqual([]);
     });
 });
 

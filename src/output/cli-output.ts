@@ -1,6 +1,5 @@
 import { spawn } from 'node:child_process';
 import { chmod, constants, lstat, mkdir, open, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
-import { styleText } from 'node:util';
 import { InvalidArgumentError, type Command, type OutputConfiguration } from 'commander';
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
@@ -345,7 +344,7 @@ async function chmodDirectoryDescriptor(directoryPath: string, mode: number): Pr
     }
 }
 
-/** Writes a successful response body to stdout and response metadata to stderr. */
+/** Writes a successful native response body to stdout without informational stderr. */
 export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse, format: CliOutputFormat | undefined): void {
     const pretty = format === 'pretty' || (format === undefined && io.stdoutIsTTY);
     let body = response.rawText;
@@ -358,9 +357,6 @@ export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse,
         const renderedBody = io.stdoutIsTTY ? renderTerminalSafeText(body, { preserveLineFeeds: true }) : body;
         io.writeStdout(`${renderedBody.replace(/(?:\r?\n)+$/u, '')}\n`);
     }
-
-    const metadata = collectResponseMetadata(response.status, response.headers);
-    if (metadata) io.writeStderr(`${decorateMetadata(io, metadata)}\n`);
 }
 
 /** Writes native response bytes to a pipe, while making terminal control sequences inert for a TTY. */
@@ -437,31 +433,4 @@ export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFor
     const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
     const serialized = JSON.stringify(payload, undefined, effectiveFormat === 'pretty' ? 2 : undefined);
     io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
-}
-
-/** Collects safe status and request-correlation metadata for stderr. */
-function collectResponseMetadata(status: number, headers: Headers): string {
-    return formatResponseMetadata(
-        status,
-        headers.get('request-id') ?? headers.get('x-request-id') ?? undefined,
-        headers.get('retry-after') ?? undefined,
-    );
-}
-
-/** Formats status and request-correlation metadata for stderr. */
-function formatResponseMetadata(status: number, requestId?: string, retryAfter?: string): string {
-    const fields = [`Status: ${status}`];
-    if (requestId) fields.push(`Request-Id: ${renderTerminalSafeText(requestId)}`);
-    if (retryAfter) fields.push(`Retry-After: ${renderTerminalSafeText(retryAfter)}`);
-    return fields.join('  ');
-}
-
-/** Enables decoration only for an interactive stderr without NO_COLOR. */
-function colorsEnabled(io: CliIo): boolean {
-    return io.stderrIsTTY && io.env.NO_COLOR === undefined;
-}
-
-/** Applies informational stderr color without changing the underlying text. */
-function decorateMetadata(io: CliIo, text: string): string {
-    return colorsEnabled(io) ? styleText('cyan', text, { validateStream: false }) : text;
 }

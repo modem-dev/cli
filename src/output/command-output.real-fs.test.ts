@@ -80,7 +80,7 @@ describe('real filesystem command output containment', () => {
             try {
                 await completed.write(firstChunk);
                 await completed.write(secondChunk);
-                await completed.complete({ status: 200, headers: new Headers(), rawText: '', parsedBody: undefined });
+                await completed.complete();
             } finally {
                 writeSpy.mockRestore();
                 await completed.abort();

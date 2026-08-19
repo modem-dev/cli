@@ -60,14 +60,14 @@ describe('CLI output', () => {
         expect(io.stderr).toEqual([]);
     });
 
-    it('pretty prints JSON for a stdout TTY and keeps metadata on stderr', () => {
+    it('pretty prints JSON for a stdout TTY without informational stderr', () => {
         const io = createTestCliIo({ stdoutIsTTY: true });
         writeSuccessfulCliResponse(io, response, undefined);
         expect(io.stdout.join('')).toBe('{\n  "ok": true\n}\n');
-        expect(io.stderr.join('')).toContain('Status: 200  Request-Id: req_1');
+        expect(io.stderr).toEqual([]);
     });
 
-    it('makes terminal response bodies and metadata inert while preserving piped bytes', () => {
+    it('makes terminal response bodies inert while preserving piped bytes', () => {
         const hostileResponse = {
             status: 200,
             headers: new Headers({ 'Request-Id': 'req\u001B]8;;https://evil.test\u0007link' }),
@@ -77,7 +77,7 @@ describe('CLI output', () => {
         const terminalIo = createTestCliIo({ stdoutIsTTY: true });
         writeSuccessfulCliResponse(terminalIo, hostileResponse, undefined);
         expect(terminalIo.stdout.join('')).toBe('before\\u001b[2Jafter\\u000dreplace\n');
-        expect(terminalIo.stderr.join('')).toContain('req\\u001b]8;;https://evil.test\\u0007link');
+        expect(terminalIo.stderr).toEqual([]);
         expect(`${terminalIo.stdout.join('')}${terminalIo.stderr.join('')}`).not.toContain('\u001B');
 
         const pipedIo = createTestCliIo();
@@ -291,16 +291,6 @@ describe('CLI output', () => {
         };
         expect(io.stdout.join('')).toBe(`${JSON.stringify(expectedPayload, undefined, 2)}\n`);
         expect(io.stderr).toEqual([]);
-    });
-
-    it('decorates stderr metadata only when stderr is a TTY and color is enabled', () => {
-        const ttyIo = createTestCliIo({ stderrIsTTY: true });
-        writeSuccessfulCliResponse(ttyIo, response, 'json');
-        expect(ttyIo.stderr.join('')).toContain('\u001B[');
-
-        const pipedIo = createTestCliIo();
-        writeSuccessfulCliResponse(pipedIo, response, 'json');
-        expect(pipedIo.stderr.join('')).not.toContain('\u001B[');
     });
 
     it('makes hostile Commander diagnostics inert only on an interactive terminal', () => {

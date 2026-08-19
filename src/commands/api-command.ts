@@ -310,7 +310,7 @@ Examples:
             }
             try {
                 if (streamedOutput !== undefined) {
-                    await streamedOutput.complete(response);
+                    await streamedOutput.complete();
                 } else {
                     await writeBoundedCommandPayload(dependencies.io, {
                         payload: response.parsedBody,

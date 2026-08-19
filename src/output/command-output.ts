@@ -12,7 +12,6 @@ import {
     createCliResponseMeta,
     createCliSuccessEnvelope,
     writeCliSuccess,
-    writeSuccessfulCliResponse,
     type CliSuccessMeta,
     type CliFailureEnvelope,
     type CliOutputFormat,
@@ -122,7 +121,7 @@ export function createArtifactReadNextStep(receipt: Pick<CliOutputReceipt, 'form
 export interface RawCommandOutputReservation {
     readonly path: string;
     write(chunk: Uint8Array): Promise<void>;
-    complete(response: CliHttpResponse): Promise<void>;
+    complete(): Promise<void>;
     abort(): Promise<void>;
 }
 
@@ -185,13 +184,13 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
                 sha256.update(chunk);
                 byteCount += chunk.byteLength;
             },
-            complete: async (response) => {
+            complete: async () => {
                 try {
                     await io.writeFile(outputPath, Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8'), {
                         mode: 0o600,
                     });
                     completed = true;
-                    writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'), response);
+                    writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'));
                 } catch (cause) {
                     if (!completed) await io.removeFile(outputPath).catch(() => undefined);
                     throw new CliExit(`CLI raw output file could not be completed: ${outputPath}`, 1, {
@@ -230,12 +229,12 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
                 });
             }
         },
-        complete: async (response) => {
+        complete: async () => {
             try {
                 await fileHandle.sync();
                 await fileHandle.close();
                 completed = true;
-                writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'), response);
+                writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'));
             } catch (cause) {
                 await fileHandle.close().catch(() => undefined);
                 if (!completed) await unlink(outputPath).catch(() => undefined);
@@ -254,7 +253,7 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
 }
 
 /** Writes the stdout receipt for one exact streamed raw response. */
-function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number, sha256: string, response: CliHttpResponse): void {
+function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number, sha256: string): void {
     const receipt: CliOutputReceipt = {
         path: outputPath,
         format: 'raw',
@@ -284,7 +283,6 @@ function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number,
         ],
     };
     writeCliOutputReceipt(io, receipt);
-    writeResponseMetadata(io, response);
 }
 
 /** Writes one payload inline, to an explicit file, or to a deterministic cache artifact when it exceeds budget. */
@@ -339,7 +337,6 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
                 complete: options.pagination?.complete,
                 next_steps: [createArtifactReadNextStep({ path: outputPath, sha256, format: extension }), ...(options.nextSteps ?? [])],
             });
-            writeResponseMetadata(io, options.response);
             return;
         }
         const receiptMeta: CliSuccessMeta = { ...responseMeta };
@@ -351,7 +348,6 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
     // Files and receipts stay byte-exact; only direct human-terminal rendering escapes controls.
     const inlineContents = io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized;
     if (inlineContents) io.writeStdout(inlineContents.endsWith('\n') ? inlineContents : `${inlineContents}\n`);
-    if (options.native === true) writeResponseMetadata(io, options.response);
 }
 
 /** Writes a receipt byte-faithfully for pipes and with terminal controls escaped for interactive stdout. */
@@ -507,18 +503,4 @@ function parseOutputBudget(rawValue: string | undefined): number {
         });
     }
     return result.data;
-}
-
-/** Reuses the standard status/request-id stderr path without writing a second response body. */
-function writeResponseMetadata(io: CliIo, response: CliHttpResponse): void {
-    writeSuccessfulCliResponse(
-        io,
-        {
-            status: response.status,
-            headers: response.headers,
-            rawText: '',
-            parsedBody: null,
-        },
-        'json',
-    );
 }

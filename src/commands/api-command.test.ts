@@ -92,7 +92,7 @@ describe('Modem API command', () => {
         expect(headers.get('Idempotency-Key')).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
         expect(io.stdout.join('')).toBe('{"created":true}\n');
         expect(JSON.parse(io.stdout.join(''))).not.toHaveProperty('protocol_version');
-        expect(io.stderr.join('')).toBe('Status: 201  Request-Id: req_test\n');
+        expect(io.stderr).toEqual([]);
     });
 
     it('streams successful raw reads directly to a reserved output file and returns a digest receipt', async () => {
@@ -122,8 +122,7 @@ describe('Modem API command', () => {
         });
         expect(receipt).not.toHaveProperty('protocol_version');
         expect(io.stdout.join('')).not.toContain(TEST_CLI_API_KEY);
-        expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
-        expect(io.stderr.join('')).not.toContain(TEST_CLI_API_KEY);
+        expect(io.stderr).toEqual([]);
     });
 
     it('redacts reflected request query values and credentials from successful terminal output', async () => {
@@ -141,7 +140,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--query', `value=${querySecret}`, '--json']);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({ query_value: '[REDACTED]', credential_value: '[REDACTED]' });
-        expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
+        expect(io.stderr).toEqual([]);
         expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(querySecret);
         expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(TEST_CLI_API_KEY);
     });
@@ -158,7 +157,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'GET', `/reflect/${encodeURIComponent(pathSecret)}`, '--json']);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({ path_value: '[REDACTED]' });
-        expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
+        expect(io.stderr).toEqual([]);
         expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(pathSecret);
     });
 
@@ -174,7 +173,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'GET', `/reflect/${pathSecret}`, '--json']);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({ path_value: '[REDACTED]' });
-        expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
+        expect(io.stderr).toEqual([]);
         expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(pathSecret);
     });
 
@@ -671,7 +670,7 @@ describe('Modem API command', () => {
         ]);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({ body_value: '[REDACTED]' });
-        expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
+        expect(io.stderr).toEqual([]);
         expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(opaqueBodySecret);
     });
 
@@ -698,7 +697,7 @@ describe('Modem API command', () => {
         ]);
 
         expect(JSON.parse(io.stdout.join(''))).toEqual({ body_value: '[REDACTED]' });
-        expect(io.stderr.join('')).toContain('Request-Id: request-[REDACTED]');
+        expect(io.stderr).toEqual([]);
         expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(opaqueBodySecret);
     });
 
@@ -765,7 +764,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'DELETE', '/topics/1']);
 
         expect(io.stdout.join('')).toBe('');
-        expect(io.stderr.join('')).toContain('Status: 204');
+        expect(io.stderr).toEqual([]);
     });
 
     it('prints a shape-only reusable dry-run plan without caller text or network access', async () => {
