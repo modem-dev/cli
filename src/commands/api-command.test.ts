@@ -6,38 +6,31 @@ import { writeCliFailure } from '../output/cli-output.ts';
 import { calculateRecoveryInputSha256 } from '../request/recovery-input.ts';
 import { createModemCliCommand } from './api-command.ts';
 
-const apiNextStepSchema = z.object({ action: z.string(), argv: z.array(z.string()) });
-const apiDryRunPlanSchema = z.object({
-    sent: z.boolean(),
-    metadata: z.object({ command_spec_version: z.literal('2') }),
-    request: z
-        .object({
-            method: z.string(),
-            path_segment_count: z.number().int().nonnegative(),
-            query_parameter_count: z.number().int().nonnegative(),
-            header_count: z.number().int().nonnegative(),
-            body: z
-                .object({
-                    body_omitted: z.literal(true),
-                    kind: z.enum(['json', 'form', 'text', 'other']),
-                    byte_count: z.number().int().nonnegative(),
-                    sha256: z.string().regex(/^[0-9a-f]{64}$/u),
-                })
-                .strict()
-                .optional(),
-        })
-        .strict(),
-    recovery_input: z.json().optional(),
-    next_steps: z.array(apiNextStepSchema).optional(),
-});
-const apiRecoveryDryRunPlanSchema = apiDryRunPlanSchema.extend({
-    recovery_input: z.object({
-        argument: z.string(),
-        sha256: z.string().regex(/^[0-9a-f]{64}$/u),
-        storage: z.enum(['digest-bound-source', 'secure-artifact']),
-    }),
-    next_steps: z.array(apiNextStepSchema).min(1),
-});
+const apiDryRunPlanSchema = z
+    .object({
+        ok: z.literal(true),
+        dry_run: z.literal(true),
+        sent: z.boolean(),
+        metadata: z.object({ command_spec_version: z.literal('2') }),
+        request: z
+            .object({
+                method: z.string(),
+                path_segment_count: z.number().int().nonnegative(),
+                query_parameter_count: z.number().int().nonnegative(),
+                header_count: z.number().int().nonnegative(),
+                body: z
+                    .object({
+                        body_omitted: z.literal(true),
+                        kind: z.enum(['json', 'form', 'text', 'other']),
+                        byte_count: z.number().int().nonnegative(),
+                        sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+                    })
+                    .strict()
+                    .optional(),
+            })
+            .strict(),
+    })
+    .strict();
 
 interface CapturedApiRequest {
     url?: string;
@@ -54,6 +47,10 @@ interface CapturedReplayRequest {
 function requireCliExit(cause: unknown): CliExit {
     if (!(cause instanceof CliExit)) throw new Error('Expected the API command to throw CliExit');
     return cause;
+}
+
+function getReplayArtifactPaths(io: ReturnType<typeof createTestCliIo>): string[] {
+    return [...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
 }
 
 /** Adds the production organization preflight without making each raw mutation test script it manually. */
@@ -118,9 +115,9 @@ describe('Modem API command', () => {
             format: 'raw',
             byte_count: Buffer.byteLength(streamedBody),
             sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
-            next_steps: [{ action: 'read_output_artifact', argv: expect.arrayContaining(['--artifact-format', 'raw']) }],
         });
         expect(receipt).not.toHaveProperty('protocol_version');
+        expect(receipt).not.toHaveProperty('next_steps');
         expect(io.stdout.join('')).not.toContain(TEST_CLI_API_KEY);
         expect(io.stderr).toEqual([]);
     });
@@ -767,7 +764,7 @@ describe('Modem API command', () => {
         expect(io.stderr).toEqual([]);
     });
 
-    it('prints a shape-only reusable dry-run plan without caller text or network access', async () => {
+    it('prints a shape-only dry-run plan without caller text, recovery artifacts, or network access', async () => {
         const io = createTestCliIo();
         let fetchCalls = 0;
         const command = createApiTestCommand({
@@ -799,14 +796,14 @@ describe('Modem API command', () => {
             'json',
         ]);
 
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        const plan = apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
         expect(fetchCalls).toBe(0);
         expect(plan.sent).toBe(false);
         expect(plan.request).toEqual({
             method: 'POST',
             path_segment_count: 2,
             query_parameter_count: 2,
-            header_count: 3,
+            header_count: 2,
             body: {
                 body_omitted: true,
                 kind: 'json',
@@ -814,11 +811,7 @@ describe('Modem API command', () => {
                 sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
             },
         });
-        expect(plan.next_steps[0]?.argv).toEqual(
-            expect.arrayContaining(['modem', 'api', 'POST', '/', '--replay-file', expect.any(String), '--replay-sha256']),
-        );
-        expect(plan.next_steps[0]?.argv).not.toContain('--query');
-        expect(plan.next_steps[0]?.argv).not.toContain('--header');
+        expect([...io.files.keys()]).toEqual([]);
         const publicOutput = io.stdout.join('');
         for (const callerText of [
             'caller-path-text',
@@ -860,12 +853,10 @@ describe('Modem API command', () => {
             kind: 'json',
             byte_count: Buffer.byteLength('{"name":"topic"}'),
         });
-        expect(plan).not.toHaveProperty('recovery_input');
-        expect(plan).not.toHaveProperty('next_steps');
         expect([...io.files.keys()]).toEqual([]);
     });
 
-    it('preserves an explicit organization binding in raw dry-run recovery argv', async () => {
+    it('does not expose an explicit organization binding through raw dry-run output', async () => {
         const io = createTestCliIo();
         const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
 
@@ -883,11 +874,12 @@ describe('Modem API command', () => {
             '--json',
         ]);
 
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--expected-org-id', 'org-reviewed']));
+        apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        expect(io.stdout.join('')).not.toContain('org-reviewed');
+        expect([...io.files.keys()]).toEqual([]);
     });
 
-    it('keeps even ordinary request options out of stdout recovery argv', async () => {
+    it('keeps ordinary request options out of raw dry-run output', async () => {
         const io = createTestCliIo();
         const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
 
@@ -906,10 +898,10 @@ describe('Modem API command', () => {
             'json',
         ]);
 
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--replay-file', expect.any(String), '--replay-sha256']));
-        expect(plan.next_steps[0]?.argv).not.toContain('limit=10');
-        expect(plan.next_steps[0]?.argv).not.toContain('X-Trace-Id: abc123');
+        apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        expect(io.stdout.join('')).not.toContain('limit=10');
+        expect(io.stdout.join('')).not.toContain('X-Trace-Id: abc123');
+        expect([...io.files.keys()]).toEqual([]);
     });
 
     it('represents schema-less JSON dry-run bodies only by exact-byte digest metadata', async () => {
@@ -929,14 +921,13 @@ describe('Modem API command', () => {
             'json',
         ]);
 
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        const plan = apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
         expect(plan.request.body).toMatchObject({
             body_omitted: true,
             kind: 'json',
             sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
         });
-        expect(plan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--replay-file', expect.any(String), '--replay-sha256']));
-        expect(plan.next_steps[0]?.argv).not.toContain('--data');
+        expect([...io.files.keys()]).toEqual([]);
         for (const secret of ['body-secret', 'unrecognized-secret', '9007199254740992', '9007199254740993']) {
             expect(io.stdout.join('')).not.toContain(secret);
         }
@@ -967,7 +958,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'POST', '/topics/import', '--data', rawBody, '--dry-run', '--json']);
 
         const output = io.stdout.join('');
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(output));
+        const plan = apiDryRunPlanSchema.parse(JSON.parse(output));
         expect(fetchCalls).toBe(0);
         expect(plan.request.body).toMatchObject({
             body_omitted: true,
@@ -980,30 +971,32 @@ describe('Modem API command', () => {
         expect(output).not.toContain(requestSecret);
     });
 
-    it('keeps ordinary body literals and file references out of stdout recovery argv', async () => {
+    it('keeps ordinary body literals and file references out of dry-run output', async () => {
         const io = createTestCliIo({ files: { 'topic.json': '{"name":"topic","secret":"file-secret"}' } });
         const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
 
         await command.parseAsync(['node', 'modem', 'api', 'POST', '/topics', '--data', '{"name":"topic"}', '--dry-run', '--json']);
-        const literalPlan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(literalPlan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--replay-file', expect.any(String)]));
-        expect(literalPlan.next_steps[0]?.argv).not.toContain('{"name":"topic"}');
+        apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        expect(io.stdout.join('')).not.toContain('{"name":"topic"}');
 
         io.stdout.length = 0;
         await command.parseAsync(['node', 'modem', 'api', 'POST', '/topics', '--data', '@topic.json', '--dry-run', '--json']);
-        const filePlan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(filePlan.next_steps[0]?.argv).toEqual(expect.arrayContaining(['--replay-file', expect.any(String)]));
-        expect(filePlan.next_steps[0]?.argv).not.toContain('@topic.json');
+        const filePlan = apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        expect(io.stdout.join('')).not.toContain('@topic.json');
         expect(filePlan.request.body).toMatchObject({ body_omitted: true, kind: 'json' });
         expect(io.stdout.join('')).not.toContain('file-secret');
+        expect([...io.files.keys()]).toEqual(['/workspace/topic.json']);
     });
 
-    it('executes a dry-run recovery argv with the exact private query, header, body, and idempotency key', async () => {
+    it('executes an ambiguous-failure retry argv with the exact private query, header, body, and idempotency key', async () => {
         const io = createAuthenticatedTestCliIo();
         const capturedRequests: CapturedReplayRequest[] = [];
+        let endpointCalls = 0;
         const command = createApiTestCommand({
             io,
             fetchImplementation: async (input, init) => {
+                endpointCalls += 1;
+                if (endpointCalls === 1) throw new Error('socket closed after upload');
                 const capturedRequest: CapturedReplayRequest = {
                     url: String(input),
                     headers: new Headers(init?.headers),
@@ -1014,30 +1007,32 @@ describe('Modem API command', () => {
             },
         });
 
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/topics?signature=path-secret',
-            '--query',
-            'access_token=query-secret',
-            '--header',
-            'X-Api-Key: header-secret',
-            '--idempotency-key',
-            'idempotency-key-secret',
-            '--data',
-            '{"signed_url":"https://example.test/?token=body-secret"}',
-            '--dry-run',
-            '--json',
-        ]);
-        const planOutput = io.stdout.join('');
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(planOutput));
-        const replayArgv = plan.next_steps[0]?.argv ?? [];
+        const initialError = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics?signature=path-secret',
+                '--query',
+                'access_token=query-secret',
+                '--header',
+                'X-Api-Key: header-secret',
+                '--idempotency-key',
+                'idempotency-key-secret',
+                '--data',
+                '{"signed_url":"https://example.test/?token=body-secret"}',
+                '--json',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        const replayArgv = requireCliExit(initialError).nextStep?.argv ?? [];
         expect(replayArgv).toContain('--consume-replay');
-        expect([...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'))).toHaveLength(2);
-        for (const secret of ['path-secret', 'query-secret', 'header-secret', 'body-secret', 'idempotency-key-secret']) {
-            expect(planOutput).not.toContain(secret);
+        expect(getReplayArtifactPaths(io)).toHaveLength(2);
+        for (const secret of ['path-secret', 'query-secret', 'header-secret', 'body-secret']) {
+            expect(JSON.stringify(requireCliExit(initialError).nextStep)).not.toContain(secret);
         }
 
         io.stdout.length = 0;
@@ -1048,29 +1043,7 @@ describe('Modem API command', () => {
         expect(capturedRequests[0]?.headers.get('X-Api-Key')).toBe('header-secret');
         expect(capturedRequests[0]?.headers.get('Idempotency-Key')).toBe('idempotency-key-secret');
         expect(capturedRequests[0]?.body).toBe('{"signed_url":"https://example.test/?token=body-secret"}');
-        expect([...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'))).toEqual([]);
-    });
-
-    it('deletes a generated GET replay manifest after the replay response is written successfully', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () => Response.json({ data: [] }),
-        });
-
-        await command.parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--query', 'limit=1', '--dry-run', '--json']);
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        const manifestPath = plan.recovery_input.argument.slice(1);
-        expect(io.files.has(manifestPath)).toBe(true);
-
-        const executeStep = plan.next_steps[0];
-        if (executeStep === undefined) throw new Error('Expected a generated GET replay step');
-        expect(executeStep.argv).toContain('--consume-replay');
-        io.stdout.length = 0;
-        await command.parseAsync(['node', ...executeStep.argv]);
-
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ data: [] });
-        expect(io.files.has(manifestPath)).toBe(false);
+        expect(getReplayArtifactPaths(io)).toEqual([]);
     });
 
     it('does not delete a caller-owned replay manifest inside the Modem cache without explicit consumption', async () => {
@@ -1108,28 +1081,36 @@ describe('Modem API command', () => {
 
     it('preserves generated mutation replay artifacts when replayed without explicit consumption', async () => {
         const io = createAuthenticatedTestCliIo();
+        let endpointCalls = 0;
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async () => Response.json({ created: true }, { status: 201 }),
+            fetchImplementation: async () => {
+                endpointCalls += 1;
+                if (endpointCalls === 1) throw new Error('socket closed');
+                return Response.json({ created: true }, { status: 201 });
+            },
         });
 
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/topics',
-            '--data',
-            '{"name":"caller-owned"}',
-            '--idempotency-key',
-            'caller-owned-replay-key',
-            '--dry-run',
-            '--json',
-        ]);
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        const executeStep = plan.next_steps[0];
-        if (executeStep === undefined) throw new Error('Expected a generated POST replay step');
-        const replayArtifactPaths = [...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
+        const initialError = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics',
+                '--data',
+                '{"name":"caller-owned"}',
+                '--idempotency-key',
+                'caller-owned-replay-key',
+                '--json',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        const executeStep = requireCliExit(initialError).nextStep;
+        if (executeStep === undefined) throw new Error('Expected a generated POST retry step');
+        const replayArtifactPaths = getReplayArtifactPaths(io);
         expect(replayArtifactPaths).toHaveLength(2);
 
         io.stdout.length = 0;
@@ -1139,7 +1120,18 @@ describe('Modem API command', () => {
     });
 
     it('does not add replay consumption to retries of caller-managed mutation manifests', async () => {
-        const io = createAuthenticatedTestCliIo();
+        const rawManifest = JSON.stringify({
+            version: 1,
+            method: 'POST',
+            path: '/topics',
+            query: [],
+            headers: ['Content-Type: application/json'],
+            body: '{"name":"caller-managed"}',
+            idempotency_key: 'caller-managed-replay-key',
+            automatic_idempotency: true,
+        });
+        const manifestPath = '/workspace/caller-managed-replay.json';
+        const io = createAuthenticatedTestCliIo({ files: { [manifestPath]: rawManifest } });
         const command = createApiTestCommand({
             io,
             fetchImplementation: async () => {
@@ -1147,33 +1139,27 @@ describe('Modem API command', () => {
             },
         });
 
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/topics',
-            '--data',
-            '{"name":"caller-managed"}',
-            '--idempotency-key',
-            'caller-managed-replay-key',
-            '--dry-run',
-            '--json',
-        ]);
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        const executeStep = plan.next_steps[0];
-        if (executeStep === undefined) throw new Error('Expected a generated POST replay step');
-        const callerManagedArgv = executeStep.argv.filter((argument) => argument !== '--consume-replay');
-        const replayArtifactPaths = [...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
+        const error = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/',
+                '--replay-file',
+                manifestPath,
+                '--replay-sha256',
+                calculateRecoveryInputSha256(rawManifest),
+                '--json',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
 
-        const error = await command.parseAsync(['node', ...callerManagedArgv]).then(
-            () => undefined,
-            (cause: unknown) => cause,
-        );
-
-        const retryArgv = requireCliExit(error).nextSteps[0]?.argv ?? [];
+        const retryArgv = requireCliExit(error).nextStep?.argv ?? [];
         expect(retryArgv).not.toContain('--consume-replay');
-        for (const artifactPath of replayArtifactPaths) expect(io.files.has(artifactPath)).toBe(true);
+        expect(io.files.get(manifestPath)).toBe(rawManifest);
     });
 
     it('does not create hidden recovery artifacts for a successful caller-managed version-1 mutation replay', async () => {
@@ -1208,7 +1194,7 @@ describe('Modem API command', () => {
         ]);
 
         expect(io.files.get(manifestPath)).toBe(rawManifest);
-        expect([...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'))).toEqual([]);
+        expect(getReplayArtifactPaths(io)).toEqual([]);
     });
 
     it('rejects an automatic mutation replay without its persisted idempotency key before authentication or network access', async () => {
@@ -1291,24 +1277,27 @@ describe('Modem API command', () => {
             },
         });
 
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/topics',
-            '--data',
-            '{"name":"retry-me"}',
-            '--idempotency-key',
-            'request-failure-replay-key',
-            '--dry-run',
-            '--json',
-        ]);
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        const executeStep = plan.next_steps[0];
-        if (executeStep === undefined) throw new Error('Expected a generated POST replay step');
+        const initialError = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics',
+                '--data',
+                '{"name":"retry-me"}',
+                '--idempotency-key',
+                'request-failure-replay-key',
+                '--json',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        const executeStep = requireCliExit(initialError).nextStep;
+        if (executeStep === undefined) throw new Error('Expected a generated POST retry step');
         expect(executeStep.argv).toContain('--consume-replay');
-        const replayArtifactPaths = [...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
+        const replayArtifactPaths = getReplayArtifactPaths(io);
         expect(replayArtifactPaths).toHaveLength(2);
 
         await expect(command.parseAsync(['node', ...executeStep.argv])).rejects.toMatchObject({ code: 'CLI_NETWORK_REQUEST_FAILED' });
@@ -1329,29 +1318,32 @@ describe('Modem API command', () => {
             fetchImplementation: async () => Response.json({ data: [] }),
         });
 
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/topics',
-            '--data',
-            '{"name":"output-retry"}',
-            '--idempotency-key',
-            'output-failure-replay-key',
-            '--dry-run',
-            '--output-file',
-            'result.json',
-            '--json',
-        ]);
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        const executeStep = plan.next_steps[0];
+        const outputError = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics',
+                '--data',
+                '{"name":"output-retry"}',
+                '--idempotency-key',
+                'output-failure-replay-key',
+                '--output-file',
+                'result.json',
+                '--json',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        const executeStep = requireCliExit(outputError).nextStep;
         if (executeStep === undefined) throw new Error('Expected a generated POST replay step');
         expect(executeStep.argv).toContain('--consume-replay');
         const replayArtifactPaths = [...baseIo.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
         expect(replayArtifactPaths).toHaveLength(2);
 
-        await expect(command.parseAsync(['node', ...executeStep.argv])).rejects.toMatchObject({ code: 'CLI_OUTPUT_WRITE_FAILED' });
+        expect(outputError).toMatchObject({ code: 'CLI_OUTPUT_WRITE_FAILED' });
         for (const artifactPath of replayArtifactPaths) expect(baseIo.files.has(artifactPath)).toBe(true);
     });
 
@@ -1391,7 +1383,7 @@ describe('Modem API command', () => {
         ]);
 
         const output = io.stdout.join('');
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(output));
+        const plan = apiDryRunPlanSchema.parse(JSON.parse(output));
         expect(plan.request.body).toMatchObject({ body_omitted: true, kind: 'text', byte_count: 13 });
         expect(output).not.toContain('opaque-secret');
     });
@@ -1420,7 +1412,7 @@ describe('Modem API command', () => {
         ]);
 
         const output = io.stdout.join('');
-        const plan = apiRecoveryDryRunPlanSchema.parse(JSON.parse(output));
+        const plan = apiDryRunPlanSchema.parse(JSON.parse(output));
         expect(plan.request.body?.kind).toBe(expectedKind);
         expect(output).not.toContain(contentType);
         expect(output).not.toContain(contentType.split(';', 1)[0]);
@@ -1446,14 +1438,14 @@ describe('Modem API command', () => {
             code: 'CLI_NETWORK_REQUEST_FAILED',
             idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/u),
             safeDetails: expect.objectContaining({ request_outcome: 'unknown' }),
-            nextSteps: [expect.objectContaining({ action: 'retry_request' })],
+            nextStep: expect.objectContaining({ action: 'retry_request' }),
         });
         const cliError = requireCliExit(error);
-        expect(JSON.stringify(cliError.nextSteps)).not.toContain('body-secret');
-        expect(cliError.nextSteps[0]?.argv).toEqual(
+        expect(JSON.stringify(cliError.nextStep)).not.toContain('body-secret');
+        expect(cliError.nextStep?.argv).toEqual(
             expect.arrayContaining(['--replay-file', expect.any(String), '--expected-org-id', 'org-test']),
         );
-        expect(cliError.nextSteps[0]?.argv).toContain('--consume-replay');
+        expect(cliError.nextStep?.argv).toContain('--consume-replay');
     });
 
     it.each([500, 429])('does not create recovery or retry actions for an unkeyed raw mutation returning %i', async (status) => {
@@ -1479,7 +1471,7 @@ describe('Modem API command', () => {
                 (cause: unknown) => cause,
             );
 
-        expect(error).toMatchObject({ status, retryable: undefined, nextSteps: [], outputAlreadyWritten: false });
+        expect(error).toMatchObject({ status, retryable: undefined, nextStep: undefined, outputAlreadyWritten: false });
         const cliError = requireCliExit(error);
         expect(cliError.idempotencyKey).toBeUndefined();
         writeCliFailure(io, cliError, 'json');
@@ -1542,14 +1534,14 @@ describe('Modem API command', () => {
             code: 'CLI_OUTPUT_WRITE_FAILED',
             idempotencyKey: 'raw-retry-1',
             safeDetails: expect.objectContaining({ request_outcome: 'applied', request_status: 201 }),
-            nextSteps: [expect.objectContaining({ action: 'replay_request' })],
+            nextStep: expect.objectContaining({ action: 'replay_request' }),
         });
         const cliError = requireCliExit(error);
-        const appliedReplayArgv = cliError.nextSteps[0]?.argv ?? [];
+        const appliedReplayArgv = cliError.nextStep?.argv ?? [];
         expect(appliedReplayArgv).toContain('--consume-replay');
         expect(appliedReplayArgv).not.toContain('--output-file');
         expect(appliedReplayArgv).not.toContain('result.json');
-        expect(JSON.stringify(cliError.nextSteps)).not.toContain('body-secret');
+        expect(JSON.stringify(cliError.nextStep)).not.toContain('body-secret');
     });
 
     it('does not create recovery or replay actions after unkeyed mutation output failure', async () => {
@@ -1589,7 +1581,7 @@ describe('Modem API command', () => {
         expect(error).toMatchObject({
             code: 'CLI_OUTPUT_WRITE_FAILED',
             safeDetails: expect.objectContaining({ request_outcome: 'applied', request_status: 201 }),
-            nextSteps: [],
+            nextStep: undefined,
         });
         expect(requireCliExit(error).idempotencyKey).toBeUndefined();
         expect([...io.files.keys()].sort()).toEqual(originalFilePaths);

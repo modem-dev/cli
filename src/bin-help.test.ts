@@ -26,11 +26,15 @@ const helpCommandGroups = [
     ),
 ];
 const packageMetadataSchema = z.object({ version: z.string() });
-const outputFileReceiptSchema = z.object({
-    path: z.string(),
-    sha256: z.string(),
-    next_steps: z.array(z.object({ action: z.string() })).optional(),
-});
+const outputFileReceiptSchema = z
+    .object({
+        path: z.string(),
+        format: z.string(),
+        byte_count: z.number(),
+        sha256: z.string(),
+        automatic: z.boolean(),
+    })
+    .strict();
 const exitCodeSchema = z.number();
 
 describe('modem bin', () => {
@@ -309,7 +313,6 @@ describe('modem bin', () => {
             expect(receipt.path).toBe(freshPath);
             expect(receipt.sha256).toBe(createHash('sha256').update('{"created":true}').digest('hex'));
             expect(rawApiReceipt).not.toHaveProperty('protocol_version');
-            expect(receipt.next_steps).toEqual([expect.objectContaining({ action: 'read_output_artifact' })]);
             expect(await readFile(freshPath, 'utf8')).toBe('{"created":true}');
             expect((await stat(freshPath)).mode & 0o777).toBe(0o600);
 

@@ -8,10 +8,26 @@ export interface CliFieldIssue {
     readonly code?: string;
 }
 
+/** Stable action names for the single executable recovery hop a failure may expose. */
+type CliNextStepAction =
+    | 'show_help'
+    | 'list_commands'
+    | 'inspect_command_schema'
+    | 'authenticate'
+    | 'verify_identity'
+    | 'retry_request'
+    | 'replay_request'
+    | 'inspect_skill_status';
+
 /** One safe executable recovery action represented without shell quoting ambiguity. */
 export interface CliNextStep {
-    readonly action: string;
+    readonly action: CliNextStepAction;
     readonly argv: readonly string[];
+}
+
+/** Creates the one canonical command for repairing CLI authentication. */
+export function createAuthenticationNextStep(arguments_: readonly string[] = []): CliNextStep {
+    return { action: 'authenticate', argv: ['modem', 'auth', 'login', ...arguments_] };
 }
 
 interface CliExitDetails {
@@ -23,7 +39,7 @@ interface CliExitDetails {
     readonly idempotencyKey?: string;
     readonly safeDetails?: unknown;
     readonly fieldIssues?: readonly CliFieldIssue[];
-    readonly nextSteps?: readonly CliNextStep[];
+    readonly nextStep?: CliNextStep;
     readonly outputAlreadyWritten?: boolean;
     readonly failureStream?: 'stdout' | 'stderr';
     readonly cause?: unknown;
@@ -48,7 +64,7 @@ export class CliExit extends Error {
     readonly idempotencyKey?: string;
     readonly safeDetails?: unknown;
     readonly fieldIssues: readonly CliFieldIssue[];
-    readonly nextSteps: readonly CliNextStep[];
+    readonly nextStep?: CliNextStep;
     readonly outputAlreadyWritten: boolean;
     readonly failureStream: 'stdout' | 'stderr';
 
@@ -64,7 +80,7 @@ export class CliExit extends Error {
         this.idempotencyKey = details.idempotencyKey;
         this.safeDetails = details.safeDetails;
         this.fieldIssues = details.fieldIssues ?? [];
-        this.nextSteps = details.nextSteps ?? [];
+        this.nextStep = details.nextStep;
         this.outputAlreadyWritten = details.outputAlreadyWritten ?? false;
         this.failureStream = details.failureStream ?? 'stdout';
     }
@@ -78,6 +94,11 @@ export function markCliFailureOutputWritten(error: CliExit): CliExit {
 /** Routes a failure to stderr after a JSONL stream has started writing records to stdout. */
 export function routeJsonlStreamFailure(error: CliExit): CliExit {
     return copyCliFailure(error, { failureStream: 'stderr' });
+}
+
+/** Copies a classified failure while replacing its optional single recovery hop. */
+export function replaceCliFailureNextStep(error: CliExit, nextStep: CliNextStep): CliExit {
+    return copyCliFailure(error, { nextStep });
 }
 
 /** Preserves a completed local state change when only rendering its success result failed. */
@@ -94,13 +115,13 @@ export function createAppliedLocalStateOutputFailure<Cause>(cause: Cause, outcom
         idempotencyKey: cause.idempotencyKey,
         safeDetails,
         fieldIssues: cause.fieldIssues,
-        nextSteps: cause.nextSteps,
+        nextStep: cause.nextStep,
         cause,
     });
 }
 
 /** Copies a classified failure while changing only its output disposition. */
-function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStream' | 'outputAlreadyWritten'>): CliExit {
+function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStream' | 'nextStep' | 'outputAlreadyWritten'>): CliExit {
     return new CliExit(error.message, error.exitCode, {
         code: error.code,
         status: error.status,
@@ -110,7 +131,7 @@ function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStr
         idempotencyKey: error.idempotencyKey,
         safeDetails: error.safeDetails,
         fieldIssues: error.fieldIssues,
-        nextSteps: error.nextSteps,
+        nextStep: output.nextStep ?? error.nextStep,
         outputAlreadyWritten: output.outputAlreadyWritten ?? error.outputAlreadyWritten,
         failureStream: output.failureStream ?? error.failureStream,
         cause: error,

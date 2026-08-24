@@ -174,7 +174,7 @@ describe('CLI output', () => {
             new CliExit('invalid input', 3, {
                 code: 'CLI_INPUT_VALIDATION_FAILED',
                 fieldIssues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
-                nextSteps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+                nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] },
             }),
             'json',
         );
@@ -269,7 +269,7 @@ describe('CLI output', () => {
                 status: 422,
                 requestId: 'req_3',
                 fieldIssues: [{ path: '/priority', message: 'must be equal to one of the allowed values', code: 'enum' }],
-                nextSteps: [{ action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] }],
+                nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] },
             }),
             'pretty',
         );

@@ -2,7 +2,13 @@ import addFormats from 'ajv-formats';
 import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020.js';
 import { z } from 'zod';
 import { CliExit, type CliFieldIssue } from '../core/cli-errors.ts';
-import { agentJsonObjectSchema, agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
+import {
+    agentJsonObjectSchema,
+    agentJsonValueSchema,
+    describeCommandNextStep,
+    type AgentJsonObject,
+    type AgentJsonValue,
+} from './agent-command-invocation.ts';
 import { getAgentExactlyOneQueryFields, type AgentCommandDefinition } from './openapi-command-catalog.ts';
 
 const agentJsonArraySchema = z.array(agentJsonValueSchema);
@@ -46,12 +52,7 @@ function throwInputValidationFailure(definition: AgentCommandDefinition, fieldIs
     throw new CliExit(`Command input does not match the ${definition.command} schema`, 3, {
         code: 'CLI_INPUT_VALIDATION_FAILED',
         fieldIssues,
-        nextSteps: [
-            {
-                action: 'inspect_command_schema',
-                argv: ['modem', 'describe', definition.resource, ...(definition.action === undefined ? [] : [definition.action])],
-            },
-        ],
+        nextStep: describeCommandNextStep(definition),
     });
 }
 
@@ -69,12 +70,7 @@ export function assertAgentCommandPathParameter(definition: AgentCommandDefiniti
             ...toCliFieldIssue(issue),
             path: `/${pathParameter.name}${issue.instancePath}`,
         })),
-        nextSteps: [
-            {
-                action: 'inspect_command_schema',
-                argv: ['modem', 'describe', definition.resource, ...(definition.action === undefined ? [] : [definition.action])],
-            },
-        ],
+        nextStep: describeCommandNextStep(definition),
     });
 }
 

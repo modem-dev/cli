@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, RedactedCredential } from '../auth/cli-config.ts';
 import { deleteStoredCredential, resolveCredentialFilePath, writeStoredCredential } from '../auth/credential-store.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, createAppliedLocalStateOutputFailure, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, createAppliedLocalStateOutputFailure, createAuthenticationNextStep, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { classifyApiResponse, sendApiRequest } from '../http/http-transport.ts';
 import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat } from '../output/cli-output.ts';
@@ -91,7 +91,7 @@ async function executeAuthLogin(options: AuthLoginOptions, dependencies: CliComm
     if (!apiKey) {
         throw new CliExit('No API key was entered; nothing was stored', 3, {
             code: 'CLI_LOGIN_NO_KEY',
-            nextSteps: [retryLoginStep],
+            nextStep: retryLoginStep,
         });
     }
 
@@ -145,7 +145,7 @@ async function verifyPastedCredential(
         ),
         {
             secrets: [apiKey],
-            nextSteps: [retryLoginStep],
+            nextStep: retryLoginStep,
         },
     );
 
@@ -153,7 +153,7 @@ async function verifyPastedCredential(
     if (!parsed.success) {
         throw new CliExit('The Modem API returned an unrecognized identity response; nothing was stored', 1, {
             code: 'CLI_LOGIN_VERIFY_UNEXPECTED_RESPONSE',
-            nextSteps: [retryLoginStep],
+            nextStep: retryLoginStep,
         });
     }
     return parsed.data;
@@ -161,16 +161,10 @@ async function verifyPastedCredential(
 
 /** Preserves noninteractive and output behavior when suggesting a login retry. */
 function createRetryLoginStep(options: AuthLoginOptions): CliNextStep {
-    return {
-        action: 'retry_login',
-        argv: [
-            'modem',
-            'auth',
-            'login',
-            ...(options.open ? [] : ['--no-open']),
-            ...(options.format === undefined ? [] : ['--format', options.format]),
-        ],
-    };
+    return createAuthenticationNextStep([
+        ...(options.open ? [] : ['--no-open']),
+        ...(options.format === undefined ? [] : ['--format', options.format]),
+    ]);
 }
 
 /** Reports the verified organization and credential path without rendering the API key. */

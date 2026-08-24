@@ -27,7 +27,7 @@ describe('idempotent mutation executor', () => {
             code: 'CLI_NETWORK_REQUEST_FAILED',
             idempotencyKey: 'same-key',
             safeDetails: { request_outcome: 'unknown', idempotency_key: 'same-key' },
-            nextSteps: [retryStep],
+            nextStep: retryStep,
         });
     });
 
@@ -78,7 +78,7 @@ describe('idempotent mutation executor', () => {
             retryAfter: '5',
             idempotencyKey: 'same-key',
             safeDetails: { request_outcome: 'applied', request_status: 201, idempotency_key: 'same-key' },
-            nextSteps: [retryStep],
+            nextStep: retryStep,
         });
         expect(wrapped).toBeInstanceOf(CliExit);
         if (!(wrapped instanceof CliExit)) throw new Error('Expected applied mutation output failure to be a CliExit');

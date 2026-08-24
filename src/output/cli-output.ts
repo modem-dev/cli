@@ -65,7 +65,7 @@ export interface CliFailureEnvelope {
         readonly details: Readonly<CliProtocolObject>;
     };
     readonly meta: Readonly<CliSuccessMeta>;
-    readonly next_steps?: readonly CliNextStep[];
+    readonly next_steps?: readonly [CliNextStep];
 }
 
 /** Builds the complete success document before projection, hashing, or output-file handling. */
@@ -104,7 +104,7 @@ export function createCliFailureEnvelope(error: CliExit): CliFailureEnvelope {
         },
         meta,
     };
-    return error.nextSteps.length === 0 ? envelope : { ...envelope, next_steps: error.nextSteps };
+    return error.nextStep === undefined ? envelope : { ...envelope, next_steps: [error.nextStep] };
 }
 
 /** Collects transport facts for a normal command's envelope metadata. */

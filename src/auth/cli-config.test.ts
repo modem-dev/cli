@@ -66,7 +66,7 @@ describe('resolveCliCredential', () => {
             code: 'CLI_AUTH_REQUIRED',
             exitCode: 2,
             message: 'Stored Modem credential is missing or invalid; run `modem auth login`',
-            nextSteps: [{ action: 'authenticate', argv: ['modem', 'auth', 'login'] }],
+            nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login'] },
         } satisfies Partial<CliExit>);
     });
 });

@@ -4,7 +4,6 @@ import {
     classifyApiResponse,
     MAX_HTTP_RESPONSE_BODY_BYTES,
     MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
-    MAX_EXECUTABLE_RETRY_AFTER_SECONDS,
     parseApiResponseBody,
     sendApiRequest,
 } from './http-transport.ts';
@@ -132,7 +131,7 @@ describe('HTTP transport', () => {
             retryAfter: '10',
             requestId: 'req_1',
             safeDetails: expect.objectContaining({ body_omitted: true, byte_count: 17 }),
-            nextSteps: [{ action: 'wait_before_retry', argv: ['sleep', '10'] }],
+            nextStep: undefined,
         });
         expect(JSON.stringify(requireCliExit(error).safeDetails)).not.toContain('super-secret');
         expect(requireCliExit(error).safeDetails).toMatchObject({ content_type: 'text/plain' });
@@ -388,12 +387,12 @@ describe('HTTP transport', () => {
             retryable: true,
             retryAfter: '7',
             idempotencyKey: 'retry-key',
-            nextSteps: [expect.objectContaining({ action: 'retry_request' })],
+            nextStep: expect.objectContaining({ action: 'retry_request' }),
         } satisfies Partial<CliExit>);
         expect(requireCliExit(error).message).not.toContain('secret-token');
     });
 
-    it('redacts and byte-bounds response metadata while retaining numeric Retry-After recovery', () => {
+    it('redacts and byte-bounds response metadata', () => {
         const knownSecret = 'stored-credential-reflection';
         let error: unknown;
         try {
@@ -419,11 +418,10 @@ describe('HTTP transport', () => {
         expect(Buffer.byteLength(cliError.retryAfter ?? '')).toBeLessThanOrEqual(1_024);
         expect(Buffer.byteLength(cliError.requestId ?? '')).toBeLessThanOrEqual(1_024);
         expect(JSON.stringify(cliError)).not.toContain(knownSecret);
-        expect(cliError.nextSteps).toEqual([]);
     });
 
-    it('retains excessive Retry-After metadata without emitting an unbounded sleep action', () => {
-        const excessiveDelay = String(MAX_EXECUTABLE_RETRY_AFTER_SECONDS + 1);
+    it('retains Retry-After metadata without emitting a sleep action', () => {
+        const excessiveDelay = '999999';
         let error: unknown;
         try {
             classifyApiResponse({
@@ -436,6 +434,30 @@ describe('HTTP transport', () => {
             error = caught;
         }
 
-        expect(error).toMatchObject({ retryAfter: excessiveDelay, nextSteps: [] });
+        expect(error).toMatchObject({ retryAfter: excessiveDelay, nextStep: undefined });
+    });
+
+    it('prefers authentication over contextual or retry recovery for a 401', () => {
+        let error: unknown;
+        try {
+            classifyApiResponse(
+                {
+                    status: 401,
+                    headers: new Headers(),
+                    rawText: '',
+                    parsedBody: undefined,
+                },
+                {
+                    nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] },
+                    retryNextStep: { action: 'retry_request', argv: ['modem', 'topics', 'update', 'topic-1'] },
+                },
+            );
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login'] },
+        } satisfies Partial<CliExit>);
     });
 });

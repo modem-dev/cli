@@ -2,7 +2,6 @@ import { z } from 'zod';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import {
-    describeCommandNextStep,
     agentJsonObjectSchema,
     agentJsonValueSchema,
     type AgentCommandOptions,
@@ -102,7 +101,6 @@ export function createHistoryTruncationAnnotation(
     if (!historyResult.success) {
         throw new CliExit(`History response is invalid for ${definition.command}`, 1, {
             code: 'CLI_HISTORY_RESPONSE_INVALID',
-            nextSteps: [describeCommandNextStep(definition)],
         });
     }
     const returnedCount = historyResult.data.history.length;
@@ -162,38 +160,15 @@ function findFailedBatchIdentifier(
     return { index };
 }
 
-/** Narrows a retry request to the input rows whose index-aligned response results failed. */
-export function createFailedBatchRetryInput(
-    definition: AgentCommandDefinition,
-    input: AgentJsonObject | undefined,
-    results: readonly AgentJsonObject[],
-    failedIndexes: readonly number[],
-): AgentJsonObject | undefined {
-    if (validateBatchMutationResultBinding(definition, input, results).status !== 'bound') return undefined;
-    const mergeRetryInput = createFailedMergeRetryInput(definition, input, results, failedIndexes);
-    if (mergeRetryInput !== undefined) return mergeRetryInput;
-
-    const collectionField = getBatchInputCollectionField(definition);
-    const items = getBatchInputItems(definition, input);
-    if (collectionField === undefined || items === undefined || failedIndexes.some((index) => items[index] === undefined)) {
-        return undefined;
-    }
-    const retryItems = failedIndexes.flatMap((index) => {
-        const item = items[index];
-        return item === undefined ? [] : [item];
-    });
-    return { [collectionField]: retryItems };
-}
-
-/** The merge operations whose failed sources can be retried, and the result fields that name a source. */
-interface MergeRetryFields {
+/** Fields that bind merge results to their requested target and sources. */
+interface MergeResultBindingFields {
     readonly sourceField: string;
     readonly targetField: string;
     readonly resultFields: readonly string[];
 }
 
-/** Merge operation fields required to reconstruct a failed-source-only retry. */
-const MERGE_RETRY_FIELDS = new Map<string, MergeRetryFields>([
+/** Merge operation fields used to prove that result sources match the request. */
+const MERGE_RESULT_BINDING_FIELDS = new Map<string, MergeResultBindingFields>([
     [
         'companies.merge',
         {
@@ -206,13 +181,13 @@ const MERGE_RETRY_FIELDS = new Map<string, MergeRetryFields>([
     ['topics.merge', { sourceField: 'sourceTopicIds', targetField: 'targetTopicId', resultFields: ['topicId', 'sourceTopicId'] }],
 ]);
 
-interface BatchRetryBindingFields {
+interface BatchResultBindingFields {
     readonly collectionField: string;
     readonly identifierFields: readonly string[];
 }
 
 /** Stable request/result identifiers used to prove index alignment for generated batch operations. */
-const BATCH_RETRY_BINDING_FIELDS = new Map<string, BatchRetryBindingFields>([
+const BATCH_RESULT_BINDING_FIELDS = new Map<string, BatchResultBindingFields>([
     ['companies.createCompanies', { collectionField: 'companies', identifierFields: ['domain', 'name'] }],
     ['companies.bulkUpdate', { collectionField: 'companies', identifierFields: ['companyId'] }],
     ['people.createPeople', { collectionField: 'people', identifierFields: ['displayName'] }],
@@ -221,8 +196,8 @@ const BATCH_RETRY_BINDING_FIELDS = new Map<string, BatchRetryBindingFields>([
 
 /** Reports whether an operation requires batch results, accepts optional merge results, or has no row-aligned response. */
 export function getBatchMutationResultRequirement(definition: AgentCommandDefinition): 'required' | 'optional' | 'none' {
-    if (BATCH_RETRY_BINDING_FIELDS.has(definition.operationId)) return 'required';
-    if (MERGE_RETRY_FIELDS.has(definition.operationId)) return 'optional';
+    if (BATCH_RESULT_BINDING_FIELDS.has(definition.operationId)) return 'required';
+    if (MERGE_RESULT_BINDING_FIELDS.has(definition.operationId)) return 'optional';
     return 'none';
 }
 
@@ -232,10 +207,10 @@ export function validateBatchMutationResultBinding(
     input: AgentJsonObject | undefined,
     results: readonly AgentJsonObject[],
 ): BatchMutationBindingValidation {
-    const batchFields = BATCH_RETRY_BINDING_FIELDS.get(definition.operationId);
+    const batchFields = BATCH_RESULT_BINDING_FIELDS.get(definition.operationId);
     if (batchFields !== undefined) return validateIndexedBatchResultBinding(input, results, batchFields);
 
-    const mergeFields = MERGE_RETRY_FIELDS.get(definition.operationId);
+    const mergeFields = MERGE_RESULT_BINDING_FIELDS.get(definition.operationId);
     if (mergeFields !== undefined) return validateMergeResultBinding(input, results, mergeFields);
 
     return createIndeterminateBatchBinding('unsupported_operation', undefined, results.length);
@@ -245,7 +220,7 @@ export function validateBatchMutationResultBinding(
 function validateIndexedBatchResultBinding(
     input: AgentJsonObject | undefined,
     results: readonly AgentJsonObject[],
-    fields: BatchRetryBindingFields,
+    fields: BatchResultBindingFields,
 ): BatchMutationBindingValidation {
     const itemsResult = z.array(agentJsonObjectSchema).safeParse(input?.[fields.collectionField]);
     if (!itemsResult.success) return createIndeterminateBatchBinding('request_collection_unavailable', undefined, results.length);
@@ -276,7 +251,7 @@ function validateIndexedBatchResultBinding(
 function validateMergeResultBinding(
     input: AgentJsonObject | undefined,
     results: readonly AgentJsonObject[],
-    fields: MergeRetryFields,
+    fields: MergeResultBindingFields,
 ): BatchMutationBindingValidation {
     const sourcesResult = z.array(z.string().min(1)).safeParse(input?.[fields.sourceField]);
     const targetResult = z.string().min(1).safeParse(input?.[fields.targetField]);
@@ -334,36 +309,6 @@ function createIndeterminateBatchBinding(
     return { status: 'indeterminate', reason, requested_count: requestedCount, returned_count: returnedCount };
 }
 
-/** Preserves the merge target while retrying only source identifiers explicitly reported as failed. */
-function createFailedMergeRetryInput(
-    definition: AgentCommandDefinition,
-    input: AgentJsonObject | undefined,
-    results: readonly AgentJsonObject[],
-    failedIndexes: readonly number[],
-): AgentJsonObject | undefined {
-    const mergeFields = MERGE_RETRY_FIELDS.get(definition.operationId);
-    if (input === undefined || mergeFields === undefined) return undefined;
-    const targetIdResult = z.string().safeParse(input[mergeFields.targetField]);
-    if (!targetIdResult.success) return undefined;
-
-    const sourceIdsResult = z.array(z.string().min(1)).safeParse(input[mergeFields.sourceField]);
-    if (!sourceIdsResult.success || sourceIdsResult.data.length !== results.length) return undefined;
-    const failedSourceIds: string[] = [];
-    for (const index of failedIndexes) {
-        const result = results[index];
-        const sourceId = mergeFields.resultFields
-            .map((field) => result?.[field])
-            .map((value) => z.string().min(1).safeParse(value))
-            .find((result) => result.success);
-        if (sourceId === undefined || sourceId.data !== sourceIdsResult.data[index]) return undefined;
-        failedSourceIds.push(sourceId.data);
-    }
-    return {
-        [mergeFields.targetField]: targetIdResult.data,
-        [mergeFields.sourceField]: [...new Set(failedSourceIds)],
-    };
-}
-
 /** Returns the index-aligned batch input rows for operations that expose independent per-item results. */
 function getBatchInputItems(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): readonly AgentJsonValue[] | undefined {
     const collectionField = getBatchInputCollectionField(definition);
@@ -372,7 +317,7 @@ function getBatchInputItems(definition: AgentCommandDefinition, input: AgentJson
     return itemsResult.success ? itemsResult.data : undefined;
 }
 
-/** Maps batch-result operations onto the request array used to retry failed rows. */
+/** Maps batch-result operations onto the request array used to validate row binding. */
 function getBatchInputCollectionField(definition: AgentCommandDefinition): string | undefined {
-    return BATCH_RETRY_BINDING_FIELDS.get(definition.operationId)?.collectionField;
+    return BATCH_RESULT_BINDING_FIELDS.get(definition.operationId)?.collectionField;
 }

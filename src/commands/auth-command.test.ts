@@ -184,7 +184,7 @@ describe('modem auth login', () => {
         ).rejects.toMatchObject({
             code: 'CLI_LOGIN_NO_KEY',
             exitCode: 3,
-            nextSteps: [{ action: 'retry_login', argv: ['modem', 'auth', 'login', '--no-open', '--format', 'json'] }],
+            nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login', '--no-open', '--format', 'json'] },
         });
 
         expect(fetchCalls).toBe(0);
@@ -203,8 +203,11 @@ describe('modem auth login', () => {
         await expect(
             loginCommand(io, async () =>
                 jsonResponse(JSON.stringify({ code: 'UNAUTHORIZED', message: 'Invalid or expired API key' }), 401),
-            ).parseAsync(['node', 'modem', 'auth', 'login']),
-        ).rejects.toMatchObject({ exitCode: 2 });
+            ).parseAsync(['node', 'modem', 'auth', 'login', '--no-open', '--json']),
+        ).rejects.toMatchObject({
+            exitCode: 2,
+            nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login', '--no-open', '--format', 'json'] },
+        });
 
         expect(storedCredentialFile(io)).toBe(existingCredential);
     });

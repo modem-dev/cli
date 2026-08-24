@@ -89,13 +89,14 @@ describe('real filesystem command output containment', () => {
             expect(shortWriteCallCount).toBeGreaterThan(2);
             expect((await stat(completedPath)).mode & 0o777).toBe(0o600);
             expect(await readFile(completedPath)).toEqual(expectedContents);
-            expect(JSON.parse(stdout.join(''))).toMatchObject({
+            const receipt = JSON.parse(stdout.join(''));
+            expect(receipt).toMatchObject({
                 path: completedPath,
                 format: 'raw',
                 byte_count: expectedContents.byteLength,
                 sha256: createHash('sha256').update(expectedContents).digest('hex'),
-                next_steps: [{ argv: expect.arrayContaining(['--artifact-format', 'raw']) }],
             });
+            expect(receipt).not.toHaveProperty('next_steps');
         } finally {
             await rm(root, { recursive: true, force: true });
         }

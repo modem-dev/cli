@@ -3,7 +3,7 @@ import { createModemCliCommand } from '../commands/api-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, type TestCliIo } from '../core/test-cli-io.ts';
-import type { CliFetch } from '../http/http-transport.ts';
+import { MAX_HTTP_RESPONSE_BODY_BYTES, type CliFetch } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import {
@@ -51,6 +51,10 @@ function parseTestSuccess(serialized: string, dataSchema: z.ZodType, metaSchema:
 function requireCliExit(cause: unknown): CliExit {
     if (cause instanceof CliExit) return cause;
     throw new Error('Expected command to throw CliExit', { cause });
+}
+
+function getRecoveryArtifactPaths(io: TestCliIo): string[] {
+    return [...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
 }
 
 /** Creates the public command tree with the production mutation organization preflight. */
@@ -339,7 +343,7 @@ describe('Modem agent-first commands', () => {
         await expect(command.parseAsync(['node', 'modem', 'describe', 'topics'])).rejects.toMatchObject({
             code: 'CLI_COMMAND_ACTION_REQUIRED',
             safeDetails: { candidates: expect.arrayContaining(['topics list', 'topics update']) },
-            nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list', 'topics'] }],
+            nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', 'topics'] },
         } satisfies Partial<CliExit>);
     });
 
@@ -350,7 +354,7 @@ describe('Modem agent-first commands', () => {
         await expect(command.parseAsync(['node', 'modem', 'describe', 'artifact'])).rejects.toMatchObject({
             code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
             safeDetails: { resources: expect.arrayContaining(['topics', 'companies']) },
-            nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list'] }],
+            nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list'] },
         } satisfies Partial<CliExit>);
     });
 
@@ -776,7 +780,7 @@ describe('Modem agent-first commands', () => {
                 '--json',
             ]),
         ).rejects.toMatchObject({ code: 'CLI_PATH_PARAMETER_VALIDATION_FAILED' });
-        expect([...io.files.keys()].filter((filePath) => filePath.includes('/replay/'))).toEqual([]);
+        expect(getRecoveryArtifactPaths(io)).toEqual([]);
     });
 
     it('rejects invalid nested query values locally with JSON Schema field issues', async () => {
@@ -1239,7 +1243,7 @@ describe('Modem agent-first commands', () => {
         expect(stderrFailure).toMatchObject({ ok: false, error: { code: 'UPSTREAM_FAILED' } });
     });
 
-    it('retains partial batch results, reports counts, exits nonzero, and provides a failed-only retry argv', async () => {
+    it('retains partial batch results but omits retry without structured row retryability', async () => {
         const io = createAuthenticatedTestCliIo();
         const command = createAgentTestCommand(io, async () =>
             Response.json({
@@ -1268,7 +1272,7 @@ describe('Modem agent-first commands', () => {
             code: 'CLI_BATCH_PARTIAL_FAILURE',
             exitCode: 1,
             outputAlreadyWritten: false,
-            nextSteps: [expect.objectContaining({ action: 'retry_failed_items' })],
+            nextStep: undefined,
         } satisfies Partial<CliExit>);
 
         // Exactly what the bootstrap does with a caught CliExit, so this asserts on emitted bytes.
@@ -1288,7 +1292,6 @@ describe('Modem agent-first commands', () => {
                         }),
                     }),
                 }),
-                next_steps: z.array(testNextStepSchema),
             }),
         );
         expect(payload.error.details.results).toHaveLength(2);
@@ -1297,16 +1300,8 @@ describe('Modem agent-first commands', () => {
             failure_count: 1,
             failed_identifiers: [{ index: 1, field: 'personId', value: '202' }],
         });
-        const retryArgv = payload.next_steps[0]?.argv ?? [];
-        expect(payload.next_steps[0]?.action).toBe('retry_failed_items');
-        expect(retryArgv.slice(0, 3)).toEqual(['modem', 'people', 'bulk-update']);
-        const retryInput = retryArgv[retryArgv.indexOf('--input') + 1] ?? '';
-        expect(retryInput).toMatch(/^@/u);
-        expect(JSON.parse(await io.readFile(retryInput.slice(1)))).toEqual({
-            people: [{ personId: '202', displayName: 'Missing' }],
-        });
-        expect(retryArgv).not.toContain('--idempotency-key');
-        expect(retryArgv).not.toContain('--output-file');
+        expect(payload).not.toHaveProperty('next_steps');
+        expect(getRecoveryArtifactPaths(io)).toEqual([]);
     });
 
     it('keeps an explicit success output path untouched when a batch partially fails', async () => {
@@ -1349,18 +1344,10 @@ describe('Modem agent-first commands', () => {
                         batch_summary: z.object({ failure_count: z.number() }),
                     }),
                 }),
-                next_steps: z.array(testNextStepSchema),
             }),
         );
         expect(failure.error.details.batch_summary.failure_count).toBe(1);
-        expect(failure.next_steps.map(({ action }) => action)).toEqual(['retry_failed_items']);
-        const receiptRetryArgv = failure.next_steps[0]?.argv ?? [];
-        expect(receiptRetryArgv).not.toContain('--output-file');
-        const receiptRetryInput = receiptRetryArgv[receiptRetryArgv.indexOf('--input') + 1] ?? '';
-        expect(receiptRetryInput).toMatch(/^@/u);
-        expect(JSON.parse(await io.readFile(receiptRetryInput.slice(1)))).toEqual({
-            people: [{ personId: '202', displayName: 'Missing' }],
-        });
+        expect(failure).not.toHaveProperty('next_steps');
 
         expect(io.files.has('/workspace/batch.json')).toBe(false);
     });
@@ -1396,10 +1383,9 @@ describe('Modem agent-first commands', () => {
             z.object({
                 ok: z.literal(false),
                 error: z.object({ details: z.object({ artifact: z.object({ path: z.string(), automatic: z.literal(true) }) }) }),
-                next_steps: z.array(testNextStepSchema),
             }),
         );
-        expect(failure.next_steps.map(({ action }) => action)).toEqual(['read_output_artifact', 'retry_failed_items']);
+        expect(failure).not.toHaveProperty('next_steps');
         expect(io.files.has(failure.error.details.artifact.path)).toBe(true);
     });
 
@@ -1415,10 +1401,6 @@ describe('Modem agent-first commands', () => {
                 { companyId: '102', success: false, error: 'Company not found' },
                 { companyId: '103', success: false, error: 'Company is already merged' },
             ],
-            expectedRetryInput: {
-                targetCompanyId: '100',
-                sourceCompanyIds: ['102', '103'],
-            },
             expectedIdentifiers: [
                 { index: 1, field: 'companyId', value: '102' },
                 { index: 2, field: 'companyId', value: '103' },
@@ -1434,15 +1416,11 @@ describe('Modem agent-first commands', () => {
                 { personId: '201', success: true },
                 { personId: '202', success: false, error: 'Person not found' },
             ],
-            expectedRetryInput: {
-                targetPersonId: '200',
-                sourcePersonIds: ['202'],
-            },
             expectedIdentifiers: [{ index: 1, field: 'personId', value: '202' }],
         },
     ])(
-        'retries only failed $resource merge sources while preserving the target and mergedCount',
-        async ({ resource, input, results, expectedRetryInput, expectedIdentifiers }) => {
+        'retains failed $resource merge details without inventing retryability',
+        async ({ resource, input, results, expectedIdentifiers }) => {
             const io = createAuthenticatedTestCliIo();
             const command = createAgentTestCommand(io, async () => Response.json({ mergedCount: 1, results }));
 
@@ -1456,7 +1434,7 @@ describe('Modem agent-first commands', () => {
             expect(error).toMatchObject({
                 code: 'CLI_BATCH_PARTIAL_FAILURE',
                 exitCode: 1,
-                nextSteps: [expect.objectContaining({ action: 'retry_failed_items' })],
+                nextStep: undefined,
             } satisfies Partial<CliExit>);
             writeCliFailure(io, requireCliExit(error), 'json');
             const payload = parseTestJson(
@@ -1475,12 +1453,7 @@ describe('Modem agent-first commands', () => {
             expect(payload.error.details.results).toEqual(results);
             expect(payload.error.details.batch_summary.failed_identifiers).toEqual(expectedIdentifiers);
 
-            const retryArgv = requireCliExit(error).nextSteps[0]?.argv ?? [];
-            const retryInputReference = retryArgv[retryArgv.indexOf('--input') + 1] ?? '';
-            expect(retryInputReference).toMatch(/^@/u);
-            expect(JSON.parse(await io.readFile(retryInputReference.slice(1)))).toEqual(expectedRetryInput);
-            expect(retryArgv).toContain('--input-sha256');
-            expect(retryArgv).not.toContain('--idempotency-key');
+            expect(payload).not.toHaveProperty('next_steps');
         },
     );
 
@@ -1511,16 +1484,125 @@ describe('Modem agent-first commands', () => {
             code: 'CLI_NETWORK_REQUEST_FAILED',
             retryable: true,
             idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/),
-            nextSteps: expect.arrayContaining([expect.objectContaining({ action: 'retry_request' })]),
+            nextStep: expect.objectContaining({ action: 'retry_request' }),
         } satisfies Partial<CliExit>);
         const cliError = requireCliExit(error);
-        const retryArgv = cliError.nextSteps[0]?.argv ?? [];
+        const retryArgv = cliError.nextStep?.argv ?? [];
         expect(retryArgv.slice(0, 4)).toEqual(['modem', 'topics', 'update', '11111111-1111-4111-8111-111111111111']);
         expect(retryArgv[retryArgv.indexOf('--idempotency-key') + 1]).toBe(cliError.idempotencyKey);
         expect(retryArgv[retryArgv.indexOf('--input') + 1]).toMatch(/^@/u);
         expect(retryArgv).toContain('--input-sha256');
         expect(retryArgv[retryArgv.indexOf('--expected-org-id') + 1]).toBe('org-test');
         expect(JSON.stringify(retryArgv)).not.toContain('{"priority":"high"}');
+        expect(getRecoveryArtifactPaths(io)).toHaveLength(1);
+    });
+
+    it.each([
+        { name: 'an unauthorized response', failure: 'unauthorized', extraArguments: [], code: 'UNAUTHORIZED', nextAction: 'authenticate' },
+        {
+            name: 'a non-idempotent transport failure',
+            failure: 'transport',
+            extraArguments: ['--no-idempotency'],
+            code: 'CLI_NETWORK_REQUEST_FAILED',
+            nextAction: undefined,
+        },
+    ])('removes unreferenced recovery input after $name', async ({ failure, extraArguments, code, nextAction }) => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            if (failure === 'unauthorized') {
+                return Response.json({ code: 'UNAUTHORIZED', message: 'Invalid credential' }, { status: 401 });
+            }
+            throw new Error('connection closed');
+        });
+
+        const error = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                ...extraArguments,
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+
+        expect(error).toMatchObject({ code });
+        expect(requireCliExit(error).nextStep?.action).toBe(nextAction);
+        expect(getRecoveryArtifactPaths(io)).toEqual([]);
+    });
+
+    it('provides one exact retry step for a generated read without caller-supplied input', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('read connection closed');
+        });
+
+        const error = await command.parseAsync(['node', 'modem', 'companies', 'get', '101', '--format', 'json']).then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+
+        expect(error).toMatchObject({
+            code: 'CLI_NETWORK_REQUEST_FAILED',
+            retryable: true,
+            nextStep: {
+                action: 'retry_request',
+                argv: ['modem', 'companies', 'get', '101', '--format', 'json'],
+            },
+        } satisfies Partial<CliExit>);
+    });
+
+    it('omits generated-read retry for a non-retryable transport failure', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response(new Uint8Array(MAX_HTTP_RESPONSE_BODY_BYTES + 1)));
+
+        const error = await command.parseAsync(['node', 'modem', 'companies', 'get', '101', '--format', 'json']).then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+
+        expect(error).toMatchObject({ code: 'CLI_HTTP_RESPONSE_TOO_LARGE', retryable: undefined, nextStep: undefined });
+    });
+
+    it('omits generated-read retry when it would expose caller-supplied input', async () => {
+        const privateSearch = 'private customer search';
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('read connection closed');
+        });
+
+        const error = await command
+            .parseAsync(['node', 'modem', 'topics', 'list', '--input', JSON.stringify({ search: privateSearch }), '--format', 'json'])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+
+        expect(error).toMatchObject({ code: 'CLI_NETWORK_REQUEST_FAILED', retryable: true, nextStep: undefined });
+        expect(JSON.stringify(error)).not.toContain(privateSearch);
+    });
+
+    it.each([
+        ['an all-pages request', ['topics', 'list', '--all', '--format', 'json']],
+        ['a JSONL stream', ['topics', 'list', '--format', 'jsonl']],
+        ['a jq projection', ['companies', 'get', '101', '--jq', '.data.id']],
+    ])('omits generated-read retry when %s cannot be reconstructed exactly', async (_name, arguments_) => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('read connection closed');
+        });
+
+        const error = await command.parseAsync(['node', 'modem', ...arguments_]).then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+
+        expect(error).toMatchObject({ code: 'CLI_NETWORK_REQUEST_FAILED', retryable: true, nextStep: undefined });
     });
 
     it('supports compact, input-only, and jq-projected command descriptions', async () => {
@@ -1712,7 +1794,7 @@ describe('Modem agent-first commands', () => {
                     code: z.string(),
                     details: testAgentJsonObjectSchema,
                 }),
-                next_steps: z.array(testNextStepSchema),
+                next_steps: z.tuple([testNextStepSchema]),
             }),
         );
         expect(failure.error.details).toMatchObject({
@@ -1761,7 +1843,7 @@ describe('Modem agent-first commands', () => {
             idempotencyKey: 'jq-applied-key',
             safeDetails: expect.objectContaining({ request_outcome: 'applied' }),
         });
-        expect(JSON.stringify(requireCliExit(error).nextSteps)).not.toContain(expression);
+        expect(JSON.stringify(requireCliExit(error).nextStep)).not.toContain(expression);
         expect(JSON.stringify(error)).not.toContain('private response reflection');
     });
 
@@ -1852,7 +1934,7 @@ describe('Modem agent-first commands', () => {
             }),
         } satisfies Partial<CliExit>);
         const cliError = requireCliExit(error);
-        expect(cliError.nextSteps[0]).toMatchObject({
+        expect(cliError.nextStep).toMatchObject({
             action: 'replay_request',
             argv: expect.arrayContaining(['--idempotency-key', 'malformed-response-key']),
         });
@@ -1906,8 +1988,8 @@ describe('Modem agent-first commands', () => {
             }),
         } satisfies Partial<CliExit>);
         const cliError = requireCliExit(error);
-        expect(cliError.nextSteps.map(({ action }) => action)).toContain('replay_request');
-        expect(cliError.nextSteps.map(({ action }) => action)).not.toContain('retry_failed_items');
+        expect(cliError.nextStep).toBeUndefined();
+        expect(getRecoveryArtifactPaths(io)).toEqual([]);
         expect(io.stdout.join('')).toBe('');
     });
 
@@ -1947,7 +2029,8 @@ describe('Modem agent-first commands', () => {
                 binding_reason: 'merge_result_identifier_mismatch',
             }),
         } satisfies Partial<CliExit>);
-        expect(requireCliExit(error).nextSteps.map(({ action }) => action)).not.toContain('retry_failed_items');
+        expect(requireCliExit(error).nextStep).toBeUndefined();
+        expect(getRecoveryArtifactPaths(io)).toEqual([]);
     });
 
     it('rejects the removed description fields option', async () => {

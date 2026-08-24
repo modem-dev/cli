@@ -1,6 +1,12 @@
 import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
-import { CliExit, mapHttpStatusToExitCode, type CliFieldIssue, type CliNextStep } from '../core/cli-errors.ts';
+import {
+    CliExit,
+    createAuthenticationNextStep,
+    mapHttpStatusToExitCode,
+    type CliFieldIssue,
+    type CliNextStep,
+} from '../core/cli-errors.ts';
 import {
     parseDecodedJsonText,
     redactDecodedJsonSecrets,
@@ -34,9 +40,6 @@ export const HTTP_RESPONSE_HEADER_TIMEOUT_MS = 30_000;
 export const HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS = 30_000;
 /** Absolute deadline for consuming one response body after its headers arrive. */
 export const HTTP_RESPONSE_BODY_TOTAL_TIMEOUT_MS = 5 * 60_000;
-/** Largest numeric Retry-After delay emitted as executable sleep guidance. */
-export const MAX_EXECUTABLE_RETRY_AFTER_SECONDS = 5 * 60;
-
 const apiErrorBodySchema = z.object({
     code: z.string().optional(),
     message: z.string().optional(),
@@ -70,7 +73,7 @@ interface ClassifiedApiExitDetails {
     idempotencyKey?: string;
     safeDetails?: SafeErrorDetails;
     fieldIssues?: readonly CliFieldIssue[];
-    nextSteps: readonly CliNextStep[];
+    nextStep?: CliNextStep;
 }
 
 // The transport's shapes live in `http-contracts.ts` so the dependency-injection seam and the output
@@ -80,11 +83,9 @@ export type { CliFetch, CliHttpResponse } from './http-contracts.ts';
 
 export interface ClassifyApiResponseOptions {
     readonly secrets?: readonly string[];
-    readonly nextSteps?: readonly CliNextStep[];
+    readonly nextStep?: CliNextStep;
     readonly retryNextStep?: CliNextStep;
     readonly idempotencyKey?: string;
-    /** Disables executable retry guidance when replaying the request would be unsafe. */
-    readonly allowRetryNextSteps?: boolean;
     /** Disables retryability itself when repeating an ambiguous mutation could duplicate a side effect. */
     readonly allowRetry?: boolean;
 }
@@ -211,17 +212,8 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
     const retryable = options.allowRetry !== false && isRetryableHttpStatus(response.status);
     const retryAfter = sanitizeResponseMetadata(response.headers.get('retry-after'), secrets);
     const requestId = sanitizeResponseMetadata(response.headers.get('request-id') ?? response.headers.get('x-request-id'), secrets);
-    // A 401 is nearly always a dead credential, so lead with the command that replaces one.
-    const defaultNextSteps = response.status === 401 ? [{ action: 'authenticate', argv: ['modem', 'auth', 'login'] }] : [];
-    const waitBeforeRetryStep = createWaitBeforeRetryStep(response.status, retryAfter);
-    const retryNextSteps =
-        options.allowRetryNextSteps === false
-            ? []
-            : retryable && options.retryNextStep !== undefined
-              ? [options.retryNextStep]
-              : waitBeforeRetryStep === undefined
-                ? []
-                : [waitBeforeRetryStep];
+    let nextStep = retryable ? (options.retryNextStep ?? options.nextStep) : options.nextStep;
+    if (response.status === 401 && nextStep?.action !== 'authenticate') nextStep = createAuthenticationNextStep();
 
     const exitDetails: ClassifiedApiExitDetails = {
         code: serverError?.code ?? `HTTP_${response.status}`,
@@ -229,7 +221,7 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
         retryAfter,
         requestId,
         fieldIssues: serverError?.fieldIssues,
-        nextSteps: [...(options.nextSteps ?? []), ...retryNextSteps, ...defaultNextSteps],
+        nextStep,
     };
     if (retryable) exitDetails.retryable = true;
     if (retryable && options.idempotencyKey !== undefined) exitDetails.idempotencyKey = options.idempotencyKey;
@@ -354,14 +346,6 @@ function approximateFieldIssueBytes(issue: CliFieldIssue): number {
 /** Marks statuses where an idempotent or idempotency-keyed retry can reasonably recover. */
 function isRetryableHttpStatus(status: number): boolean {
     return status === 408 || status === 429 || status >= 500;
-}
-
-/** Converts a bounded numeric Retry-After into safe executable guidance while retaining larger raw metadata separately. */
-function createWaitBeforeRetryStep(status: number, retryAfter: string | undefined): CliNextStep | undefined {
-    if (status !== 429 || retryAfter === undefined || !/^\d+$/u.test(retryAfter)) return undefined;
-    const delaySeconds = Number(retryAfter);
-    if (!Number.isSafeInteger(delaySeconds) || delaySeconds > MAX_EXECUTABLE_RETRY_AFTER_SECONDS) return undefined;
-    return { action: 'wait_before_retry', argv: ['sleep', String(delaySeconds)] };
 }
 
 /** Makes an untrusted server message terminal-inert and bounds it before presentation. */

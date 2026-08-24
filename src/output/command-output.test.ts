@@ -187,10 +187,9 @@ describe.each([
 
         expect(io.files.get(expectedPath)).toBe('first-second');
         expectRawReceiptPathRendering(io.stdout.join(''), expectedPath, stdoutIsTTY);
-        expect(JSON.parse(io.stdout.join(''))).toMatchObject({
-            format: 'raw',
-            next_steps: [{ argv: expect.arrayContaining(['--artifact-format', 'raw']) }],
-        });
+        const receipt = JSON.parse(io.stdout.join(''));
+        expect(receipt).toMatchObject({ format: 'raw' });
+        expect(receipt).not.toHaveProperty('next_steps');
         expect(io.stderr).toEqual([]);
     });
 });

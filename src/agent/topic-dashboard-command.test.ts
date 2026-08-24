@@ -94,7 +94,7 @@ describe('topic dashboard commands', () => {
         await expect(command.parseAsync(['node', 'modem', ...arguments_])).rejects.toMatchObject({
             code: 'CLI_ORG_SLUG_REQUIRED',
             exitCode: 3,
-            nextSteps: [{ action: 'show_topic_url_help', argv: ['modem', 'topics', 'url', '--help'] }],
+            nextStep: { action: 'show_help', argv: ['modem', 'topics', 'url', '--help'] },
         } satisfies Partial<CliExit>);
         expect(fetchCalls).toBe(0);
     });

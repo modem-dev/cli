@@ -1,5 +1,5 @@
 import { inspect } from 'node:util';
-import { CliExit } from '../core/cli-errors.ts';
+import { CliExit, createAuthenticationNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { readStoredCredential } from './credential-store.ts';
 
@@ -39,7 +39,7 @@ export async function resolveCliCredential(io: CliIo): Promise<RedactedCredentia
     if (storedCredential === undefined) {
         throw new CliExit('Stored Modem credential is missing or invalid; run `modem auth login`', 2, {
             code: 'CLI_AUTH_REQUIRED',
-            nextSteps: [{ action: 'authenticate', argv: ['modem', 'auth', 'login'] }],
+            nextStep: createAuthenticationNextStep(),
         });
     }
     return new RedactedCredential(storedCredential.api_key);

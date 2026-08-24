@@ -18,7 +18,7 @@ try {
     if (canonicalHelpArgv !== undefined) {
         throw new CliExit('Positional help is not supported; append --help to the command path', 3, {
             code: 'CLI_USAGE_ERROR',
-            nextSteps: [{ action: 'show_help', argv: canonicalHelpArgv }],
+            nextStep: { action: 'show_help', argv: canonicalHelpArgv },
         });
     }
     const commandRoute = resolveCliCommandRoute(program, arguments_);
@@ -34,14 +34,7 @@ try {
         writeCliFailure(io, error, requestedFormat);
         process.exitCode = error.exitCode;
     } else {
-        writeCliFailure(
-            io,
-            new CliExit('Unexpected CLI failure', 1, {
-                code: 'CLI_UNEXPECTED_FAILURE',
-                nextSteps: [{ action: 'show_help', argv: ['modem', '--help'] }],
-            }),
-            requestedFormat,
-        );
+        writeCliFailure(io, new CliExit('Unexpected CLI failure', 1, { code: 'CLI_UNEXPECTED_FAILURE' }), requestedFormat);
         process.exitCode = 1;
     }
 }
@@ -50,7 +43,7 @@ try {
 function normalizeCommanderError(error: CommanderError, helpArgv: readonly string[]): CliExit {
     return new CliExit(error.message.replace(/^error:\s*/u, ''), 3, {
         code: getCommanderCliErrorCode(error.code),
-        nextSteps: [{ action: 'show_help', argv: helpArgv }],
+        nextStep: { action: 'show_help', argv: helpArgv },
     });
 }
 
@@ -113,7 +106,7 @@ function createUnknownCommandError(route: CliCommandRoute): CliExit {
     return new CliExit(message, 3, {
         code: route.commandPath.length === 0 ? 'CLI_COMMAND_UNKNOWN' : 'CLI_COMMAND_ACTION_UNKNOWN',
         safeDetails: { command_path: route.commandPath, candidates: route.candidates },
-        nextSteps: [{ action: 'show_help', argv: helpCommand }],
+        nextStep: { action: 'show_help', argv: helpCommand },
     });
 }
 

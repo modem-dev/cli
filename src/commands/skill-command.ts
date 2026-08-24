@@ -114,7 +114,7 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         throw new CliExit(`Skill install target already exists and was not replaced: ${installPath}`, 3, {
             code: 'CLI_SKILL_INSTALL_CONFLICT',
             safeDetails: { path: installPath, status },
-            nextSteps: [{ action: 'inspect_skill_status', argv: ['modem', 'skill', 'status', '--json'] }],
+            nextStep: { action: 'inspect_skill_status', argv: ['modem', 'skill', 'status', '--json'] },
         });
     }
 
@@ -122,7 +122,7 @@ async function installBundledSkill(options: SkillInstallOptions, dependencies: C
         throw new CliExit(`Stale skill link was not repaired automatically: ${installPath}`, 3, {
             code: 'CLI_SKILL_STALE_LINK_REPAIR_REFUSED',
             safeDetails: { path: installPath, status, previous_target: state.kind === 'symlink' ? state.target : undefined },
-            nextSteps: [{ action: 'inspect_skill_status', argv: ['modem', 'skill', 'status', '--json'] }],
+            nextStep: { action: 'inspect_skill_status', argv: ['modem', 'skill', 'status', '--json'] },
         });
     }
 

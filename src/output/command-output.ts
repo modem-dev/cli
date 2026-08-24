@@ -3,7 +3,7 @@ import { constants, link, lstat, open, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-transport.ts';
 import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from '../safety/fs-containment.ts';
@@ -19,7 +19,7 @@ import {
 import { projectCliSuccessWithJq } from './jq-output.ts';
 
 const DEFAULT_OUTPUT_BUDGET_BYTES = 40_000;
-/** Default chunk size for `modem artifact read`, also baked into the continuation argv this module emits. */
+/** Default chunk size for `modem artifact read`. */
 export const DEFAULT_ARTIFACT_READ_BYTES = 16_384;
 const positiveIntegerSchema = z.coerce.number().int().positive();
 
@@ -48,12 +48,6 @@ export interface CommandPayloadOptions<Payload, JsonLine = Payload> {
         readonly complete: boolean;
     };
     readonly jsonLines?: readonly JsonLine[];
-    /**
-     * Recovery steps appended to the receipt when the payload is written somewhere the caller cannot see.
-     *
-     * A command whose payload carries its own `next_steps` still owes them to a caller reading only stdout.
-     */
-    readonly nextSteps?: readonly CliNextStep[];
 }
 
 /** Receipt returned when output is deliberately written outside agent context. */
@@ -69,7 +63,6 @@ export interface CliOutputReceipt {
     readonly byte_count: number;
     readonly sha256: string;
     readonly automatic: boolean;
-    readonly next_steps?: readonly CliNextStep[];
 }
 
 /** Writes a full failure envelope to an explicit or automatic artifact and returns its compact receipt. */
@@ -97,29 +90,6 @@ export async function externalizeCliFailureEnvelope(
         });
     }
     return { path: outputPath, format: 'json', byte_count: byteCount, sha256, automatic: true };
-}
-
-/** Creates the deterministic command that reads one output artifact from byte zero. */
-export function createArtifactReadNextStep(receipt: Pick<CliOutputReceipt, 'format' | 'path' | 'sha256'>): CliNextStep {
-    return {
-        action: 'read_output_artifact',
-        argv: [
-            'modem',
-            'artifact',
-            'read',
-            receipt.path,
-            '--max-bytes',
-            String(DEFAULT_ARTIFACT_READ_BYTES),
-            '--cursor',
-            '0',
-            '--sha256',
-            receipt.sha256,
-            '--artifact-format',
-            receipt.format,
-            '--format',
-            'json',
-        ],
-    };
 }
 
 /** Incremental writer for a large successful raw response reserved before the request starts. */
@@ -265,27 +235,6 @@ function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number,
         byte_count: byteCount,
         sha256,
         automatic: false,
-        next_steps: [
-            {
-                action: 'read_output_artifact',
-                argv: [
-                    'modem',
-                    'artifact',
-                    'read',
-                    outputPath,
-                    '--max-bytes',
-                    String(DEFAULT_ARTIFACT_READ_BYTES),
-                    '--cursor',
-                    '0',
-                    '--sha256',
-                    sha256,
-                    '--artifact-format',
-                    'raw',
-                    '--format',
-                    'json',
-                ],
-            },
-        ],
     };
     writeCliOutputReceipt(io, receipt);
 }
@@ -366,7 +315,6 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
                 limit: options.pagination?.limit,
                 pages_fetched: options.pagination?.pagesFetched,
                 complete: options.pagination?.complete,
-                next_steps: [createArtifactReadNextStep({ path: outputPath, sha256, format: extension }), ...(options.nextSteps ?? [])],
             });
             return;
         }

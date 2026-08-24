@@ -113,10 +113,7 @@ export interface AgentCommandOptions {
     readonly outputFile?: string;
 }
 
-/**
- * Builds a self-contained argv that replays the validated request. The resolved input is inlined
- * rather than referencing stdin or a file, so a recovery step still runs long after this process.
- */
+/** Builds deterministic replay argv, using a digest-bound input reference when one is available. */
 export function createAgentExecutionArgv(
     definition: AgentCommandDefinition,
     pathId: string | undefined,

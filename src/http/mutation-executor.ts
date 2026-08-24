@@ -7,7 +7,6 @@ const jsonObjectSchema = z.record(z.string(), z.unknown());
 
 interface MutationResponseClassificationOptions {
     readonly secrets: readonly string[];
-    readonly nextSteps?: readonly CliNextStep[];
     readonly retryNextStep?: CliNextStep;
     readonly idempotencyKey?: string;
 }
@@ -26,16 +25,12 @@ export interface IdempotentMutationRequest {
     readonly secrets: readonly string[];
     readonly idempotencyKey?: string;
     readonly retryStep?: CliNextStep;
-    readonly failureNextSteps?: readonly CliNextStep[];
 }
 
 /** Sends and classifies a mutation while preserving the same replay key after ambiguous transport failure. */
 export async function executeIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
     const response = await sendIdempotentMutation(request);
-    let classificationOptions: MutationResponseClassificationOptions = {
-        secrets: request.secrets,
-        nextSteps: request.failureNextSteps,
-    };
+    let classificationOptions: MutationResponseClassificationOptions = { secrets: request.secrets };
     if (request.retryStep !== undefined) {
         classificationOptions = { ...classificationOptions, retryNextStep: request.retryStep };
     }
@@ -60,7 +55,7 @@ export async function sendIdempotentMutation(request: IdempotentMutationRequest)
                 request_outcome: 'unknown',
                 idempotency_key: request.idempotencyKey,
             }),
-            nextSteps: [request.retryStep, ...cause.nextSteps],
+            nextStep: request.retryStep,
             cause,
         });
     }
@@ -76,7 +71,6 @@ export function createAppliedMutationOutputFailure<Cause>(
     replayStep: CliNextStep | undefined,
 ): Cause | CliExit {
     if (!(cause instanceof CliExit) || cause.outputAlreadyWritten) return cause;
-    const replaySteps = replayStep === undefined ? [] : [replayStep];
     let outcomeFields: MutationOutcomeFields = {
         request_outcome: 'applied',
         request_status: response.status,
@@ -91,7 +85,7 @@ export function createAppliedMutationOutputFailure<Cause>(
         retryAfter: response.headers.get('retry-after') ?? undefined,
         idempotencyKey,
         safeDetails: mergeSafeDetails(cause.safeDetails, outcomeFields),
-        nextSteps: [...replaySteps, ...cause.nextSteps],
+        nextStep: replayStep,
         cause,
     });
 }

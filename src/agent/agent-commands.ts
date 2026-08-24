@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL, resolveCliCredential, type RedactedCredential } from '../auth/cli-config.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, routeJsonlStreamFailure, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, replaceCliFailureNextStep, routeJsonlStreamFailure, type CliNextStep } from '../core/cli-errors.ts';
 import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../http/http-transport.ts';
 import { applyApiIdempotencyKey } from '../http/idempotency-key.ts';
 import {
@@ -18,12 +18,7 @@ import {
     writeJsonPayload,
     type CliSuccessMeta,
 } from '../output/cli-output.ts';
-import {
-    assertCommandOutputWritable,
-    createArtifactReadNextStep,
-    externalizeCliFailureEnvelope,
-    writeBoundedCommandPayload,
-} from '../output/command-output.ts';
+import { assertCommandOutputWritable, externalizeCliFailureEnvelope, writeBoundedCommandPayload } from '../output/command-output.ts';
 import { addJqOutputOption } from '../output/jq-output.ts';
 import {
     assertRecoveryArtifactFresh,
@@ -37,7 +32,6 @@ import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import { summarizeOpaqueBody } from '../safety/secret-redaction.ts';
 import {
     createAgentExecutionArgv,
-    describeCommandNextStep,
     agentJsonObjectSchema,
     agentJsonValueSchema,
     assertAgentResponseJsonWithinBudget,
@@ -48,7 +42,6 @@ import {
 import { registerAgentCommandDescription, registerAgentCommandDiscovery } from './agent-discovery.ts';
 import {
     createBatchMutationSummary,
-    createFailedBatchRetryInput,
     createHistoryTruncationAnnotation,
     getBatchMutationResultRequirement,
     prepareAgentResponseItems,
@@ -277,11 +270,6 @@ async function executeAgentEndpointCommand(
     assertAgentCommandPathParameter(definition, pathId);
     if (options.includeUrl) resolveTopicDashboardLocation(options, dependencies.io);
     const requestPath = resolveAgentCommandPath(definition, pathId);
-    const recoveryInput =
-        definition.sideEffect === 'mutation' && resolvedInput !== undefined
-            ? await createRecoveryInputReference(dependencies.io, resolvedInput.originalSource, resolvedInput.rawText)
-            : undefined;
-
     if (options.dryRun) {
         await writeAgentDryRun(definition, requestPath, input, options, dependencies);
         return;
@@ -293,34 +281,45 @@ async function executeAgentEndpointCommand(
     const credential = await resolveCliCredential(dependencies.io);
     let executionOptions = options;
     if (definition.sideEffect === 'mutation') {
-        const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential, [
-            describeCommandNextStep(definition),
-        ]);
+        const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential);
         assertExpectedOrganizationId(options.expectedOrgId, identity.organization.id);
         executionOptions = { ...options, expectedOrgId: identity.organization.id };
     }
+    const recoveryInput =
+        definition.sideEffect === 'mutation' && resolvedInput !== undefined
+            ? await createRecoveryInputReference(dependencies.io, resolvedInput.originalSource, resolvedInput.rawText)
+            : undefined;
     if (definition.paginated && (executionOptions.all || executionOptions.format === 'jsonl')) {
         await executeAllPages(definition, requestPath, input, executionOptions, credential, dependencies);
         return;
     }
 
-    const { response, idempotencyKey } = await sendClassifiedAgentRequest(
-        definition,
-        pathId,
-        requestPath,
-        input,
-        executionOptions,
-        credential,
-        dependencies,
-        recoveryInput,
-    );
+    let outcome: AgentRequestOutcome;
+    try {
+        outcome = await sendClassifiedAgentRequest(
+            definition,
+            pathId,
+            requestPath,
+            input,
+            executionOptions,
+            credential,
+            dependencies,
+            recoveryInput,
+        );
+    } catch (failure) {
+        if (recoveryInput !== undefined && !(failure instanceof CliExit && cliFailureReferencesRecoveryInput(failure, recoveryInput))) {
+            await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
+        }
+        throw failure;
+    }
+    const { response, idempotencyKey } = outcome;
     try {
         await writeAgentCommandResponse(definition, response, input, pathId, executionOptions, dependencies);
         if (recoveryInput !== undefined) {
             await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
         }
     } catch (error) {
-        throw createPostResponseMutationFailure(
+        const failure = createPostResponseMutationFailure(
             error,
             definition,
             pathId,
@@ -330,7 +329,16 @@ async function executeAgentEndpointCommand(
             idempotencyKey,
             recoveryInput,
         );
+        if (recoveryInput !== undefined && !cliFailureReferencesRecoveryInput(failure, recoveryInput)) {
+            await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
+        }
+        throw failure;
     }
+}
+
+/** Keeps a private recovery artifact only when the emitted command refers to that exact artifact. */
+function cliFailureReferencesRecoveryInput(failure: CliExit, recoveryInput: RecoveryInputReference): boolean {
+    return failure.nextStep?.argv.includes(recoveryInput.argument) === true;
 }
 
 /**
@@ -355,15 +363,14 @@ function createPostResponseMutationFailure(
             ? cause
             : new CliExit(`Generated command response could not be processed for ${definition.command}`, 1, {
                   code: 'CLI_RESPONSE_PROCESSING_FAILED',
-                  nextSteps: [describeCommandNextStep(definition)],
                   cause,
               });
     if (definition.sideEffect !== 'mutation' || failure.outputAlreadyWritten || failure.code === 'CLI_BATCH_PARTIAL_FAILURE') {
         return failure;
     }
 
-    const replayStep =
-        idempotencyKey === undefined
+    const replayStep: CliNextStep | undefined =
+        idempotencyKey === undefined || failure.code === 'CLI_BATCH_RESPONSE_INDETERMINATE'
             ? undefined
             : {
                   action: 'replay_request',
@@ -492,7 +499,6 @@ function parsePaginatedEnvelope(
     if (!envelopeResult.success) {
         throw new CliExit(`Paginated response is invalid for ${definition.command}`, 1, {
             code: 'CLI_PAGINATION_RESPONSE_INVALID',
-            nextSteps: [describeCommandNextStep(definition)],
         });
     }
     return envelopeResult.data;
@@ -512,8 +518,15 @@ async function sendClassifiedAgentRequest(
     const apiKey = credential.reveal();
     const request = createAgentRequestPlan(definition, requestPath, input, options, apiKey);
     const idempotencyKey = request.headers.get('Idempotency-Key') ?? undefined;
-    const retryStep =
-        definition.sideEffect === 'mutation' && idempotencyKey !== undefined
+    const canRetryRead =
+        definition.sideEffect === 'none' &&
+        options.input === undefined &&
+        !options.all &&
+        options.format !== 'jsonl' &&
+        options.jq === undefined;
+    const canRetryMutation = definition.sideEffect === 'mutation' && idempotencyKey !== undefined;
+    const retryStep: CliNextStep | undefined =
+        canRetryRead || canRetryMutation
             ? {
                   action: 'retry_request',
                   argv: createAgentExecutionArgv(definition, pathId, input, options, idempotencyKey, recoveryInput),
@@ -529,25 +542,36 @@ async function sendClassifiedAgentRequest(
         url: request.url,
         init: requestInit,
         secrets: [apiKey],
-        failureNextSteps: [describeCommandNextStep(definition)],
     };
     if (idempotencyKey !== undefined) mutationRequest = { ...mutationRequest, idempotencyKey };
     if (retryStep !== undefined) mutationRequest = { ...mutationRequest, retryStep };
     const response =
         definition.sideEffect === 'mutation'
             ? await executeIdempotentMutation(mutationRequest)
-            : classifyApiResponse(
-                  await sendApiRequest(dependencies.fetchImplementation, request.url, requestInit, {
-                      retryableTransportFailure: true,
-                  }),
-                  {
-                      secrets: [apiKey],
-                      nextSteps: [describeCommandNextStep(definition)],
-                  },
-              );
+            : await sendClassifiedAgentReadRequest(dependencies, request, requestInit, apiKey, retryStep);
 
     if (idempotencyKey === undefined) return { response };
     return { response, idempotencyKey };
+}
+
+/** Sends a generated read and attaches retry only when its exact argv contains no caller-supplied input. */
+async function sendClassifiedAgentReadRequest(
+    dependencies: CliCommandDependencies,
+    request: AgentRequestPlan,
+    requestInit: RequestInit,
+    apiKey: string,
+    retryStep: CliNextStep | undefined,
+): Promise<CliHttpResponse> {
+    let response: CliHttpResponse;
+    try {
+        response = await sendApiRequest(dependencies.fetchImplementation, request.url, requestInit, {
+            retryableTransportFailure: true,
+        });
+    } catch (cause) {
+        if (!(cause instanceof CliExit) || cause.retryable !== true || retryStep === undefined) throw cause;
+        throw replaceCliFailureNextStep(cause, retryStep);
+    }
+    return classifyApiResponse(response, { secrets: [apiKey], retryNextStep: retryStep });
 }
 
 /** Emits a no-network mutation request plan with a reusable idempotency key and executable argv. */
@@ -615,7 +639,6 @@ async function writeAgentCommandResponse(
         throw new CliExit(`Response is invalid for ${definition.command}`, 1, {
             code: 'CLI_RESPONSE_INVALID',
             safeDetails: summarizeOpaqueBody(response.headers, response.rawText),
-            nextSteps: [describeCommandNextStep(definition)],
         });
     }
 
@@ -624,7 +647,6 @@ async function writeAgentCommandResponse(
     if (!responsePayloadResult.success) {
         throw new CliExit(`Response is invalid for ${definition.command}`, 1, {
             code: 'CLI_RESPONSE_INVALID',
-            nextSteps: [describeCommandNextStep(definition)],
         });
     }
 
@@ -678,7 +700,7 @@ async function writeAgentCommandResponse(
         }
         const failedIndexes = batchResult.data.results.flatMap((result, index) => (result.success ? [] : [index]));
         if (failedIndexes.length > 0) {
-            await writeFailedBatchMutation(definition, response, batchResult.data, failedIndexes, input, pathId, options, dependencies);
+            await writeFailedBatchMutation(definition, response, batchResult.data, failedIndexes, input, options, dependencies);
             return;
         }
     }
@@ -719,7 +741,6 @@ function throwIndeterminateBatchResponse(
     throw new CliExit(`Batch mutation response cannot be bound to the original request for ${definition.command}`, 1, {
         code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
         safeDetails,
-        nextSteps: [describeCommandNextStep(definition)],
     });
 }
 
@@ -730,32 +751,11 @@ async function writeFailedBatchMutation(
     envelope: z.infer<typeof batchResultEnvelopeSchema>,
     failedIndexes: readonly number[],
     input: AgentJsonObject | undefined,
-    pathId: string | undefined,
     options: AgentCommandOptions,
     dependencies: CliCommandDependencies,
 ): Promise<never> {
     const { results } = envelope;
     const batchSummary = createBatchMutationSummary(definition, results, failedIndexes, input);
-    const retryInput = createFailedBatchRetryInput(definition, input, results, failedIndexes);
-    const retryInputText = retryInput === undefined ? undefined : JSON.stringify(retryInput);
-    const retryRecoveryInput =
-        retryInputText === undefined ? undefined : await createRecoveryInputReference(dependencies.io, retryInputText, retryInputText);
-    const nextSteps: CliNextStep[] =
-        retryInput === undefined
-            ? []
-            : [
-                  {
-                      action: 'retry_failed_items',
-                      argv: createAgentExecutionArgv(
-                          definition,
-                          pathId,
-                          retryInput,
-                          { ...options, outputFile: undefined },
-                          undefined,
-                          retryRecoveryInput,
-                      ),
-                  },
-              ];
     const message = `Batch mutation completed with ${batchSummary.failure_count} failed item${batchSummary.failure_count === 1 ? '' : 's'}`;
     const transportDetails = {
         code: 'CLI_BATCH_PARTIAL_FAILURE',
@@ -766,7 +766,6 @@ async function writeFailedBatchMutation(
     const failure = new CliExit(message, 1, {
         ...transportDetails,
         safeDetails: { ...envelope, batch_summary: batchSummary },
-        nextSteps,
     });
     const artifact = await externalizeCliFailureEnvelope(dependencies.io, createCliFailureEnvelope(failure), options.format);
     if (artifact === undefined) throw failure;
@@ -774,7 +773,6 @@ async function writeFailedBatchMutation(
     throw new CliExit(message, 1, {
         ...transportDetails,
         safeDetails: { artifact },
-        nextSteps: [createArtifactReadNextStep(artifact), ...nextSteps],
     });
 }
 

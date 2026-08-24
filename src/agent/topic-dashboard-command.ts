@@ -50,20 +50,20 @@ export function resolveTopicDashboardLocation(
 ): ResolvedTopicDashboardLocation {
     const rawOrganizationSlug = options.org ?? io.env.MODEM_ORG_SLUG;
     const retryWithOrganizationSlug: CliNextStep = {
-        action: 'show_topic_url_help',
+        action: 'show_help',
         argv: ['modem', 'topics', 'url', '--help'],
     };
     if (rawOrganizationSlug === undefined || rawOrganizationSlug.trim() === '') {
         throw new CliExit('Organization slug is required; use --org or set MODEM_ORG_SLUG', 3, {
             code: 'CLI_ORG_SLUG_REQUIRED',
-            nextSteps: [retryWithOrganizationSlug],
+            nextStep: retryWithOrganizationSlug,
         });
     }
     const organizationSlugResult = organizationSlugSchema.safeParse(rawOrganizationSlug);
     if (!organizationSlugResult.success) {
         throw new CliExit('Organization slug must contain only letters, numbers, and hyphens', 3, {
             code: 'CLI_ORG_SLUG_INVALID',
-            nextSteps: [retryWithOrganizationSlug],
+            nextStep: retryWithOrganizationSlug,
         });
     }
 

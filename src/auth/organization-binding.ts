@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit } from '../core/cli-errors.ts';
 import type { CliFetch } from '../http/http-contracts.ts';
 import { classifyApiResponse, sendApiRequest } from '../http/http-transport.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
@@ -16,7 +16,6 @@ export type OrganizationIdentity = z.infer<typeof organizationIdentitySchema>;
 export async function resolveCredentialOrganization(
     fetchImplementation: CliFetch,
     credential: RedactedCredential,
-    nextSteps: readonly CliNextStep[] = [],
 ): Promise<OrganizationIdentity> {
     const apiKey = credential.reveal();
     const response = classifyApiResponse(
@@ -29,13 +28,12 @@ export async function resolveCredentialOrganization(
             },
             { retryableTransportFailure: true },
         ),
-        { secrets: [apiKey], nextSteps },
+        { secrets: [apiKey] },
     );
     const result = organizationIdentitySchema.safeParse(response.parsedBody);
     if (!result.success) {
         throw new CliExit('The Modem API returned an unrecognized organization identity', 1, {
             code: 'CLI_ORGANIZATION_IDENTITY_INVALID',
-            nextSteps,
         });
     }
     return result.data;
@@ -47,6 +45,6 @@ export function assertExpectedOrganizationId(expectedOrganizationId: string | un
     throw new CliExit('The active Modem credential belongs to a different organization than this recovery step', 3, {
         code: 'CLI_ORGANIZATION_MISMATCH',
         safeDetails: { expected_organization_id: expectedOrganizationId, actual_organization_id: actualOrganizationId },
-        nextSteps: [{ action: 'verify_identity', argv: ['modem', 'whoami', '--json'] }],
+        nextStep: { action: 'verify_identity', argv: ['modem', 'whoami', '--json'] },
     });
 }

@@ -87,13 +87,13 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
                 throw new CliExit(`Action required for command resource: ${resource}`, 3, {
                     code: 'CLI_COMMAND_ACTION_REQUIRED',
                     safeDetails: { candidates },
-                    nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list', resource] }],
+                    nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', resource] },
                 });
             }
             throw new CliExit(`Unknown command: ${[resource, action].filter(Boolean).join(' ')}`, 3, {
                 code: 'CLI_COMMAND_UNKNOWN',
                 safeDetails: { candidates },
-                nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list', resource] }],
+                nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', resource] },
             });
         }
         if (options.compact && options.inputOnly) {
@@ -213,6 +213,6 @@ function filterAgentCommandDefinitions(resource: string | undefined): readonly A
     throw new CliExit(`Unknown command resource: ${resource}; expected ${resources.join(', ')}`, 3, {
         code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
         safeDetails: { resources },
-        nextSteps: [{ action: 'list_commands', argv: ['modem', 'commands', 'list'] }],
+        nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list'] },
     });
 }

@@ -145,8 +145,6 @@ interface ApiDryRunPayload {
         readonly command_spec_version: string;
     };
     readonly request: ApiDryRunRequestPayload;
-    recovery_input?: RecoveryInputReference;
-    next_steps?: readonly CliNextStep[];
 }
 
 /** Builds the Modem command tree without parsing process arguments or catching failures. */
@@ -238,7 +236,7 @@ Examples:
             const recoveryReference =
                 isMutation && idempotencyKey !== undefined ? (createdRecoveryReference ?? execution.sourceRecoveryReference) : undefined;
             const consumeRecoveryReference = createdRecoveryReference !== undefined || options.consumeReplay === true;
-            const retryStep =
+            const retryStep: CliNextStep | undefined =
                 recoveryReference === undefined
                     ? undefined
                     : {
@@ -251,7 +249,7 @@ Examples:
                               expectedOrganizationId,
                           ),
                       };
-            const appliedReplayStep =
+            const appliedReplayStep: CliNextStep | undefined =
                 recoveryReference === undefined
                     ? undefined
                     : {
@@ -291,7 +289,7 @@ Examples:
                     classificationOptions = { secrets: responseSecrets };
                 } else if (idempotencyKey === undefined) {
                     rawResponse = await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit);
-                    classificationOptions = { secrets: responseSecrets, allowRetry: false, allowRetryNextSteps: false };
+                    classificationOptions = { secrets: responseSecrets, allowRetry: false };
                 } else {
                     rawResponse = await sendIdempotentMutation({
                         fetchImplementation: dependencies.fetchImplementation,
@@ -469,7 +467,7 @@ async function resolveRawApiExecution(
     };
 }
 
-/** Emits the raw API request without credentials/network access and stores exact replay bytes outside stdout. */
+/** Emits a shape-only raw API request preview without credentials, network access, or recovery artifacts. */
 async function writeApiDryRun(
     execution: ResolvedRawApiExecution,
     options: ApiCommandOptions,
@@ -478,12 +476,6 @@ async function writeApiDryRun(
     const requestUrl = resolveApiRequestUrl(new URL(MODEM_PRODUCTION_API_URL), execution.path, execution.query);
     const headers = createApiRequestHeaders(execution.header);
     const body = await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256);
-    applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey, execution.idempotency);
-    const idempotencyKey = headers.get('Idempotency-Key') ?? undefined;
-    const recoveryReference =
-        !isMutationMethod(execution.method) || idempotencyKey !== undefined
-            ? await createRawApiRecoveryManifest(dependencies.io, createRawApiRecoveryState(execution, body, idempotencyKey))
-            : undefined;
     const safeBody = createSafeDryRunBody(headers, body);
     const apiRootUrl = new URL(MODEM_PRODUCTION_API_URL);
     const requestPathname = requestUrl.pathname.slice(apiRootUrl.pathname.length);
@@ -502,15 +494,6 @@ async function writeApiDryRun(
         metadata: { cli_version: MODEM_CLI_VERSION, command_spec_version: MODEM_COMMAND_SPEC_VERSION },
         request,
     };
-    if (recoveryReference !== undefined) {
-        payload.recovery_input = recoveryReference;
-        payload.next_steps = [
-            {
-                action: 'execute_request',
-                argv: createRawApiReplayArgv(execution.method, recoveryReference, true, options.outputFile, execution.expectedOrgId),
-            },
-        ];
-    }
     writeJsonPayload(dependencies.io, payload, options.format);
 }
 
