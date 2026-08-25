@@ -5,6 +5,7 @@ import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, type TestCliIo } from '../core/test-cli-io.ts';
 import { MAX_HTTP_RESPONSE_BODY_BYTES, type CliFetch } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
+import { writeBoundedCliFailure } from '../output/command-output.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import {
     agentJsonObjectSchema as testAgentJsonObjectSchema,
@@ -1276,7 +1277,7 @@ describe('Modem agent-first commands', () => {
         } satisfies Partial<CliExit>);
 
         // Exactly what the bootstrap does with a caught CliExit, so this asserts on emitted bytes.
-        writeCliFailure(io, requireCliExit(error));
+        await writeBoundedCliFailure(io, requireCliExit(error));
         const payload = parseTestJson(
             io.stdout.join(''),
             z.object({
@@ -1376,7 +1377,7 @@ describe('Modem agent-first commands', () => {
                 () => undefined,
                 (cause: unknown) => cause,
             );
-        writeCliFailure(io, requireCliExit(error));
+        await writeBoundedCliFailure(io, requireCliExit(error));
 
         const failure = parseTestJson(
             io.stdout.join(''),
@@ -1387,6 +1388,59 @@ describe('Modem agent-first commands', () => {
         );
         expect(failure).not.toHaveProperty('next_steps');
         expect(io.files.has(failure.error.details.artifact.path)).toBe(true);
+    });
+
+    it('preserves an applied partial mutation and replay input when failure artifact creation fails', async () => {
+        const baseIo = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
+        const io = {
+            ...baseIo,
+            writeFile: async (filePath: string, contents: string, options?: { readonly mode?: number }) => {
+                if (filePath.includes('/artifacts/')) throw new Error('artifact storage unavailable');
+                await baseIo.writeFile(filePath, contents, options);
+            },
+        };
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({
+                results: [
+                    { personId: '101', success: true },
+                    { personId: '202', success: false, error: 'Person not found' },
+                ],
+            }),
+        );
+
+        const error = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'people',
+                'bulk-update',
+                '--input',
+                '{"people":[{"personId":"101","isVip":true},{"personId":"202","displayName":"Missing"}]}',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        const cliError = requireCliExit(error);
+
+        expect(cliError).toMatchObject({
+            code: 'CLI_OUTPUT_WRITE_FAILED',
+            outputExternalizationOutcome: 'failed',
+            safeDetails: expect.objectContaining({ request_outcome: 'applied' }),
+            nextStep: expect.objectContaining({ action: 'replay_request' }),
+        });
+        expect(getRecoveryArtifactPaths(io)).toHaveLength(1);
+
+        await writeBoundedCliFailure(io, cliError);
+        const emittedFailure = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                error: z.object({ code: z.literal('CLI_OUTPUT_WRITE_FAILED'), details: testAgentJsonObjectSchema }),
+                next_steps: z.tuple([testNextStepSchema]),
+            }),
+        );
+        expect(emittedFailure.error.details).toMatchObject({ request_outcome: 'applied' });
+        expect(emittedFailure.next_steps[0].action).toBe('replay_request');
     });
 
     it.each([
@@ -1808,6 +1862,62 @@ describe('Modem agent-first commands', () => {
         expect(replayStep?.argv).toEqual(expect.arrayContaining(['--idempotency-key', 'agent-retry-1']));
         expect(replayStep?.argv).not.toContain('--output-file');
         expect(io.files.get('/workspace/update.json')).toBe('taken');
+    });
+
+    it('retains applied mutation recovery when output and artifact writes share one error code', async () => {
+        const baseIo = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
+        const io = {
+            ...baseIo,
+            writeFile: async (filePath: string, contents: string, options?: { readonly mode?: number }) => {
+                if (filePath === '/workspace/update.json' || filePath.includes('/artifacts/')) {
+                    throw new Error('output storage unavailable');
+                }
+                await baseIo.writeFile(filePath, contents, options);
+            },
+        };
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({ id: '11111111-1111-4111-8111-111111111111', priority: 'high' }),
+        );
+
+        const error = await command
+            .parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                '--idempotency-key',
+                'same-code-key',
+                '--output-file',
+                'update.json',
+            ])
+            .then(
+                () => undefined,
+                (cause: unknown) => cause,
+            );
+        const cliError = requireCliExit(error);
+
+        expect(cliError).toMatchObject({
+            code: 'CLI_OUTPUT_WRITE_FAILED',
+            idempotencyKey: 'same-code-key',
+            outputExternalizationOutcome: 'failed',
+            safeDetails: expect.objectContaining({ request_outcome: 'applied', idempotency_key: 'same-code-key' }),
+            nextStep: expect.objectContaining({ action: 'replay_request' }),
+        });
+        expect(getRecoveryArtifactPaths(io)).toHaveLength(1);
+
+        await writeBoundedCliFailure(io, cliError);
+        const emittedFailure = parseTestJson(
+            io.stdout.join(''),
+            z.object({
+                error: z.object({ code: z.literal('CLI_OUTPUT_WRITE_FAILED'), details: testAgentJsonObjectSchema }),
+                next_steps: z.tuple([testNextStepSchema]),
+            }),
+        );
+        expect(emittedFailure.error.details).toMatchObject({ request_outcome: 'applied', idempotency_key: 'same-code-key' });
+        expect(emittedFailure.next_steps[0].argv).toContain('same-code-key');
     });
 
     it('reports an applied mutation when jq fails without copying the expression into recovery argv', async () => {

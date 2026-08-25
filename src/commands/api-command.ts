@@ -45,7 +45,6 @@ import {
     type DecodedJsonValue,
     type OpaqueBodySummary,
 } from '../safety/secret-redaction.ts';
-import { registerArtifactCommand } from './artifact-command.ts';
 import { registerAuthCommands } from './auth-command.ts';
 import { registerSkillCommand } from './skill-command.ts';
 
@@ -176,7 +175,6 @@ Examples:
 
     registerAuthCommands(program, dependencies);
     registerSkillCommand(program, dependencies);
-    registerArtifactCommand(program, dependencies);
     registerAgentCommands(program, dependencies);
 
     program
@@ -197,7 +195,7 @@ Examples:
         .option('--dry-run', 'validate and print a redacted request plan without sending it')
         .option('--format <format>', 'json or pretty', parseCliOutputFormat)
         .option('--json', 'alias for --format json')
-        .option('--output-file <path>', 'write full output to a secure local file')
+        .option('--output-file <path>', 'write full successful API output to a secure file; do not commit blindly')
         .hook('preAction', applyJsonFormatAlias)
         .action(async (method: string, path: string, options: ApiCommandOptions) => {
             if (options.format === 'jsonl') {

@@ -86,6 +86,7 @@ export function createAppliedMutationOutputFailure<Cause>(
         idempotencyKey,
         safeDetails: mergeSafeDetails(cause.safeDetails, outcomeFields),
         nextStep: replayStep,
+        outputExternalizationOutcome: cause.outputExternalizationOutcome,
         cause,
     });
 }

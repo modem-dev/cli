@@ -91,7 +91,7 @@ export interface ClassifyApiResponseOptions {
 }
 
 interface SendApiRequestOptions {
-    /** Streams successful response chunks to a pre-reserved sink instead of retaining them in memory. */
+    /** Streams successful response chunks to a staged sink instead of retaining them in memory. */
     readonly successfulBodyWriter?: (chunk: Uint8Array) => Promise<void>;
     /** Bounds successful response bytes written to a streaming sink without raising the buffered failure limit. */
     readonly maximumSuccessfulBodyBytes?: number;

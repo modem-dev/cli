@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, link, lstat, open, unlink } from 'node:fs/promises';
+import { constants, link, lstat, open, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { CliExit } from '../core/cli-errors.ts';
+import { CliExit, markCliFailureOutputExternalization, preserveCliFailureRecovery, routeJsonlStreamFailure } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-transport.ts';
 import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from '../safety/fs-containment.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import {
     createCliResponseMeta,
+    createCliFailureEnvelope,
     createCliSuccessEnvelope,
+    writeCliFailure,
     writeCliSuccess,
     type CliSuccessMeta,
     type CliFailureEnvelope,
@@ -19,8 +21,6 @@ import {
 import { projectCliSuccessWithJq } from './jq-output.ts';
 
 const DEFAULT_OUTPUT_BUDGET_BYTES = 40_000;
-/** Default chunk size for `modem artifact read`. */
-export const DEFAULT_ARTIFACT_READ_BYTES = 16_384;
 const positiveIntegerSchema = z.coerce.number().int().positive();
 
 /** Options for rendering, externalizing, or streaming one successful command payload. */
@@ -65,8 +65,8 @@ export interface CliOutputReceipt {
     readonly automatic: boolean;
 }
 
-/** Writes a full failure envelope to an explicit or automatic artifact and returns its compact receipt. */
-export async function externalizeCliFailureEnvelope(
+/** Writes a full failure envelope to an automatic artifact and returns its compact receipt. */
+async function externalizeCliFailureEnvelope(
     io: CliIo,
     envelope: CliFailureEnvelope,
     format?: CliOutputFormat,
@@ -80,7 +80,6 @@ export async function externalizeCliFailureEnvelope(
     const sha256 = createHash('sha256').update(serialized).digest('hex');
     const outputPath = path.join(resolveModemCacheDirectory(io), 'artifacts', `${sha256}.json`);
     try {
-        await io.mkdir(path.dirname(outputPath));
         await writeSecureCommandOutput(io, outputPath, serialized, true);
     } catch (cause) {
         if (cause instanceof CliExit) throw cause;
@@ -92,26 +91,64 @@ export async function externalizeCliFailureEnvelope(
     return { path: outputPath, format: 'json', byte_count: byteCount, sha256, automatic: true };
 }
 
-/** Incremental writer for a large successful raw response reserved before the request starts. */
+/** Attempts one bounded failure artifact while leaving final stream emission to the caller. */
+export async function prepareBoundedCliFailure(io: CliIo, error: CliExit, format?: CliOutputFormat): Promise<CliExit> {
+    if (error.outputAlreadyWritten || error.outputExternalizationOutcome !== undefined) return error;
+    try {
+        const artifact = await externalizeCliFailureEnvelope(io, createCliFailureEnvelope(error), format);
+        return artifact === undefined ? error : createExternalizedCliFailure(error, artifact);
+    } catch (cause) {
+        const outputFailure =
+            cause instanceof CliExit
+                ? cause
+                : new CliExit('CLI failure output could not be written', 1, { code: 'CLI_OUTPUT_WRITE_FAILED', cause });
+        const stateAwareFailure = preserveCliFailureRecovery(error, outputFailure);
+        const routedFailure = error.failureStream === 'stderr' ? routeJsonlStreamFailure(stateAwareFailure) : stateAwareFailure;
+        return markCliFailureOutputExternalization(routedFailure, 'failed');
+    }
+}
+
+/** Writes one bounded failure and returns the failure whose exit code was emitted. */
+export async function writeBoundedCliFailure(io: CliIo, error: CliExit, format?: CliOutputFormat): Promise<CliExit> {
+    const preparedFailure = await prepareBoundedCliFailure(io, error, format);
+    try {
+        writeCliFailure(io, preparedFailure, format);
+        return preparedFailure;
+    } catch (cause) {
+        const outputFailure = new CliExit('CLI failure output could not be written', 1, {
+            code: 'CLI_OUTPUT_WRITE_FAILED',
+            cause,
+        });
+        const stateAwareFailure = preserveCliFailureRecovery(preparedFailure, outputFailure);
+        const routedFailure = error.failureStream === 'stderr' ? routeJsonlStreamFailure(stateAwareFailure) : stateAwareFailure;
+        writeCliFailure(io, routedFailure, format);
+        return routedFailure;
+    }
+}
+
+/** Retains failure classification while replacing oversized details with their artifact receipt. */
+function createExternalizedCliFailure(error: CliExit, artifact: CliOutputReceipt): CliExit {
+    return new CliExit(error.message, error.exitCode, {
+        code: error.code,
+        status: error.status,
+        retryAfter: error.retryAfter,
+        requestId: error.requestId,
+        retryable: error.retryable,
+        idempotencyKey: error.idempotencyKey,
+        safeDetails: { artifact },
+        nextStep: error.nextStep,
+        outputExternalizationOutcome: 'externalized',
+        failureStream: error.failureStream,
+        cause: error,
+    });
+}
+
+/** Incremental writer that publishes a large successful raw response only after completion. */
 export interface RawCommandOutputReservation {
     readonly path: string;
     write(chunk: Uint8Array): Promise<void>;
     complete(): Promise<void>;
     abort(): Promise<void>;
-}
-
-/** Output failures decided by local state alone, so a command can refuse them before it performs a side effect. */
-const OUTPUT_DESTINATION_FAILURE_CODES = new Set([
-    'CLI_OUTPUT_BUDGET_INVALID',
-    'CLI_OUTPUT_EXISTS',
-    'CLI_OUTPUT_SYMLINK_REJECTED',
-    'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
-    'CLI_OUTPUT_WRITE_FAILED',
-]);
-
-/** True when a failure came from the output destination rather than from the request the command sent. */
-export function isCliOutputDestinationFailure(cause: unknown): cause is CliExit {
-    return cause instanceof CliExit && OUTPUT_DESTINATION_FAILURE_CODES.has(cause.code);
 }
 
 /**
@@ -140,7 +177,7 @@ export async function assertCommandOutputWritable(io: CliIo, outputFile: string 
     if (state !== 'missing') throw createOutputExistsError(outputPath);
 }
 
-/** Reserves an explicit mode-0600 raw output and hashes chunks without retaining the response in memory. */
+/** Stages an explicit mode-0600 raw output and hashes chunks without retaining the response in memory. */
 export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Promise<RawCommandOutputReservation> {
     const outputPath = path.resolve(io.cwd(), outputFile);
     await assertCommandOutputWritable(io, outputFile);
@@ -149,8 +186,6 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
     let completed = false;
 
     if (!isProcessBackedCliIo(io)) {
-        await io.mkdir(path.dirname(outputPath));
-        await io.writeFile(outputPath, '', { mode: 0o600 });
         const chunks: Uint8Array[] = [];
         return {
             path: outputPath,
@@ -161,28 +196,30 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
             },
             complete: async () => {
                 try {
-                    await io.writeFile(outputPath, Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8'), {
-                        mode: 0o600,
-                    });
+                    await writeSecureCommandOutput(
+                        io,
+                        outputPath,
+                        Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8'),
+                        false,
+                    );
                     completed = true;
                     writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'));
                 } catch (cause) {
-                    if (!completed) await io.removeFile(outputPath).catch(() => undefined);
+                    if (cause instanceof CliExit) throw cause;
                     throw new CliExit(`CLI raw output file could not be completed: ${outputPath}`, 1, {
                         code: 'CLI_OUTPUT_WRITE_FAILED',
                         cause,
                     });
                 }
             },
-            abort: async () => {
-                if (!completed) await io.removeFile(outputPath).catch(() => undefined);
-            },
+            abort: async () => undefined,
         };
     }
 
     await assertNoSymlinkOrJunctionAncestors(outputPath, resolveOutputContainmentOptions(io, outputPath));
     await io.mkdir(path.dirname(outputPath));
-    const fileHandle = await open(outputPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const temporaryPath = `${outputPath}.tmp-${process.pid}-${randomUUID()}`;
+    const fileHandle = await openPrivateOutputFile(temporaryPath);
     return {
         path: outputPath,
         write: async (chunk) => {
@@ -207,22 +244,29 @@ export async function reserveRawCommandOutput(io: CliIo, outputFile: string): Pr
         complete: async () => {
             try {
                 await fileHandle.sync();
+                await publishStagedOutputFile(fileHandle, temporaryPath, outputPath);
                 await fileHandle.close();
                 completed = true;
                 writeRawOutputReceipt(io, outputPath, byteCount, sha256.digest('hex'));
             } catch (cause) {
                 await fileHandle.close().catch(() => undefined);
-                if (!completed) await unlink(outputPath).catch(() => undefined);
+                if (isNodeErrorCode(cause, 'EEXIST') || isNodeErrorCode(cause, 'ELOOP')) {
+                    const state = await inspectRealOutputPath(outputPath);
+                    if (state === 'symlink') throw createOutputSymlinkError(outputPath);
+                    throw createOutputExistsError(outputPath);
+                }
                 throw new CliExit(`CLI raw output file could not be completed: ${outputPath}`, 1, {
                     code: 'CLI_OUTPUT_WRITE_FAILED',
                     cause,
                 });
+            } finally {
+                await unlink(temporaryPath).catch(() => undefined);
             }
         },
         abort: async () => {
             if (completed) return;
             await fileHandle.close().catch(() => undefined);
-            await unlink(outputPath).catch(() => undefined);
+            await unlink(temporaryPath).catch(() => undefined);
         },
     };
 }
@@ -289,7 +333,6 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
             ? path.resolve(io.cwd(), options.outputFile)
             : path.join(resolveModemCacheDirectory(io), 'artifacts', `${sha256}.${extension}`);
         try {
-            await io.mkdir(path.dirname(outputPath));
             await writeSecureCommandOutput(io, outputPath, serialized, shouldCreateArtifact);
         } catch (cause) {
             if (cause instanceof CliExit) throw cause;
@@ -318,7 +361,7 @@ export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
             });
             return;
         }
-        const receiptMeta: CliSuccessMeta = { ...responseMeta };
+        const receiptMeta: CliSuccessMeta = { ...responseMeta, externalized: true };
         if (options.itemCount !== undefined) receiptMeta.item_count = options.itemCount;
         writeCliSuccess(io, { artifact: receipt }, receiptMeta, options.format === 'jsonl' ? 'json' : options.format);
         return;
@@ -344,6 +387,7 @@ async function writeSecureCommandOutput(
     allowIdenticalExistingArtifact: boolean,
 ): Promise<void> {
     if (!isProcessBackedCliIo(io)) {
+        await io.mkdir(path.dirname(outputPath), allowIdenticalExistingArtifact ? { mode: 0o700 } : undefined);
         const state = await io.inspectPath(outputPath);
         if (state.kind !== 'missing') {
             if (state.kind === 'symlink') throw createOutputSymlinkError(outputPath);
@@ -355,15 +399,21 @@ async function writeSecureCommandOutput(
     }
 
     await assertNoSymlinkOrJunctionAncestors(outputPath, resolveOutputContainmentOptions(io, outputPath));
+    if (allowIdenticalExistingArtifact) {
+        await io.mkdir(resolveModemCacheDirectory(io), { mode: 0o700 });
+        await io.mkdir(path.dirname(outputPath), { mode: 0o700 });
+    } else {
+        await io.mkdir(path.dirname(outputPath));
+    }
     const temporaryPath = `${outputPath}.tmp-${process.pid}-${randomUUID()}`;
-    let fileHandle;
+    let fileHandle: FileHandle | undefined;
     try {
-        fileHandle = await open(temporaryPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        fileHandle = await openPrivateOutputFile(temporaryPath);
         await fileHandle.writeFile(contents, { encoding: 'utf8' });
         await fileHandle.sync();
+        await publishStagedOutputFile(fileHandle, temporaryPath, outputPath);
         await fileHandle.close();
         fileHandle = undefined;
-        await link(temporaryPath, outputPath);
     } catch (cause) {
         if (isNodeErrorCode(cause, 'EEXIST') || isNodeErrorCode(cause, 'ELOOP')) {
             const state = await inspectRealOutputPath(outputPath);
@@ -372,7 +422,10 @@ async function writeSecureCommandOutput(
                 const existingHandle = await open(outputPath, constants.O_RDONLY | constants.O_NOFOLLOW);
                 try {
                     const existing = await existingHandle.readFile({ encoding: 'utf8' });
-                    if (existing === contents) return;
+                    if (existing === contents) {
+                        await existingHandle.chmod(0o600);
+                        return;
+                    }
                 } finally {
                     await existingHandle.close();
                 }
@@ -381,11 +434,53 @@ async function writeSecureCommandOutput(
         }
         throw cause;
     } finally {
-        await fileHandle?.close();
-        await unlink(temporaryPath).catch((cause: unknown) => {
-            if (!isNodeErrorCode(cause, 'ENOENT')) throw cause;
-        });
+        try {
+            await fileHandle?.close().catch(() => undefined);
+        } finally {
+            await unlink(temporaryPath).catch((cause: unknown) => {
+                if (!isNodeErrorCode(cause, 'ENOENT')) throw cause;
+            });
+        }
     }
+}
+
+/** Opens one private output file and removes it if descriptor-based mode enforcement fails. */
+async function openPrivateOutputFile(outputPath: string): Promise<FileHandle> {
+    const fileHandle = await open(outputPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try {
+        await fileHandle.chmod(0o600);
+        return fileHandle;
+    } catch (cause) {
+        await fileHandle.close().catch(() => undefined);
+        await unlink(outputPath).catch(() => undefined);
+        throw cause;
+    }
+}
+
+/** Publishes only the private regular file represented by the still-open staging descriptor. */
+async function publishStagedOutputFile(fileHandle: FileHandle, temporaryPath: string, outputPath: string): Promise<void> {
+    const descriptorStats = await fileHandle.stat({ bigint: true });
+    const temporaryStats = await lstat(temporaryPath, { bigint: true });
+    if (!temporaryStats.isFile() || !isSameFileIdentity(descriptorStats, temporaryStats)) {
+        throw new Error(`CLI staged output identity changed before publication: ${temporaryPath}`);
+    }
+
+    // Node has no portable rename-no-replace. Hard linking is the atomic no-overwrite publication step;
+    // filesystems without hard-link support fail rather than exposing a partial destination.
+    await link(temporaryPath, outputPath);
+    const outputStats = await lstat(outputPath, { bigint: true });
+    const privateMode = process.platform === 'win32' || (outputStats.mode & 0o777n) === 0o600n;
+    if (!outputStats.isFile() || !privateMode || !isSameFileIdentity(descriptorStats, outputStats)) {
+        throw new Error(`CLI published output identity mismatch: ${outputPath}`);
+    }
+}
+
+/** Compares the stable filesystem identity shared by one descriptor and its hard links. */
+function isSameFileIdentity(
+    left: { readonly dev: bigint; readonly ino: bigint },
+    right: { readonly dev: bigint; readonly ino: bigint },
+): boolean {
+    return left.dev === right.dev && left.ino === right.ino;
 }
 
 /** Uses the exact process environment identity to select the real filesystem's no-follow implementation. */
@@ -430,10 +525,20 @@ export function isNodeErrorCode(cause: unknown, code: string): cause is NodeJS.E
 /** Resolves the cache root used for deterministic large-output artifacts. */
 export function resolveModemCacheDirectory(io: CliIo): string {
     const xdgCacheHome = io.env.XDG_CACHE_HOME?.trim();
-    if (xdgCacheHome) return path.join(xdgCacheHome, 'modem');
+    if (xdgCacheHome && path.isAbsolute(xdgCacheHome)) return path.join(path.resolve(xdgCacheHome), 'modem');
     const home = io.env.HOME?.trim();
-    if (home) return path.join(home, '.cache', 'modem');
-    return path.join(io.cwd(), '.modem-cache');
+    if (home && path.isAbsolute(home)) return path.join(path.resolve(home), '.cache', 'modem');
+    const userSuffix = process.getuid === undefined ? '' : `-${process.getuid()}`;
+    const temporaryDirectory = tmpdir();
+    let absoluteTemporaryDirectory: string | undefined;
+    if (path.isAbsolute(temporaryDirectory)) absoluteTemporaryDirectory = path.resolve(temporaryDirectory);
+    else if (io.platform !== 'win32') absoluteTemporaryDirectory = '/tmp';
+    if (absoluteTemporaryDirectory === undefined) {
+        throw new CliExit('Automatic artifact cache requires an absolute temporary directory', 3, {
+            code: 'CLI_OUTPUT_CACHE_INVALID',
+        });
+    }
+    return path.join(absoluteTemporaryDirectory, `modem${userSuffix}`);
 }
 
 /** Chooses the writable subtree whose descendants must remain ordinary directories. */
@@ -447,7 +552,12 @@ function resolveOutputContainmentOptions(io: CliIo, outputPath: string): FsAnces
         return { boundaryDirectory: path.resolve(xdgCacheHome) };
     }
     const temporaryDirectory = path.resolve(tmpdir());
-    if (isPathInsideOrEqual(outputPath, temporaryDirectory)) return { boundaryDirectory: temporaryDirectory };
+    if (isPathInsideOrEqual(outputPath, temporaryDirectory)) {
+        if (process.platform !== 'win32' && temporaryDirectory === '/tmp') {
+            return { boundaryDirectory: '/tmp', inspectBoundary: false };
+        }
+        return { boundaryDirectory: temporaryDirectory };
+    }
     if (process.platform !== 'win32' && isPathInsideOrEqual(outputPath, '/tmp')) {
         // macOS exposes /tmp as a platform-owned link to /private/tmp. Trust that boundary only;
         // every project-controlled descendant is still inspected with lstat.

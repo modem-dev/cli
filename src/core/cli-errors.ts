@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 /** Exit codes form the stable command-line contract for local and HTTP failures. */
 export type CliExitCode = 1 | 2 | 3 | 4 | 5;
 
@@ -41,6 +43,7 @@ interface CliExitDetails {
     readonly fieldIssues?: readonly CliFieldIssue[];
     readonly nextStep?: CliNextStep;
     readonly outputAlreadyWritten?: boolean;
+    readonly outputExternalizationOutcome?: 'externalized' | 'failed';
     readonly failureStream?: 'stdout' | 'stderr';
     readonly cause?: unknown;
 }
@@ -66,6 +69,7 @@ export class CliExit extends Error {
     readonly fieldIssues: readonly CliFieldIssue[];
     readonly nextStep?: CliNextStep;
     readonly outputAlreadyWritten: boolean;
+    readonly outputExternalizationOutcome?: 'externalized' | 'failed';
     readonly failureStream: 'stdout' | 'stderr';
 
     constructor(message: string, exitCode: CliExitCode, details: CliExitDetails = {}) {
@@ -82,6 +86,7 @@ export class CliExit extends Error {
         this.fieldIssues = details.fieldIssues ?? [];
         this.nextStep = details.nextStep;
         this.outputAlreadyWritten = details.outputAlreadyWritten ?? false;
+        this.outputExternalizationOutcome = details.outputExternalizationOutcome;
         this.failureStream = details.failureStream ?? 'stdout';
     }
 }
@@ -89,6 +94,11 @@ export class CliExit extends Error {
 /** Copies a classified failure after native output has already represented it on a command stream. */
 export function markCliFailureOutputWritten(error: CliExit): CliExit {
     return copyCliFailure(error, { outputAlreadyWritten: true });
+}
+
+/** Records the result of the one automatic artifact attempt, preventing recursive receipt spilling. */
+export function markCliFailureOutputExternalization(error: CliExit, outcome: 'externalized' | 'failed'): CliExit {
+    return copyCliFailure(error, { outputExternalizationOutcome: outcome });
 }
 
 /** Routes a failure to stderr after a JSONL stream has started writing records to stdout. */
@@ -116,12 +126,79 @@ export function createAppliedLocalStateOutputFailure<Cause>(cause: Cause, outcom
         safeDetails,
         fieldIssues: cause.fieldIssues,
         nextStep: cause.nextStep,
+        outputExternalizationOutcome: cause.outputExternalizationOutcome,
         cause,
     });
 }
 
+/** Carries bounded applied-state and replay facts onto a replacement output failure. */
+export function preserveCliFailureRecovery(original: CliExit, replacement: CliExit): CliExit {
+    const replacementDetails = cliSafeDetailsObjectSchema.safeParse(replacement.safeDetails);
+    let nextStep = replacement.nextStep;
+    let idempotencyKey = replacement.idempotencyKey;
+    let retryable = replacement.retryable;
+    let requestId = replacement.requestId;
+    let retryAfter = replacement.retryAfter;
+    let localState: z.infer<typeof appliedLocalStateDetailsSchema> | undefined;
+    let mutationState: z.infer<typeof mutationOutcomeDetailsSchema> | undefined;
+    let artifact: unknown;
+    let bodyOmitted = false;
+    let current: unknown = original;
+    for (let depth = 0; depth < 8 && current instanceof CliExit; depth += 1) {
+        nextStep ??= current.nextStep;
+        idempotencyKey ??= current.idempotencyKey;
+        retryable ??= current.retryable;
+        requestId ??= current.requestId;
+        retryAfter ??= current.retryAfter;
+
+        const details = cliSafeDetailsObjectSchema.safeParse(current.safeDetails);
+        const currentLocalState = appliedLocalStateDetailsSchema.safeParse(current.safeDetails);
+        const currentMutationState = mutationOutcomeDetailsSchema.safeParse(current.safeDetails);
+        if (localState === undefined && currentLocalState.success) localState = currentLocalState.data;
+        if (mutationState === undefined && currentMutationState.success) mutationState = currentMutationState.data;
+        if (details.success) {
+            bodyOmitted ||= details.data.body_omitted === true;
+            if (artifact === undefined && Object.hasOwn(details.data, 'artifact')) artifact = details.data.artifact;
+        }
+        current = current.cause;
+    }
+    if (
+        localState === undefined &&
+        mutationState === undefined &&
+        artifact === undefined &&
+        nextStep === undefined &&
+        idempotencyKey === undefined
+    ) {
+        return replacement;
+    }
+
+    const safeDetails = replacementDetails.success ? { ...replacementDetails.data } : {};
+    if (localState !== undefined) Object.assign(safeDetails, localState);
+    if (mutationState !== undefined) Object.assign(safeDetails, mutationState);
+    if (artifact !== undefined) safeDetails.artifact = artifact;
+    if (bodyOmitted) safeDetails.body_omitted = true;
+
+    return new CliExit(replacement.message, replacement.exitCode, {
+        code: replacement.code,
+        status: replacement.status,
+        retryAfter,
+        requestId,
+        retryable,
+        idempotencyKey,
+        safeDetails,
+        fieldIssues: replacement.fieldIssues,
+        nextStep,
+        outputExternalizationOutcome: replacement.outputExternalizationOutcome,
+        failureStream: replacement.failureStream,
+        cause: replacement,
+    });
+}
+
 /** Copies a classified failure while changing only its output disposition. */
-function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStream' | 'nextStep' | 'outputAlreadyWritten'>): CliExit {
+function copyCliFailure(
+    error: CliExit,
+    output: Pick<CliExitDetails, 'failureStream' | 'nextStep' | 'outputAlreadyWritten' | 'outputExternalizationOutcome'>,
+): CliExit {
     return new CliExit(error.message, error.exitCode, {
         code: error.code,
         status: error.status,
@@ -133,6 +210,7 @@ function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStr
         fieldIssues: error.fieldIssues,
         nextStep: output.nextStep ?? error.nextStep,
         outputAlreadyWritten: output.outputAlreadyWritten ?? error.outputAlreadyWritten,
+        outputExternalizationOutcome: output.outputExternalizationOutcome ?? error.outputExternalizationOutcome,
         failureStream: output.failureStream ?? error.failureStream,
         cause: error,
     });
@@ -163,6 +241,18 @@ function defaultCliErrorCode(exitCode: CliExitCode): string {
             return 'CLI_RATE_LIMITED';
     }
 }
-import { z } from 'zod';
 
 const cliSafeDetailsObjectSchema = z.record(z.string(), z.unknown());
+const appliedLocalStateDetailsSchema = z.object({
+    local_state_outcome: z.literal('applied'),
+    credential_state: z.enum(['absent', 'stored']).optional(),
+    skill_state: z.literal('linked').optional(),
+    path: z.string().optional(),
+});
+const mutationOutcomeDetailsSchema = z.object({
+    request_outcome: z.enum(['applied', 'unknown']),
+    request_status: z.number().optional(),
+    idempotency_key: z.string().optional(),
+    batch_item_outcome: z.literal('indeterminate').optional(),
+    binding_reason: z.string().optional(),
+});

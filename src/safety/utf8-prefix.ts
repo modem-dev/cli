@@ -3,8 +3,7 @@ const MAX_UTF8_CONTINUATION_BYTES = 3;
 
 /**
  * Decodes the longest prefix at or below `maximumBytes` ending on a complete UTF-8 code point, so a
- * cut never splits a character into U+FFFD. `undefined` means the bytes are not a valid prefix at
- * all — only reachable when a caller sliced at an arbitrary cursor.
+ * cut never splits a character into U+FFFD. `undefined` means no nearby cut produces valid UTF-8.
  */
 export function decodeUtf8Prefix(
     bytes: Buffer,

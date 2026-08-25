@@ -7,10 +7,10 @@ describe('decodeUtf8Prefix', () => {
         expect(decodeUtf8Prefix(bytes, bytes.byteLength)).toEqual({ content: '\uFEFFvalue', byteCount: bytes.byteLength });
     });
 
-    it('preserves U+FEFF when a continuation chunk starts at that code point', () => {
-        const contents = Buffer.from(`prefix\uFEFFsuffix`);
-        const chunk = contents.subarray(Buffer.byteLength('prefix'));
+    it('backs up to the previous complete code point at a truncation boundary', () => {
+        const bytes = Buffer.from('a🙂b');
+        const incompleteEmojiBoundary = Buffer.byteLength('a🙂') - 1;
 
-        expect(decodeUtf8Prefix(chunk, chunk.byteLength)).toEqual({ content: '\uFEFFsuffix', byteCount: chunk.byteLength });
+        expect(decodeUtf8Prefix(bytes, incompleteEmojiBoundary)).toEqual({ content: 'a', byteCount: 1 });
     });
 });

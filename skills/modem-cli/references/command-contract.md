@@ -36,12 +36,13 @@ Normal commands emit compact JSON to pipes and pretty JSON to interactive termin
         "artifact": {
             "path": "/absolute/path",
             "format": "json",
-            "byte_count": 4567,
+            "byte_count": 45678,
             "sha256": "…",
             "automatic": true
         }
     },
     "meta": {
+        "externalized": true,
         "operation_id": "topics.list",
         "status": 200,
         "pagination": { "total_count": 123, "page": 1, "limit": 100, "pages_fetched": 2, "complete": true }
@@ -49,13 +50,28 @@ Normal commands emit compact JSON to pipes and pretty JSON to interactive termin
 }
 ```
 
-Successful commands do not print informational stderr. Status, request ID, pagination, retry, and warning facts stay in envelope `meta`. Raw API response bodies, JSONL records, help, version output, and byte-faithful files stay outside the success envelope. Artifact reads return bounded chunks with `next_cursor` and `complete`; callers continue by supplying the returned cursor. JSON and JSONL content uses UTF-8; raw content uses base64 and reports `encoding: "base64"`. The first read hashes the complete file and emits descriptor identity; continuations verify that identity before reading only the requested range. Output files are mode `0600`, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
+Successful commands do not print informational stderr. Status, request ID, pagination, retry, and warning facts stay in envelope `meta`. Raw API response bodies, JSONL records, help, version output, and byte-faithful files stay outside the success envelope. Non-JSONL output above 40 KB spills automatically to a content-addressed, mode-`0600` file in Modem's secure cache artifact directory. The standard success envelope returns the resolved absolute path, format, byte count, and SHA-256 under `data.artifact`, with `automatic: true` and `meta.externalized: true`.
 
-jq runs after the complete success envelope is built and before output budget checks. Inline output, explicit files, and automatic artifacts preserve jq stdout exactly, including multiple values or no output. Artifact receipt byte counts and SHA-256 hashes describe those transformed bytes; the receipt itself remains a standard success envelope and is not projected again. Mutation dry runs remain inline-only previews and ignore `--output-file`, including when jq is used.
+Treat the receipt path as mutable input. Before parsing an artifact, copy it to a private temporary snapshot and verify the snapshot against both receipt fields:
+
+```bash
+umask 077
+artifact_snapshot="$(mktemp "${TMPDIR:-/tmp}/modem-artifact.XXXXXX")"
+trap 'rm -f "$artifact_snapshot"' EXIT
+cp "$artifact_path" "$artifact_snapshot"
+test "$(wc -c < "$artifact_snapshot" | tr -d '[:space:]')" = "$artifact_byte_count"
+test "$(shasum -a 256 "$artifact_snapshot" | awk '{print $1}')" = "$artifact_sha256"
+```
+
+Parse only the verified snapshot. Use ASCII-escaped JSON output such as `jq -a '.data' "$artifact_snapshot"`; do not use raw jq output for terminal inspection. Render bounded text as an escaped JSON string with `head -c 8192 "$artifact_snapshot" | jq -Rsa .`. Inspect arbitrary raw bytes with `od -An -tx1 -N4096 "$artifact_snapshot"`. Never print artifact bytes directly to a terminal.
+
+Without jq, an automatic artifact contains the complete would-be success envelope. jq runs after that envelope is built and before output budget checks. Inline output, explicit files, and automatic artifacts preserve jq stdout exactly, including multiple values or no output. Artifact receipt byte counts and SHA-256 hashes describe those transformed bytes; the receipt itself remains a standard success envelope and is not projected again. Artifact receipts never include successful `next_steps`. Mutation dry runs remain inline-only previews and ignore `--output-file`, including when jq is used.
+
+An explicit `--output-file` contains the complete would-be output and returns the same receipt shape with `automatic: false` and `meta.externalized: true`. Relative destinations resolve from the command's current working directory, absolute destinations are used as supplied, and receipts always expose the resolved absolute path. Output files are mode `0600`, use atomic hard-link publication, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. A destination filesystem without hard-link support fails closed rather than exposing a partial file. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
 
 `--format jsonl` is available only for generated paginated list commands and implicitly fetches every page. It emits one compact resource record per stdout line with no success envelope or metadata records. JSONL cannot be combined with `--all`, `--page`, or page input; `--limit` remains the per-request page size. Empty results emit no stdout bytes and exit zero. A later-page failure preserves records already written to stdout, writes structured failure JSON to stderr, and exits nonzero. JSONL never creates an automatic artifact. With an explicit `--output-file`, the CLI buffers within the all-pages safety limit, atomically writes the complete JSONL file only after every page succeeds, and returns a normal JSON success receipt on stdout.
 
-One response is limited to 16 MiB in memory, all-pages JSON or JSONL is limited to 64 MiB across pages, header/body-idle deadlines are 30 seconds, and the total response-body deadline is five minutes. `Retry-After` remains visible as bounded metadata; the CLI never emits `sleep` as a recovery command. A successful raw `GET`/`HEAD` with `--output-file` streams up to 1 GiB directly to its pre-reserved mode-`0600` destination and returns a `format: "raw"` digest receipt. Overflow or timeout cancels the response and removes the partial file.
+One response is limited to 16 MiB in memory, all-pages JSON or JSONL is limited to 64 MiB across pages, header/body-idle deadlines are 30 seconds, and the total response-body deadline is five minutes. `Retry-After` remains visible as bounded metadata; the CLI never emits `sleep` as a recovery command. A successful raw `GET`/`HEAD` with `--output-file` streams up to 1 GiB through a temporary mode-`0600` file, publishes it atomically at the destination, and returns a `format: "raw"` digest receipt. Overflow or timeout removes the temporary file and leaves the destination absent.
 
 ## Failure output
 
@@ -103,7 +119,7 @@ and exits nonzero. Failed-only recovery is omitted unless every selected row has
 
 ## Mutation planning and retries
 
-Generated-command dry runs return a redacted local request plan in the standard success envelope without prescribing the next action. Raw `modem api --dry-run` output is stricter and shape-only: its public request metadata contains the method, path-segment/query-parameter/header counts, body byte count, a finite `json|form|text|other` body kind, and body SHA-256. It never emits caller-supplied request paths, query entries, header names or values, raw content types, idempotency keys, or body text, and it creates no recovery artifacts or `next_steps`. A qualifying ambiguous live raw mutation failure instead stores its exact request in a mode-`0600`, digest-bound replay manifest and body sidecar. Its retry argv includes `--consume-replay`; after both the request and response output succeed, that option makes a best-effort removal of only manifest and body artifacts contained by Modem's replay cache without symlinked or junction ancestors. Request or output failure retains unexpired artifacts for retry. Successful manual `--replay-file` execution does not immediately remove its source unless consumption is explicit, and even explicit consumption does not remove files outside Modem's replay cache. Independently, replay-cache artifacts expire after 24 hours and are removed opportunistically. As with other portable containment checks, a concurrent same-user ancestor rename remains a documented residual race between validation and removal. Before a live raw request, the CLI collects conventional sensitive fields and distinctive request values needed to redact reflected responses; it refuses the endpoint request if complete bounded coverage is impossible or a sensitive named value is too short to replace safely.
+Generated-command dry runs return a redacted local request plan in the standard success envelope without prescribing the next action. Raw `modem api --dry-run` output is stricter and shape-only: its public request metadata contains the method, path-segment/query-parameter/header counts, body byte count, a finite `json|form|text|other` body kind, and body SHA-256. It never emits caller-supplied request paths, query entries, header names or values, raw content types, idempotency keys, or body text, and it creates no recovery artifacts or `next_steps`. Unlike large-output artifacts, mutation replay artifacts preserve request inputs for recovery. A qualifying ambiguous live raw mutation failure stores its exact request in a mode-`0600`, digest-bound replay manifest and body sidecar. Its retry argv includes `--consume-replay`; after both the request and response output succeed, that option makes a best-effort removal of only manifest and body artifacts contained by Modem's replay cache without symlinked or junction ancestors. Request or output failure retains unexpired artifacts for retry. Successful manual `--replay-file` execution does not immediately remove its source unless consumption is explicit, and even explicit consumption does not remove files outside Modem's replay cache. Independently, replay-cache artifacts expire after 24 hours and are removed opportunistically. As with other portable containment checks, a concurrent same-user ancestor rename remains a documented residual race between validation and removal. Before a live raw request, the CLI collects conventional sensitive fields and distinctive request values needed to redact reflected responses; it refuses the endpoint request if complete bounded coverage is impossible or a sensitive named value is too short to replace safely.
 
 Every automatic mutation replay manifest must already contain the idempotency key used by the original request. Replay fails locally when that key is absent rather than generating a new key that could duplicate an ambiguously applied mutation.
 

@@ -11,14 +11,8 @@ import {
     executeIdempotentMutation,
     type IdempotentMutationRequest,
 } from '../http/mutation-executor.ts';
-import {
-    applyJsonFormatAlias,
-    createCliFailureEnvelope,
-    parseCliOutputFormat,
-    writeJsonPayload,
-    type CliSuccessMeta,
-} from '../output/cli-output.ts';
-import { assertCommandOutputWritable, externalizeCliFailureEnvelope, writeBoundedCommandPayload } from '../output/command-output.ts';
+import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliSuccessMeta } from '../output/cli-output.ts';
+import { assertCommandOutputWritable, prepareBoundedCliFailure, writeBoundedCommandPayload } from '../output/command-output.ts';
 import { addJqOutputOption } from '../output/jq-output.ts';
 import {
     assertRecoveryArtifactFresh,
@@ -149,7 +143,7 @@ function addSharedCommandOptions(command: Command, formatDescription: string): C
         command
             .option('--format <format>', formatDescription, parseCliOutputFormat)
             .option('--json', 'alias for --format json')
-            .option('--output-file <path>', 'write full output to a secure local file')
+            .option('--output-file <path>', 'write full successful command output to a secure file; do not commit blindly')
             .hook('preAction', applyJsonFormatAlias),
     );
 }
@@ -319,7 +313,7 @@ async function executeAgentEndpointCommand(
             await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
         }
     } catch (error) {
-        const failure = createPostResponseMutationFailure(
+        let failure = createPostResponseMutationFailure(
             error,
             definition,
             pathId,
@@ -329,6 +323,22 @@ async function executeAgentEndpointCommand(
             idempotencyKey,
             recoveryInput,
         );
+        if (definition.sideEffect === 'mutation' && failure instanceof CliExit) {
+            const preparedFailure = await prepareBoundedCliFailure(dependencies.io, failure, executionOptions.format);
+            failure =
+                preparedFailure.outputExternalizationOutcome === 'failed'
+                    ? createPostResponseMutationFailure(
+                          preparedFailure,
+                          definition,
+                          pathId,
+                          input,
+                          executionOptions,
+                          response,
+                          idempotencyKey,
+                          recoveryInput,
+                      )
+                    : preparedFailure;
+        }
         if (recoveryInput !== undefined && !cliFailureReferencesRecoveryInput(failure, recoveryInput)) {
             await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
         }
@@ -700,8 +710,7 @@ async function writeAgentCommandResponse(
         }
         const failedIndexes = batchResult.data.results.flatMap((result, index) => (result.success ? [] : [index]));
         if (failedIndexes.length > 0) {
-            await writeFailedBatchMutation(definition, response, batchResult.data, failedIndexes, input, options, dependencies);
-            return;
+            throwBatchPartialFailure(definition, response, batchResult.data, failedIndexes, input);
         }
     }
 
@@ -744,16 +753,14 @@ function throwIndeterminateBatchResponse(
     });
 }
 
-/** Converts HTTP-200 per-item failures into one standard failure envelope with exact subset recovery. */
-async function writeFailedBatchMutation(
+/** Converts HTTP-200 per-item failures into one standard failure envelope. */
+function throwBatchPartialFailure(
     definition: AgentCommandDefinition,
     response: CliHttpResponse,
     envelope: z.infer<typeof batchResultEnvelopeSchema>,
     failedIndexes: readonly number[],
     input: AgentJsonObject | undefined,
-    options: AgentCommandOptions,
-    dependencies: CliCommandDependencies,
-): Promise<never> {
+): never {
     const { results } = envelope;
     const batchSummary = createBatchMutationSummary(definition, results, failedIndexes, input);
     const message = `Batch mutation completed with ${batchSummary.failure_count} failed item${batchSummary.failure_count === 1 ? '' : 's'}`;
@@ -763,16 +770,9 @@ async function writeFailedBatchMutation(
         requestId: response.headers.get('request-id') ?? response.headers.get('x-request-id') ?? undefined,
         retryAfter: response.headers.get('retry-after') ?? undefined,
     };
-    const failure = new CliExit(message, 1, {
-        ...transportDetails,
-        safeDetails: { ...envelope, batch_summary: batchSummary },
-    });
-    const artifact = await externalizeCliFailureEnvelope(dependencies.io, createCliFailureEnvelope(failure), options.format);
-    if (artifact === undefined) throw failure;
-
     throw new CliExit(message, 1, {
         ...transportDetails,
-        safeDetails: { artifact },
+        safeDetails: { ...envelope, batch_summary: batchSummary },
     });
 }
 

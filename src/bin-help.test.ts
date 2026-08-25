@@ -17,7 +17,6 @@ interface ModemBinResult {
 const helpCommandGroups = [
     'auth',
     'skill',
-    'artifact',
     'commands',
     ...new Set(
         loadAgentCommandDefinitions()
@@ -35,6 +34,13 @@ const outputFileReceiptSchema = z
         automatic: z.boolean(),
     })
     .strict();
+const automaticArtifactSchema = z.object({
+    path: z.string(),
+    format: z.literal('json'),
+    byte_count: z.number(),
+    sha256: z.string(),
+    automatic: z.literal(true),
+});
 const exitCodeSchema = z.number();
 
 describe('modem bin', () => {
@@ -45,6 +51,7 @@ describe('modem bin', () => {
         expect(result.stdout).toContain('Usage: modem');
         expect(result.stdout).toContain('modem topics list --input');
         expect(result.stdout).toContain('auth');
+        expect(result.stdout).not.toMatch(/^\s+artifact(?:\s|$)/mu);
         expect(result.stdout).not.toContain('help [command]');
         // One informative line, not the bare summary and not the multi-paragraph description.
         const identifyLine = result.stdout
@@ -121,6 +128,8 @@ describe('modem bin', () => {
         expect(result.exitCode).toBe(0);
         expect(result.stdout).toContain('Usage: modem topics list');
         expect(result.stdout).toContain('--jq <expression>');
+        expect(result.stdout).toMatch(/full successful command output/u);
+        expect(result.stdout).toMatch(/do\s+not\s+commit\s+blindly/u);
         expect(result.stdout).not.toContain('--fields');
         expect(result.stderr).toBe('');
     });
@@ -130,7 +139,6 @@ describe('modem bin', () => {
         ['describe', '--help'],
         ['auth', 'logout', '--help'],
         ['skill', 'status', '--help'],
-        ['artifact', 'read', '--help'],
         ['topics', 'url', '--help'],
     ])('advertises jq on standard success output: modem %s', async (...argv) => {
         const result = await runModemBin(argv);
@@ -146,6 +154,7 @@ describe('modem bin', () => {
 
         expect(result.exitCode).toBe(0);
         expect(result.stdout).not.toContain('--jq');
+        expect(result.stdout).toMatch(/do\s+not\s+commit\s+blindly/u);
         expect(result.stderr).toBe('');
     });
 
@@ -168,8 +177,90 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
+    it('rejects the removed artifact command at the root', async () => {
+        const result = await runModemBin(['artifact', 'read', '/tmp/result.json']);
+
+        expect(result.exitCode).toBe(3);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+            error: { code: 'CLI_COMMAND_UNKNOWN', message: expect.stringContaining('Unknown command: artifact') },
+            next_steps: [{ action: 'show_help', argv: ['modem', '--help'] }],
+        });
+        expect(result.stderr).toBe('');
+    });
+
+    it('externalizes a successful envelope through the actual bin', async () => {
+        const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-artifact-success-'));
+        const cacheHome = path.join(isolatedHome, 'cache');
+        try {
+            const result = await runModemBinWithEnvironment(['commands', 'list'], {
+                HOME: isolatedHome,
+                XDG_CACHE_HOME: cacheHome,
+                MODEM_OUTPUT_BUDGET_BYTES: '1',
+            });
+            const receiptEnvelope = z
+                .object({
+                    ok: z.literal(true),
+                    data: z.object({ artifact: automaticArtifactSchema }),
+                    meta: z.object({ externalized: z.literal(true) }),
+                })
+                .parse(JSON.parse(result.stdout));
+            const { artifact } = receiptEnvelope.data;
+            const storedOutput = await readFile(artifact.path, 'utf8');
+
+            expect(result.exitCode).toBe(0);
+            expect(artifact.path.startsWith(path.join(cacheHome, 'modem', 'artifacts'))).toBe(true);
+            expect((await stat(artifact.path)).mode & 0o777).toBe(0o600);
+            expect(artifact.byte_count).toBe(Buffer.byteLength(storedOutput));
+            expect(artifact.sha256).toBe(createHash('sha256').update(storedOutput).digest('hex'));
+            expect(JSON.parse(storedOutput)).toMatchObject({
+                ok: true,
+                data: { commands: expect.any(Array), capabilities: expect.any(Object) },
+            });
+            expect(result.stderr).toBe('');
+        } finally {
+            await rm(isolatedHome, { recursive: true, force: true });
+        }
+    });
+
+    it('externalizes a parser failure through the actual bin without changing its exit status', async () => {
+        const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-artifact-failure-'));
+        const cacheHome = path.join(isolatedHome, 'cache');
+        try {
+            const result = await runModemBinWithEnvironment(['unknown-command'], {
+                HOME: isolatedHome,
+                XDG_CACHE_HOME: cacheHome,
+                MODEM_OUTPUT_BUDGET_BYTES: '1',
+            });
+            const emittedEnvelope = z
+                .object({
+                    ok: z.literal(false),
+                    data: z.null(),
+                    error: z.object({
+                        code: z.literal('CLI_COMMAND_UNKNOWN'),
+                        details: z.object({ artifact: automaticArtifactSchema }),
+                    }),
+                })
+                .parse(JSON.parse(result.stdout));
+            const { artifact } = emittedEnvelope.error.details;
+            const storedOutput = await readFile(artifact.path, 'utf8');
+
+            expect(result.exitCode).toBe(3);
+            expect(artifact.path.startsWith(path.join(cacheHome, 'modem', 'artifacts'))).toBe(true);
+            expect((await stat(artifact.path)).mode & 0o777).toBe(0o600);
+            expect(artifact.byte_count).toBe(Buffer.byteLength(storedOutput));
+            expect(artifact.sha256).toBe(createHash('sha256').update(storedOutput).digest('hex'));
+            expect(JSON.parse(storedOutput)).toMatchObject({
+                ok: false,
+                data: null,
+                error: { code: 'CLI_COMMAND_UNKNOWN', details: { candidates: expect.any(Array) } },
+            });
+            expect(result.stderr).toBe('');
+        } finally {
+            await rm(isolatedHome, { recursive: true, force: true });
+        }
+    });
+
     it.each([
-        { argv: ['artifact', 'list'], expected: 'Unknown artifact action: list' },
         { argv: ['auth', 'logn'], expected: 'Unknown auth action: logn' },
         { argv: ['topics', 'lits'], expected: 'Unknown topics action: lits' },
         { argv: ['commands', 'topics'], expected: 'Unknown commands action: topics' },
@@ -333,60 +424,43 @@ describe('modem bin', () => {
             await rm(temporaryDirectory, { recursive: true, force: true });
         }
     });
-
-    it('reads real artifacts in bounded chunks with executable continuation metadata', async () => {
-        const temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'modem-cli-artifact-'));
-        const artifactPath = path.join(temporaryDirectory, 'result.json');
-        await writeFile(artifactPath, '{"records":[1,2,3,4]}', { mode: 0o600 });
-
-        try {
-            const result = await runModemBin(['artifact', 'read', artifactPath, '--max-bytes', '8', '--cursor', '0', '--format', 'json']);
-            expect(result.exitCode).toBe(0);
-            const envelope = JSON.parse(result.stdout);
-            expect(envelope).toMatchObject({
-                protocol_version: '1',
-                ok: true,
-                data: {
-                    artifact: { path: artifactPath, byte_count: 21 },
-                    chunk: { cursor: 0, content: '{"record', byte_count: 8, next_cursor: 8, complete: false },
-                },
-                meta: { operation_id: 'artifact.read' },
-            });
-            expect(envelope).not.toHaveProperty('next_steps');
-            expect(result.stderr).toBe('');
-        } finally {
-            await rm(temporaryDirectory, { recursive: true, force: true });
-        }
-    });
 });
 
 /** Runs the workspace CLI with an isolated home so tests cannot read a developer's real credential. */
 async function runModemBin(arguments_: readonly string[]): Promise<ModemBinResult> {
     const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-bin-home-'));
     try {
-        return await new Promise((resolve, reject) => {
-            execFile(
-                process.execPath,
-                ['bin/modem.js', ...arguments_],
-                {
-                    cwd: new URL('..', import.meta.url),
-                    env: { ...process.env, HOME: isolatedHome },
-                },
-                (error, stdout, stderr) => {
-                    if (error === null) {
-                        resolve({ exitCode: 0, stdout, stderr });
-                        return;
-                    }
-                    const exitCodeResult = exitCodeSchema.safeParse(error.code);
-                    if (!exitCodeResult.success) {
-                        reject(error);
-                        return;
-                    }
-                    resolve({ exitCode: exitCodeResult.data, stdout, stderr });
-                },
-            );
-        });
+        return await runModemBinWithEnvironment(arguments_, { HOME: isolatedHome });
     } finally {
         await rm(isolatedHome, { recursive: true, force: true });
     }
+}
+
+/** Runs the workspace CLI with caller-owned environment paths so tests can inspect resulting files. */
+async function runModemBinWithEnvironment(
+    arguments_: readonly string[],
+    environment: Readonly<Record<string, string>>,
+): Promise<ModemBinResult> {
+    return new Promise((resolve, reject) => {
+        execFile(
+            process.execPath,
+            ['bin/modem.js', ...arguments_],
+            {
+                cwd: new URL('..', import.meta.url),
+                env: { ...process.env, ...environment },
+            },
+            (error, stdout, stderr) => {
+                if (error === null) {
+                    resolve({ exitCode: 0, stdout, stderr });
+                    return;
+                }
+                const exitCodeResult = exitCodeSchema.safeParse(error.code);
+                if (!exitCodeResult.success) {
+                    reject(error);
+                    return;
+                }
+                resolve({ exitCode: exitCodeResult.data, stdout, stderr });
+            },
+        );
+    });
 }

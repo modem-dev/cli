@@ -1,7 +1,8 @@
 import { CommanderError, type Command } from 'commander';
 import { createModemCliCommand } from './commands/api-command.ts';
 import { CliExit } from './core/cli-errors.ts';
-import { createProcessCliIo, detectCliOutputFormatArgv, writeCliFailure } from './output/cli-output.ts';
+import { createProcessCliIo, detectCliOutputFormatArgv } from './output/cli-output.ts';
+import { writeBoundedCliFailure } from './output/command-output.ts';
 
 let commandFailed = false;
 // A consumer that closes the pipe early (`| head`) is not an error — but it must not mask one either.
@@ -29,13 +30,20 @@ try {
     commandFailed = true;
     if (error instanceof CommanderError) {
         process.exitCode = error.exitCode === 0 ? 0 : 3;
-        if (error.exitCode !== 0) writeCliFailure(io, normalizeCommanderError(error, usageHelpArgv), requestedFormat);
+        if (error.exitCode !== 0) {
+            const emittedFailure = await writeBoundedCliFailure(io, normalizeCommanderError(error, usageHelpArgv), requestedFormat);
+            process.exitCode = emittedFailure.exitCode;
+        }
     } else if (error instanceof CliExit) {
-        writeCliFailure(io, error, requestedFormat);
-        process.exitCode = error.exitCode;
+        const emittedFailure = await writeBoundedCliFailure(io, error, requestedFormat);
+        process.exitCode = emittedFailure.exitCode;
     } else {
-        writeCliFailure(io, new CliExit('Unexpected CLI failure', 1, { code: 'CLI_UNEXPECTED_FAILURE' }), requestedFormat);
-        process.exitCode = 1;
+        const emittedFailure = await writeBoundedCliFailure(
+            io,
+            new CliExit('Unexpected CLI failure', 1, { code: 'CLI_UNEXPECTED_FAILURE' }),
+            requestedFormat,
+        );
+        process.exitCode = emittedFailure.exitCode;
     }
 }
 

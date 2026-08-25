@@ -122,26 +122,26 @@ describe('recovery input references', () => {
         }
     });
 
-    it.each(['XDG cache', 'HOME cache', 'cwd fallback'] as const)(
+    it.each(['XDG cache', 'HOME cache', 'temporary cache'] as const)(
         'rejects a missing %s beneath a symlinked parent before artifact creation',
         async (source) => {
             const root = await mkdtemp(path.join(tmpdir(), 'modem-recovery-missing-cache-link-'));
             const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
             const previousHome = process.env.HOME;
+            const previousTemporaryDirectory = process.env.TMPDIR;
             try {
                 const externalParent = path.join(root, 'external-parent');
                 const linkedParent = path.join(root, 'linked-parent');
                 await mkdir(externalParent);
                 await symlink(externalParent, linkedParent);
                 delete process.env.XDG_CACHE_HOME;
-                let currentDirectory = process.cwd();
                 if (source === 'XDG cache') process.env.XDG_CACHE_HOME = path.join(linkedParent, 'missing', 'cache');
                 if (source === 'HOME cache') process.env.HOME = path.join(linkedParent, 'missing', 'home');
-                if (source === 'cwd fallback') {
+                if (source === 'temporary cache') {
                     delete process.env.HOME;
-                    currentDirectory = path.join(linkedParent, 'missing', 'workspace');
+                    process.env.TMPDIR = path.join(linkedParent, 'missing', 'temporary');
                 }
-                const io = { ...createProcessCliIo(() => undefined), cwd: () => currentDirectory };
+                const io = createProcessCliIo(() => undefined);
 
                 await expect(createRecoveryInputReference(io, '-', '{}')).rejects.toMatchObject({
                     code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
@@ -151,6 +151,8 @@ describe('recovery input references', () => {
                 else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
                 if (previousHome === undefined) delete process.env.HOME;
                 else process.env.HOME = previousHome;
+                if (previousTemporaryDirectory === undefined) delete process.env.TMPDIR;
+                else process.env.TMPDIR = previousTemporaryDirectory;
                 await rm(root, { recursive: true, force: true });
             }
         },
