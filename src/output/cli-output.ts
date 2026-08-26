@@ -429,12 +429,6 @@ export function writeCliSuccess<Data>(io: CliIo, data: Data, meta: Readonly<CliS
     writeJsonPayload(io, createCliSuccessEnvelope(data, meta), effectiveFormat);
 }
 
-/** Writes a discovery payload, indenting for a human at a TTY unless compact output was requested. */
-export function writeDiscoveryPayload<Payload>(io: CliIo, payload: Payload, compact = false): void {
-    const serialized = JSON.stringify(payload, undefined, compact ? undefined : io.stdoutIsTTY ? 2 : undefined);
-    io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
-}
-
 /** Validates the stable output format names accepted on the command line. */
 export function parseCliOutputFormat(value: string): CliOutputFormat {
     const result = cliOutputFormatSchema.safeParse(value);

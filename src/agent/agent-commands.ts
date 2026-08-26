@@ -29,6 +29,7 @@ import {
     agentJsonObjectSchema,
     agentJsonValueSchema,
     assertAgentResponseJsonWithinBudget,
+    describeCommandNextStep,
     type AgentCommandOptions,
     type AgentJsonObject,
     type AgentJsonValue,
@@ -258,7 +259,7 @@ async function executeAgentEndpointCommand(
         });
     }
 
-    const resolvedInput = await resolveAgentCommandInput(options.input, options.inputSha256, dependencies);
+    const resolvedInput = await resolveAgentCommandInput(definition, options.input, options.inputSha256, dependencies);
     const input = applyPaginationOptions(definition, resolvedInput?.value, options);
     assertAgentCommandInput(definition, input);
     assertAgentCommandPathParameter(definition, pathId);
@@ -778,6 +779,7 @@ function throwBatchPartialFailure(
 
 /** Reads and validates a digest-bound JSON object from a literal, `@file`, or standard input. */
 async function resolveAgentCommandInput(
+    definition: AgentCommandDefinition,
     inputSource: string | undefined,
     expectedSha256: string | undefined,
     dependencies: CliCommandDependencies,
@@ -810,7 +812,12 @@ async function resolveAgentCommandInput(
         throw new CliExit('Command input must be a valid JSON object', 3, { code: 'CLI_INPUT_JSON_INVALID' });
     }
     assertRecoveryInputSha256(rawText, expectedSha256, 'Command input');
-    if (!result.success) throw new CliExit('Command input must be a JSON object', 3, { code: 'CLI_INPUT_OBJECT_REQUIRED' });
+    if (!result.success) {
+        throw new CliExit('Command input must be a JSON object', 3, {
+            code: 'CLI_INPUT_OBJECT_REQUIRED',
+            nextStep: describeCommandNextStep(definition),
+        });
+    }
     return { value: result.data, rawText, originalSource: inputSource };
 }
 

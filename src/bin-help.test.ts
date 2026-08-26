@@ -50,6 +50,12 @@ describe('modem bin', () => {
         expect(result.exitCode).toBe(0);
         expect(result.stdout).toContain('Usage: modem');
         expect(result.stdout).toContain('modem topics list --input');
+        expect(result.stdout).toContain(
+            'Machine-readable discovery (preferred for agents and scripts):\n' +
+                '  modem commands list\n' +
+                '  modem commands list <resource>\n' +
+                '  modem describe <resource> <action>',
+        );
         expect(result.stdout).toContain('auth');
         expect(result.stdout).not.toMatch(/^\s+artifact(?:\s|$)/mu);
         expect(result.stdout).not.toContain('help [command]');
@@ -214,7 +220,7 @@ describe('modem bin', () => {
             expect(artifact.sha256).toBe(createHash('sha256').update(storedOutput).digest('hex'));
             expect(JSON.parse(storedOutput)).toMatchObject({
                 ok: true,
-                data: { commands: expect.any(Array), capabilities: expect.any(Object) },
+                data: { resources: expect.any(Array) },
             });
             expect(result.stderr).toBe('');
         } finally {

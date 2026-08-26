@@ -4,66 +4,62 @@ import { CliExit } from '../core/cli-errors.ts';
 import { writeBoundedCommandPayload } from '../output/command-output.ts';
 import { addJqOutputOption } from '../output/jq-output.ts';
 import { agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
-import { getSchemaPropertyNames, supportsDashboardUrl } from './agent-response.ts';
+import { supportsDashboardUrl } from './agent-response.ts';
 import {
     findAgentCommandDefinition,
-    getAgentCatalogProvenance,
+    getAgentCatalogSchemaVersion,
     loadAgentCommandDefinitions,
     type AgentCommandDefinition,
 } from './openapi-command-catalog.ts';
 
-interface DescribeCommandOptions {
-    readonly compact?: boolean;
-    readonly inputOnly?: boolean;
+/** The only option both discovery commands accept: the shared jq projection over the standard envelope. */
+interface DiscoveryCommandOptions {
     readonly jq?: string;
 }
 
-interface CommandListOptions {
-    readonly jq?: string;
+/** One client-side or canonical-backed shortcut advertised alongside a resource's generated actions. */
+interface AgentCommandShortcut {
+    readonly command: string;
+    readonly argv: readonly string[];
+    readonly canonical_operation_id?: string;
+    readonly client_side?: boolean;
 }
 
-/** Registers stable JSON discovery for all commands or one resource without resolving authentication. */
+/** Shortcuts that map to a generated operation or run entirely client-side, keyed by resource. */
+const shortcutsByResource = new Map<string, readonly AgentCommandShortcut[]>([
+    [
+        'topics',
+        [
+            { command: 'topics archive', argv: ['modem', 'topics', 'archive', '<topicId>'], canonical_operation_id: 'topics.update' },
+            { command: 'topics unarchive', argv: ['modem', 'topics', 'unarchive', '<topicId>'], canonical_operation_id: 'topics.update' },
+            { command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'], client_side: true },
+        ],
+    ],
+]);
+
+/** Operation ids that a canonical-backed shortcut targets, derived once so the table is the only source. */
+const canonicalShortcutOperationIds = new Set<string>();
+for (const shortcuts of shortcutsByResource.values()) {
+    for (const shortcut of shortcuts) {
+        if (shortcut.canonical_operation_id !== undefined) canonicalShortcutOperationIds.add(shortcut.canonical_operation_id);
+    }
+}
+
+/**
+ * Registers the two staged discovery levels that precede schema inspection.
+ *
+ * `modem commands list` returns a compact resource index; `modem commands list <resource>` returns the
+ * compact action-selection facts for one resource. Neither resolves authentication or sends a request.
+ */
 export function registerAgentCommandDiscovery(program: Command, dependencies: CliCommandDependencies): void {
     const commands = program.command('commands').description('Discover generated agent-first commands');
     commands.action(() => commands.outputHelp());
     addJqOutputOption(
         commands.command('list').description('List generated agent-first commands as JSON').argument('[resource]', 'filter by resource'),
-    ).action(async (resource: string | undefined, options: CommandListOptions) => {
+    ).action(async (resource: string | undefined, options: DiscoveryCommandOptions) => {
         await writeBoundedCommandPayload(dependencies.io, {
-            payload: {
-                capabilities: {
-                    describe: ['compact', 'input_only', 'jq'],
-                    jsonl: createJsonlDiscoveryContract(),
-                    topic_shortcuts: [
-                        {
-                            command: 'topics archive',
-                            argv: ['modem', 'topics', 'archive', '<topicId>'],
-                            canonical_operation_id: 'topics.update',
-                        },
-                        {
-                            command: 'topics unarchive',
-                            argv: ['modem', 'topics', 'unarchive', '<topicId>'],
-                            canonical_operation_id: 'topics.update',
-                        },
-                        {
-                            command: 'topics url',
-                            argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'],
-                            client_side: true,
-                        },
-                    ],
-                },
-                commands: filterAgentCommandDefinitions(resource).map((definition) => ({
-                    ...describeCommandIdentity(definition),
-                    method: definition.method,
-                    path: definition.path,
-                    input_destination: definition.inputDestination,
-                    side_effect: definition.sideEffect,
-                    idempotency: definition.idempotency,
-                    paginated: definition.paginated,
-                    capabilities: getAgentCommandCapabilities(definition),
-                })),
-            },
-            meta: { provenance: { ...getAgentCatalogProvenance() } },
+            payload: resource === undefined ? listResourceIndex() : listResourceActions(resource),
+            meta: { schema_version: getAgentCatalogSchemaVersion() },
             jq: options.jq,
         });
     });
@@ -76,10 +72,8 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
             .command('describe')
             .description('Describe one command with input/output JSON Schema')
             .argument('<resource>', 'command resource')
-            .argument('[action]', 'resource action; omit only for a single-operation root command')
-            .option('--compact', 'omit full schemas and examples')
-            .option('--input-only', 'return only metadata needed to construct valid input'),
-    ).action(async (resource: string, action: string | undefined, options: DescribeCommandOptions) => {
+            .argument('[action]', 'resource action; omit only for a single-operation root command'),
+    ).action(async (resource: string, action: string | undefined, options: DiscoveryCommandOptions) => {
         const definition = findAgentCommandDefinition(resource, action);
         if (definition === undefined) {
             const candidates = filterAgentCommandDefinitions(resource).map(({ command }) => command);
@@ -96,68 +90,77 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
                 nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', resource] },
             });
         }
-        if (options.compact && options.inputOnly) {
-            throw new CliExit('--compact and --input-only cannot be combined', 3, {
-                code: 'CLI_DESCRIBE_MODE_CONFLICT',
-            });
-        }
         await writeBoundedCommandPayload(dependencies.io, {
-            payload: describeCommand(definition, options),
+            payload: describeCommand(definition),
             meta: {
                 operation_id: definition.operationId,
-                provenance: { ...getAgentCatalogProvenance() },
+                schema_version: getAgentCatalogSchemaVersion(),
             },
             jq: options.jq,
         });
     });
 }
 
-/** Builds the requested description variant: input-construction metadata, a compact index, or the full schemas. */
-function describeCommand(definition: AgentCommandDefinition, options: DescribeCommandOptions): AgentJsonObject {
-    const identity = {
-        ...describeCommandIdentity(definition),
-        capabilities: getAgentCommandCapabilities(definition),
-    };
-    const outputAwareIdentity = definition.paginated ? { ...identity, jsonl: createJsonlDiscoveryContract() } : identity;
-    if (options.inputOnly) {
-        return {
-            ...outputAwareIdentity,
-            path_parameters: definition.pathParameters.map(({ name, schema }) => ({
-                name,
-                schema: parseCatalogJsonValue(definition, schema),
-            })),
-            input_destination: definition.inputDestination,
-            input_required: definition.inputRequired,
-            input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
-        };
+/** Level 1: names every resource, its short summary, and its generated action names. */
+function listResourceIndex(): AgentJsonObject {
+    const resources = new Map<string, { summary: string; actions: string[] }>();
+    for (const definition of loadAgentCommandDefinitions()) {
+        let entry = resources.get(definition.resource);
+        if (entry === undefined) {
+            entry = { summary: resourceSummary(definition), actions: [] };
+            resources.set(definition.resource, entry);
+        }
+        if (definition.action !== undefined) entry.actions.push(definition.action);
     }
-    const common = {
-        ...outputAwareIdentity,
-        method: definition.method,
-        path: definition.path,
-        input_destination: definition.inputDestination,
-        input_required: definition.inputRequired,
-        side_effect: definition.sideEffect,
-        idempotency: definition.idempotency,
-        paginated: definition.paginated,
+    return {
+        resources: [...resources].map(([resource, { summary, actions }]) => ({ resource, summary, actions })),
     };
-    return options.compact
-        ? {
-              ...common,
-              path_parameters: definition.pathParameters.map(({ name }) => name),
-              input_fields: getSchemaPropertyNames(definition.inputSchema),
-              output_fields: getSchemaPropertyNames(definition.outputSchema),
-          }
-        : {
-              ...common,
-              path_parameters: definition.pathParameters.map(({ name, schema }) => ({
-                  name,
-                  schema: parseCatalogJsonValue(definition, schema),
-              })),
-              input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
-              output_schema: parseCatalogJsonValue(definition, definition.outputSchema),
-              examples: parseCatalogJsonValue(definition, definition.examples),
-          };
+}
+
+/** Level 2: returns the compact action-selection facts for one resource plus any resource shortcuts. */
+function listResourceActions(resource: string) {
+    const actions = filterAgentCommandDefinitions(resource).map((definition) => ({
+        action: definition.action ?? null,
+        command: definition.command,
+        summary: definition.helpSummary,
+        side_effect: definition.sideEffect,
+        capabilities: getAgentCommandCapabilities(definition),
+    }));
+    const shortcuts = shortcutsByResource.get(resource);
+    if (shortcuts === undefined) return { resource, actions };
+    return { resource, actions, shortcuts };
+}
+
+/** Level 3: the complete minimal contract for exactly one operation. */
+function describeCommand(definition: AgentCommandDefinition): AgentJsonObject {
+    const description = {
+        command: definition.command,
+        summary: definition.helpSummary,
+        path_parameters: definition.pathParameters.map(({ name, schema }) => ({
+            name,
+            schema: parseCatalogJsonValue(definition, schema),
+        })),
+        // Whether `--input` itself is mandatory cannot be inferred from input_schema: an operation can require
+        // a request body while every property in it is optional, so the contract states it explicitly.
+        input_required: definition.inputRequired,
+        input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
+        output_schema: parseCatalogJsonValue(definition, definition.outputSchema),
+    };
+    // Paginated reads accept `--format jsonl`; describe carries the stream contract so agents learn about
+    // partial stdout and the exit-code check without a separate discovery call.
+    return definition.paginated ? { ...description, jsonl: createJsonlDiscoveryContract() } : description;
+}
+
+/**
+ * The short summary shown for a resource in the level-1 index, taken from its first-seen definition.
+ *
+ * A single-operation root command (identify, whoami) has no action, so its own help summary reads better
+ * than a generic "Work with" label. This depends on the catalog invariant that a resource with an actionless
+ * root definition has exactly that one definition, which `assertAgentResourceGroupingConsistent` enforces at
+ * catalog construction — so the first-seen definition is always representative, regardless of iteration order.
+ */
+function resourceSummary(definition: AgentCommandDefinition): string {
+    return definition.action === undefined ? definition.helpSummary : `Work with Modem ${definition.resource}`;
 }
 
 /** Describes JSONL as an all-pages stream whose completion is proven by its exit code. */
@@ -173,26 +176,15 @@ function createJsonlDiscoveryContract() {
     };
 }
 
-/** The naming fields every discovery and description payload leads with. */
-function describeCommandIdentity(definition: AgentCommandDefinition) {
-    return {
-        command: definition.command,
-        argv: definition.argv,
-        operation_id: definition.operationId,
-        description: definition.description,
-        help_summary: definition.helpSummary,
-    };
-}
-
 /** Lists execution features supported by one generated command without repeating their implementation details. */
-export function getAgentCommandCapabilities(definition: AgentCommandDefinition): readonly string[] {
+function getAgentCommandCapabilities(definition: AgentCommandDefinition): readonly string[] {
     return [
         'output_file',
         'jq',
         ...(definition.sideEffect === 'mutation' ? ['dry_run', 'idempotency'] : []),
         ...(definition.paginated ? ['pagination', 'all_pages', 'jsonl'] : []),
         ...(supportsDashboardUrl(definition) ? ['dashboard_url'] : []),
-        ...(definition.operationId === 'topics.update' ? ['archive_shortcuts'] : []),
+        ...(canonicalShortcutOperationIds.has(definition.operationId) ? ['archive_shortcuts'] : []),
     ];
 }
 

@@ -255,6 +255,7 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
         }
     }
     assertAgentInputConstraintsCovered(definitions);
+    assertAgentResourceGroupingConsistent(definitions);
 
     cachedAgentCommandDefinitions = definitions;
     return definitions;
@@ -269,6 +270,17 @@ export function getAgentCatalogProvenance(): AgentCatalogProvenance {
         });
     }
     return cachedAgentCatalogProvenance;
+}
+
+/**
+ * Returns the single public schema version discovery output carries in envelope metadata.
+ *
+ * This is the canonical API version from the bundled spec's `info.version`. The exact artifact
+ * SHA-256 stays an internal build-verification detail (see `getAgentCatalogProvenance`) and is
+ * deliberately kept out of normal discovery output.
+ */
+export function getAgentCatalogSchemaVersion(): string {
+    return getAgentCatalogProvenance().api_version;
 }
 
 /** Finds one command by the exact resource/action tokens accepted by `modem describe`. */
@@ -412,6 +424,28 @@ function assertAgentInputConstraintsCovered(definitions: readonly AgentCommandDe
         throw new CliExit(`CLI input constraint operation is missing from the catalog: ${operationId}`, 1, {
             code: 'CLI_CATALOG_INVALID',
         });
+    }
+}
+
+/**
+ * Fails catalog construction when a resource mixes an actionless root command with sub-actions.
+ *
+ * Discovery treats an actionless definition (identify, whoami) as a single-operation root: its own help
+ * summary becomes the resource summary, and it contributes no action name. That is only well-defined when
+ * such a resource has exactly one definition. Enforcing it here turns the invariant discovery relies on into
+ * a build-time failure rather than an order-dependent, silently misleading resource summary.
+ */
+function assertAgentResourceGroupingConsistent(definitions: readonly AgentCommandDefinition[]): void {
+    const definitionCountByResource = new Map<string, number>();
+    for (const definition of definitions) {
+        definitionCountByResource.set(definition.resource, (definitionCountByResource.get(definition.resource) ?? 0) + 1);
+    }
+    for (const definition of definitions) {
+        if (definition.action === undefined && (definitionCountByResource.get(definition.resource) ?? 0) > 1) {
+            throw new CliExit(`CLI resource mixes a root command with sub-actions: ${definition.resource}`, 1, {
+                code: 'CLI_CATALOG_INVALID',
+            });
+        }
     }
 }
 

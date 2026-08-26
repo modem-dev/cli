@@ -162,9 +162,13 @@ export function createModemCliCommand(dependencies: CliCommandDependencies): Com
         .addHelpText(
             'after',
             `
+Machine-readable discovery (preferred for agents and scripts):
+  modem commands list
+  modem commands list <resource>
+  modem describe <resource> <action>
+
 Examples:
   modem auth login
-  modem commands list topics
   modem topics list --input '{"search":"billing","priorities":["high"]}'
   modem topics url <topicId> --org <orgSlug>
   modem topics update <topicId> --input '{"priority":"high"}'

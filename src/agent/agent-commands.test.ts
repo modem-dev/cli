@@ -175,7 +175,42 @@ describe('Modem agent-first commands', () => {
         expect(mutationCalls).toBe(0);
     });
 
-    it('discovers generated commands as compact JSON without authentication or fetch', async () => {
+    it('lists a compact resource index without authentication or fetch', async () => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await command.parseAsync(['node', 'modem', 'commands', 'list']);
+
+        const rawOutput = io.stdout.join('');
+        const index = parseTestSuccess(
+            rawOutput,
+            z.object({
+                resources: z.array(z.object({ resource: z.string(), summary: z.string(), actions: z.array(z.string()) })),
+            }),
+            z.object({ schema_version: z.string() }),
+        );
+        expect(rawOutput).toBe(`${JSON.stringify(JSON.parse(rawOutput))}\n`);
+        expect(fetchCalls).toBe(0);
+        expect(index.meta.schema_version).toEqual(expect.any(String));
+        // The OpenAPI SHA stays an internal build-verification detail, never normal discovery output.
+        expect(index.meta).not.toHaveProperty('provenance');
+        expect(index.data.resources).toContainEqual({
+            resource: 'topics',
+            summary: 'Work with Modem topics',
+            actions: expect.arrayContaining(['list', 'update', 'get']),
+        });
+        // Single-operation root commands surface their own summary and expose no action names.
+        expect(index.data.resources).toContainEqual({ resource: 'whoami', summary: 'Get current identity', actions: [] });
+        // The compact index carries no per-command schemas, capabilities, or shortcut argv.
+        expect(index.data).not.toHaveProperty('commands');
+        expect(index.data).not.toHaveProperty('capabilities');
+    });
+
+    it('lists compact action-selection facts and shortcuts for one resource', async () => {
         const io = createTestCliIo();
         let fetchCalls = 0;
         const command = createAgentTestCommand(io, async () => {
@@ -186,75 +221,72 @@ describe('Modem agent-first commands', () => {
         await command.parseAsync(['node', 'modem', 'commands', 'list', 'topics']);
 
         const rawOutput = io.stdout.join('');
-        const rawDiscovery = parseTestSuccess(
+        const listing = parseTestSuccess(
             rawOutput,
-            testAgentJsonObjectSchema,
-            z.object({ provenance: z.object({ source: z.string(), sha256: z.string() }) }),
-        );
-        const discovery = z
-            .object({
-                capabilities: z.object({
-                    jsonl: z.object({
-                        scope: z.literal('all_pages'),
-                        partial_stdout_on_error: z.literal(true),
-                        check_exit_code: z.literal(true),
+            z.object({
+                resource: z.literal('topics'),
+                actions: z.array(
+                    z.object({
+                        action: z.string().nullable(),
+                        command: z.string(),
+                        summary: z.string(),
+                        side_effect: z.enum(['none', 'mutation']),
+                        capabilities: z.array(z.string()),
                     }),
-                    topic_shortcuts: z.array(
-                        z.object({
-                            command: z.string(),
-                            canonical_operation_id: z.string().optional(),
-                            client_side: z.boolean().optional(),
-                            argv: z.array(z.string()),
-                        }),
-                    ),
-                }),
-                commands: z.array(testAgentJsonValueSchema),
-            })
-            .parse(rawDiscovery.data);
+                ),
+                shortcuts: z.array(
+                    z.object({
+                        command: z.string(),
+                        argv: z.array(z.string()),
+                        canonical_operation_id: z.string().optional(),
+                        client_side: z.boolean().optional(),
+                    }),
+                ),
+            }),
+            z.object({ schema_version: z.string() }),
+        );
         expect(rawOutput).toBe(`${JSON.stringify(JSON.parse(rawOutput))}\n`);
         expect(fetchCalls).toBe(0);
-        expect(rawDiscovery.meta.provenance).toMatchObject({
-            source: 'bundled_openapi',
-            sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        // Level 2 carries only action-selection facts: action, summary, side-effect class, and capabilities.
+        expect(listing.data.actions).toContainEqual({
+            action: 'update',
+            command: 'topics update',
+            summary: 'Update topic',
+            side_effect: 'mutation',
+            capabilities: expect.arrayContaining(['dry_run', 'idempotency', 'archive_shortcuts']),
         });
-        expect(discovery.capabilities.topic_shortcuts).toContainEqual({
+        expect(listing.data.actions).toContainEqual(
+            expect.objectContaining({
+                action: 'list',
+                side_effect: 'none',
+                capabilities: expect.arrayContaining(['jq', 'pagination', 'jsonl', 'dashboard_url']),
+            }),
+        );
+        // Machine-readable topic shortcuts stay discoverable at level 2.
+        expect(listing.data.shortcuts).toContainEqual({
             command: 'topics archive',
             argv: ['modem', 'topics', 'archive', '<topicId>'],
             canonical_operation_id: 'topics.update',
         });
-        expect(discovery.capabilities.topic_shortcuts).toContainEqual({
+        expect(listing.data.shortcuts).toContainEqual({
             command: 'topics url',
             argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'],
             client_side: true,
         });
-        expect(discovery.capabilities.topic_shortcuts).not.toContainEqual(expect.objectContaining({ command: 'topics open' }));
-        expect(discovery.capabilities.jsonl).toMatchObject({
-            scope: 'all_pages',
-            partial_stdout_on_error: true,
-            check_exit_code: true,
-        });
-        expect(discovery.commands).toContainEqual(
-            expect.objectContaining({
-                command: 'topics update',
-                argv: ['modem', 'topics', 'update', '<topicId>', '--input', '<json>'],
-                operation_id: 'topics.update',
-                method: 'PATCH',
-                path: '/topics/{topicId}',
-                input_destination: 'body',
-                side_effect: 'mutation',
-                idempotency: 'optional',
-                capabilities: expect.arrayContaining(['dry_run', 'idempotency', 'archive_shortcuts']),
-            }),
-        );
-        expect(discovery.commands).toContainEqual(
-            expect.objectContaining({
-                command: 'topics list',
-                capabilities: expect.arrayContaining(['jq', 'pagination', 'jsonl', 'dashboard_url']),
-            }),
-        );
+        expect(listing.data.shortcuts).not.toContainEqual(expect.objectContaining({ command: 'topics open' }));
     });
 
-    it('describes exact input and output schemas without authentication or network access', async () => {
+    it('omits the shortcuts key for a resource without shortcuts', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await command.parseAsync(['node', 'modem', 'commands', 'list', 'people']);
+
+        const listing = parseTestSuccess(io.stdout.join(''), z.object({ resource: z.literal('people'), actions: z.array(z.unknown()) }));
+        expect(listing.data).not.toHaveProperty('shortcuts');
+    });
+
+    it('describes the minimal input and output contract without authentication or network access', async () => {
         const io = createTestCliIo();
         let fetchCalls = 0;
         const command = createAgentTestCommand(io, async () => {
@@ -267,24 +299,34 @@ describe('Modem agent-first commands', () => {
         const envelope = parseTestSuccess(
             io.stdout.join(''),
             z.object({
-                operation_id: z.string(),
-                path_parameters: z.array(z.object({ name: z.string() })),
-                input_schema: z.object({ properties: testAgentJsonObjectSchema }),
+                command: z.literal('topics update'),
+                summary: z.string(),
+                path_parameters: z.array(z.object({ name: z.string(), schema: testAgentJsonValueSchema })),
+                input_required: z.boolean(),
+                input_schema: z.object({ properties: testAgentJsonObjectSchema, required: z.array(z.string()) }),
                 output_schema: testAgentJsonValueSchema,
-                examples: z.array(z.object({ argv: z.array(z.string()) })),
-                capabilities: z.array(z.string()),
             }),
-            z.object({ operation_id: z.string(), provenance: z.object({ artifact: z.string() }) }),
+            z.object({ operation_id: z.string(), schema_version: z.string() }),
         );
         const description = envelope.data;
         expect(fetchCalls).toBe(0);
-        expect(description.operation_id).toBe('topics.update');
+        expect(envelope.meta.operation_id).toBe('topics.update');
+        expect(envelope.meta.schema_version).toEqual(expect.any(String));
+        // Envelope metadata is operation id plus one schema version; the OpenAPI SHA stays internal.
+        expect(envelope.meta).not.toHaveProperty('provenance');
+        expect(description.summary).toBe('Update topic');
         expect(description.path_parameters).toEqual([expect.objectContaining({ name: 'topicId' })]);
+        // A required body whose schema lists no required properties still reports input_required: true, so an
+        // agent knows --input is mandatory even though no individual field is.
+        expect(description.input_required).toBe(true);
+        expect(description.input_schema.required).toEqual([]);
         expect(description.input_schema.properties).toHaveProperty('priority');
         expect(description.output_schema).toBeDefined();
-        expect(description.examples[0]?.argv).toContain('--dry-run');
-        expect(envelope.meta.provenance.artifact).toBe('openapi/openapi.json');
-        expect(description.capabilities).toEqual(expect.arrayContaining(['dry_run', 'idempotency']));
+        // A non-paginated command advertises no jsonl stream and drops examples, capabilities, and method/path.
+        expect(description).not.toHaveProperty('jsonl');
+        expect(description).not.toHaveProperty('examples');
+        expect(description).not.toHaveProperty('capabilities');
+        expect(description).not.toHaveProperty('method');
     });
 
     it('describes JSONL as an implicit all-pages stream whose exit code proves completion', async () => {
@@ -318,19 +360,18 @@ describe('Modem agent-first commands', () => {
             return new Response();
         });
 
-        await command.parseAsync(['node', 'modem', 'describe', 'groups', 'list', '--input-only']);
+        await command.parseAsync(['node', 'modem', 'describe', 'groups', 'list']);
 
         const description = parseTestSuccess(
             io.stdout.join(''),
             z.object({
-                operation_id: z.string(),
-                input_required: z.boolean(),
+                command: z.literal('groups list'),
                 input_schema: z.object({ oneOf: z.array(testAgentJsonObjectSchema) }),
             }),
-        ).data;
-        expect(description.operation_id).toBe('groups.list');
-        expect(description.input_required).toBe(true);
-        expect(description.input_schema.oneOf).toEqual([
+            z.object({ operation_id: z.string() }),
+        );
+        expect(description.meta.operation_id).toBe('groups.list');
+        expect(description.data.input_schema.oneOf).toEqual([
             { required: ['companyId'], not: { required: ['personId'] } },
             { required: ['personId'], not: { required: ['companyId'] } },
         ]);
@@ -359,34 +400,25 @@ describe('Modem agent-first commands', () => {
         } satisfies Partial<CliExit>);
     });
 
-    it('keeps full identify prose in discovery while exposing a separate help summary', async () => {
-        const commandsIo = createTestCliIo();
-        await createAgentTestCommand(commandsIo, async () => new Response()).parseAsync(['node', 'modem', 'commands', 'list']);
-        const discovery = parseTestSuccess(
-            commandsIo.stdout.join(''),
-            z.object({ commands: z.array(z.object({ command: z.string(), description: z.string(), help_summary: z.string() })) }),
+    it('surfaces the identify help summary through both discovery levels and describe', async () => {
+        const indexIo = createTestCliIo();
+        await createAgentTestCommand(indexIo, async () => new Response()).parseAsync(['node', 'modem', 'commands', 'list']);
+        const index = parseTestSuccess(
+            indexIo.stdout.join(''),
+            z.object({ resources: z.array(z.object({ resource: z.string(), summary: z.string(), actions: z.array(z.string()) })) }),
         ).data;
-        const identify = discovery.commands.find(({ command }) => command === 'identify');
-        expect(identify).toMatchObject({
-            help_summary: 'Link external records to people and companies',
+        // A single-operation root command leads the compact index with its own help summary and no actions.
+        expect(index.resources).toContainEqual({
+            resource: 'identify',
+            summary: 'Link external records to people and companies',
+            actions: [],
         });
-        expect(identify?.description).toContain('Modem owns all matching.');
-        expect(identify?.description).toContain('\n\n**Person**');
 
         const describeIo = createTestCliIo();
-        await createAgentTestCommand(describeIo, async () => new Response()).parseAsync([
-            'node',
-            'modem',
-            'describe',
-            'identify',
-            '--input-only',
-        ]);
-        const description = parseTestSuccess(
-            describeIo.stdout.join(''),
-            z.object({ description: z.string(), help_summary: z.string() }),
-        ).data;
-        expect(description.help_summary).toBe('Link external records to people and companies');
-        expect(description.description).toBe(identify?.description);
+        await createAgentTestCommand(describeIo, async () => new Response()).parseAsync(['node', 'modem', 'describe', 'identify']);
+        const description = parseTestSuccess(describeIo.stdout.join(''), z.object({ command: z.string(), summary: z.string() })).data;
+        expect(description.command).toBe('identify');
+        expect(description.summary).toBe('Link external records to people and companies');
     });
 
     it('validates and renders a mutation dry-run without requiring auth or sending a request', async () => {
@@ -573,6 +605,33 @@ describe('Modem agent-first commands', () => {
             code: 'CLI_INPUT_VALIDATION_FAILED',
             exitCode: 3,
             fieldIssues: expect.arrayContaining([expect.objectContaining({ path: expect.any(String), code: issueCode })]),
+        } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
+    });
+
+    it.each([
+        {
+            name: 'resource action',
+            argv: ['companies', 'create', '--input', '[]'],
+            describeArgv: ['modem', 'describe', 'companies', 'create'],
+        },
+        {
+            name: 'root command',
+            argv: ['identify', '--input', 'null'],
+            describeArgv: ['modem', 'describe', 'identify'],
+        },
+    ])('points non-object JSON for a $name to its exact schema', async ({ argv, describeArgv }) => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(command.parseAsync(['node', 'modem', ...argv])).rejects.toMatchObject({
+            code: 'CLI_INPUT_OBJECT_REQUIRED',
+            exitCode: 3,
+            nextStep: { action: 'inspect_command_schema', argv: describeArgv },
         } satisfies Partial<CliExit>);
         expect(fetchCalls).toBe(0);
     });
@@ -1659,38 +1718,48 @@ describe('Modem agent-first commands', () => {
         expect(error).toMatchObject({ code: 'CLI_NETWORK_REQUEST_FAILED', retryable: true, nextStep: undefined });
     });
 
-    it('supports compact, input-only, and jq-projected command descriptions', async () => {
+    it('rejects the removed compact and input-only description modes and still projects with jq', async () => {
         const compactIo = createTestCliIo();
-        await createAgentTestCommand(compactIo, async () => new Response()).parseAsync([
-            'node',
-            'modem',
-            'describe',
-            'topics',
-            'update',
-            '--compact',
-        ]);
-        const compact = parseTestSuccess(compactIo.stdout.join(''), testAgentJsonObjectSchema).data;
-        expect(compact).toMatchObject({
-            command: 'topics update',
-            input_fields: expect.arrayContaining(['archived', 'priority']),
-        });
-        expect(compact).not.toHaveProperty('input_schema');
+        await expect(
+            createAgentTestCommand(compactIo, async () => new Response()).parseAsync([
+                'node',
+                'modem',
+                'describe',
+                'topics',
+                'update',
+                '--compact',
+            ]),
+        ).rejects.toMatchObject({ code: 'commander.unknownOption' });
+        expect(compactIo.stdout.join('')).toBe('');
 
-        const inputIo = createTestCliIo({
-            runCommand: () => ({ code: 0, stdout: '{"command":"topics update","input_schema":{}}\n', stderr: '' }),
+        const inputOnlyIo = createTestCliIo();
+        await expect(
+            createAgentTestCommand(inputOnlyIo, async () => new Response()).parseAsync([
+                'node',
+                'modem',
+                'describe',
+                'topics',
+                'update',
+                '--input-only',
+            ]),
+        ).rejects.toMatchObject({ code: 'commander.unknownOption' });
+        expect(inputOnlyIo.stdout.join('')).toBe('');
+
+        // The shared --jq projection is the single way to narrow a description to part of its contract.
+        const jqIo = createTestCliIo({
+            runCommand: () => ({ code: 0, stdout: '{"command":"topics update"}\n', stderr: '' }),
         });
-        await createAgentTestCommand(inputIo, async () => new Response()).parseAsync([
+        await createAgentTestCommand(jqIo, async () => new Response()).parseAsync([
             'node',
             'modem',
             'describe',
             'topics',
             'update',
-            '--input-only',
             '--jq',
-            '.data | {command, input_schema}',
+            '.data | {command}',
         ]);
-        expect(JSON.parse(inputIo.stdout.join(''))).toEqual({ command: 'topics update', input_schema: {} });
-        expect(inputIo.commands[0]?.stdin).toContain('"input_schema"');
+        expect(JSON.parse(jqIo.stdout.join(''))).toEqual({ command: 'topics update' });
+        expect(jqIo.commands[0]?.stdin).toContain('"input_schema"');
     });
 
     it('writes explicit output files and returns a compact integrity receipt', async () => {
@@ -2160,9 +2229,14 @@ describe('Modem agent-first commands', () => {
         const command = createAgentTestCommand(io, async () => new Response());
         await command.parseAsync(['node', 'modem', 'commands', 'list']);
 
-        const discovery = parseTestSuccess(io.stdout.join(''), z.object({ commands: z.array(z.object({ command: z.string() })) }));
-        const catalog = discovery.data.commands;
-        expect(catalog.map(({ command: commandName }) => commandName)).toEqual([
+        const index = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({ resources: z.array(z.object({ resource: z.string(), actions: z.array(z.string()) })) }),
+        );
+        const catalog = index.data.resources.flatMap(({ resource, actions }) =>
+            actions.length === 0 ? [resource] : actions.map((action) => `${resource} ${action}`),
+        );
+        expect(catalog).toEqual([
             'channels list',
             'channels get',
             'companies list',

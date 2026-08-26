@@ -39,11 +39,12 @@ modem whoami --json
 
 ## Use the API
 
-Discover the generated resource commands:
+Discover the generated resource commands in stages, advancing only as far as the task needs:
 
 ```bash
-modem commands list topics
-modem describe topics list
+modem commands list          # compact index: resources, summaries, action names
+modem commands list topics   # one resource: each action's summary, side effect, capabilities, shortcuts
+modem describe topics list   # full contract for one operation: command, summary, path parameters, schemas
 ```
 
 Command paths use noun-first order: `modem <resource> <action>`. Append `--help` to an ordinary command path for human-readable usage, such as `modem topics --help` or `modem topics list --help`. Agents should use `commands` and `describe` for structured discovery rather than positional forms such as `modem help topics` or `modem topics help`.

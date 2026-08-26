@@ -51,17 +51,6 @@ export function supportsDashboardUrl(definition: AgentCommandDefinition): boolea
     return DASHBOARD_URL_OPERATION_IDS.has(definition.operationId);
 }
 
-/** Returns top-level JSON Schema property names, flattening `anyOf`/`oneOf` variants. */
-export function getSchemaPropertyNames(schema: AgentCommandDefinition['inputSchema']): readonly string[] {
-    const schemaResult = agentJsonObjectSchema.safeParse(schema);
-    if (!schemaResult.success) return [];
-    const propertiesResult = agentJsonObjectSchema.safeParse(schemaResult.data.properties);
-    const directProperties = propertiesResult.success ? Object.keys(propertiesResult.data) : [];
-    const variantsResult = agentJsonArraySchema.safeParse(schemaResult.data.anyOf ?? schemaResult.data.oneOf);
-    const variantProperties = variantsResult.success ? variantsResult.data.flatMap(getSchemaPropertyNames) : [];
-    return [...new Set([...directProperties, ...variantProperties])];
-}
-
 /** Adds requested dashboard URLs to complete list response objects before shared output projection. */
 export function prepareAgentResponseItems(
     definition: AgentCommandDefinition,
