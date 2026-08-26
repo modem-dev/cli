@@ -16,6 +16,8 @@ Discovery is staged and unauthenticated. `modem commands list` returns a compact
 
 Resource commands accept one JSON object through `--input`. GET input becomes query parameters; mutation input becomes the JSON request body. Positional resource IDs are URL-encoded path parameters. Explicit `--page` and `--limit` cannot duplicate fields inside `--input`. Stdin and `@file` request input are capped at 16 MiB; file input must be a regular file, so links, directories, pipes, devices, and sockets are refused. Recovery argv binds mutable input with `--input-sha256`; execution refuses a file whose bytes changed after review.
 
+`--input` carries the exact OpenAPI request shape, including plural wrappers such as `companies`, `people`, and `identifications`; the CLI performs no singular wrapping or unwrapping, so a batch create sends `{"companies":[...]}` verbatim. Generated `--input`/`--input-sha256` (a schema-known object destined for query or body) stays distinct from the raw `modem api -d, --data`/`--data-sha256` request body, which is byte-oriented and transmitted without schema validation or wrapping. Operation IDs are discovery and schema identities only; the CLI has no operation-ID execution grammar and does not generate shell completions.
+
 Standard success-envelope commands accept `--jq <expression>`. The system jq executable receives the complete envelope, and its exact stdout replaces the envelope. Invoke jq projection only on success: command failures bypass it unchanged, while missing jq and jq execution failures produce standard `CLI_JQ_NOT_FOUND` and `CLI_JQ_FAILED` envelopes. jq runs directly without a shell and cannot be combined with JSONL.
 
 ## Topic dashboard URLs

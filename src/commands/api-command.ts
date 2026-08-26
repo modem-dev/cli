@@ -170,6 +170,7 @@ Machine-readable discovery (preferred for agents and scripts):
 Examples:
   modem auth login
   modem topics list --input '{"search":"billing","priorities":["high"]}'
+  modem companies create --input '{"companies":[{"domain":"acme.example","name":"Acme"}]}'
   modem topics url <topicId> --org <orgSlug>
   modem topics update <topicId> --input '{"priority":"high"}'
   modem api GET /topics --query limit=10
@@ -186,7 +187,7 @@ Examples:
         .description('Send an authenticated API request')
         .argument('<METHOD>', 'HTTP method', parseMethod)
         .argument('<path>', 'path beneath the API root')
-        .option('-d, --data <value>', 'JSON literal, @file, or - for stdin')
+        .option('-d, --data <value>', 'raw request body: JSON literal, @file, or - for stdin; sent without schema validation or wrapping')
         .option('--data-sha256 <digest>', 'require resolved request body bytes to match SHA-256')
         .option('--replay-file <path>', 'secure request manifest emitted by a prior recovery step')
         .option('--replay-sha256 <digest>', 'require recovery manifest bytes to match SHA-256')
@@ -200,6 +201,20 @@ Examples:
         .option('--format <format>', 'json or pretty', parseCliOutputFormat)
         .option('--json', 'alias for --format json')
         .option('--output-file <path>', 'write full successful API output to a secure file; do not commit blindly')
+        .addHelpText(
+            'after',
+            `
+This is the raw escape hatch. Its --data is the request body sent without schema
+validation or wrapping, distinct from generated resource commands, whose --input is a
+schema-known JSON object. Either way, send the exact OpenAPI request shape, including
+plural wrappers such as companies, people, and identifications; the CLI never wraps or
+unwraps a singular form.
+
+Examples:
+  modem api GET /topics --query limit=10
+  modem api POST /companies --data '{"companies":[{"domain":"acme.example","name":"Acme"}]}'
+`,
+        )
         .hook('preAction', applyJsonFormatAlias)
         .action(async (method: string, path: string, options: ApiCommandOptions) => {
             if (options.format === 'jsonl') {

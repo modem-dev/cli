@@ -311,6 +311,21 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
+    it('distinguishes raw byte-oriented data from schema-known input and names plural wrappers in api help', async () => {
+        const result = await runModemBin(['api', '--help']);
+
+        expect(result.exitCode).toBe(0);
+        // Collapse help line-wrapping so phrase assertions do not depend on terminal width.
+        const help = result.stdout.replace(/\s+/gu, ' ');
+        // Raw --data is byte-oriented and called out as distinct from generated --input.
+        expect(help).toContain('sent without schema validation or wrapping');
+        expect(help).toContain('--input is a schema-known JSON object');
+        // Plural wrappers are explicit and no singular wrapping is implied.
+        expect(help).toContain('plural wrappers such as');
+        expect(help).toContain('never wraps or unwraps a singular form');
+        expect(result.stderr).toBe('');
+    });
+
     it('renders field-level schema failures in the default structured envelope', async () => {
         const result = await runModemBin([
             'topics',

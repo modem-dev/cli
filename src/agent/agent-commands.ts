@@ -179,8 +179,8 @@ function registerAgentEndpointCommand(
     if (definition.inputDestination !== 'none') {
         const inputDescription =
             definition.inputDestination === 'query'
-                ? 'JSON object literal, @file, or - for query input'
-                : 'JSON object literal, @file, or - for request body';
+                ? 'schema-known JSON object (@file or - accepted; see modem describe) for query input'
+                : 'schema-known JSON object (@file or - accepted; see modem describe) for the request body';
         if (definition.inputRequired) command.requiredOption('--input <value>', `${inputDescription} (required)`);
         else command.option('--input <value>', inputDescription);
         command.option('--input-sha256 <digest>', 'require resolved input bytes to match SHA-256');
