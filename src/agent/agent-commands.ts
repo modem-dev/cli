@@ -5,7 +5,7 @@ import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, replaceCliFailureNextStep, routeJsonlStreamFailure, type CliNextStep } from '../core/cli-errors.ts';
 import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../http/http-transport.ts';
-import { applyApiIdempotencyKey } from '../http/idempotency-key.ts';
+import { applyApiIdempotencyKey, assertApiIdempotencyControls } from '../http/idempotency-key.ts';
 import {
     createAppliedMutationOutputFailure,
     executeIdempotentMutation,
@@ -87,13 +87,6 @@ interface AgentRequestPlan {
     readonly body?: string;
 }
 
-interface AgentDryRunRequest {
-    readonly method: string;
-    readonly url: string;
-    readonly headers: { readonly [name: string]: string };
-    body?: AgentJsonValue;
-}
-
 interface IndeterminateBatchResponseDetails {
     batch_item_outcome: 'indeterminate';
     binding_reason: string;
@@ -155,7 +148,7 @@ function addMutationOptions(command: Command): Command {
         .option('--idempotency-key <key>', 'explicit idempotency key')
         .option('--expected-org-id <id>', 'refuse execution when the active credential belongs to another organization')
         .option('--no-idempotency', 'disable automatic idempotency keys')
-        .option('--dry-run', 'validate and print a redacted request plan without sending it');
+        .option('--dry-run', 'validate the request offline and print a non-sensitive validation receipt');
 }
 
 /** Registers one generated endpoint beneath either the root command or a resource command. */
@@ -253,7 +246,7 @@ async function executeAgentEndpointCommand(
     options: AgentCommandOptions,
     dependencies: CliCommandDependencies,
 ): Promise<void> {
-    if (options.format === 'jsonl' && !definition.paginated) {
+    if (options.format === 'jsonl' && (!definition.paginated || options.dryRun)) {
         throw new CliExit('JSONL output is available only for paginated list commands', 3, {
             code: 'CLI_JSONL_REQUIRES_LIST',
         });
@@ -266,12 +259,13 @@ async function executeAgentEndpointCommand(
     if (options.includeUrl) resolveTopicDashboardLocation(options, dependencies.io);
     const requestPath = resolveAgentCommandPath(definition, pathId);
     if (options.dryRun) {
+        // The dry-run receipt follows normal output rules, so --output-file is validated and honored here.
+        await assertCommandOutputWritable(dependencies.io, options.outputFile);
         await writeAgentDryRun(definition, requestPath, input, options, dependencies);
         return;
     }
 
     // Every output refusal this command can decide locally happens here, before any request is sent.
-    // A dry run is exempt on purpose: it returns above without ever touching the output destination.
     await assertCommandOutputWritable(dependencies.io, options.outputFile);
     const credential = await resolveCliCredential(dependencies.io);
     let executionOptions = options;
@@ -585,7 +579,7 @@ async function sendClassifiedAgentReadRequest(
     return classifyApiResponse(response, { secrets: [apiKey], retryNextStep: retryStep });
 }
 
-/** Emits a no-network mutation request plan with a reusable idempotency key and executable argv. */
+/** Emits a no-network validation receipt: proof the request is valid, carrying none of its resolved values. */
 async function writeAgentDryRun(
     definition: AgentCommandDefinition,
     requestPath: string,
@@ -593,28 +587,27 @@ async function writeAgentDryRun(
     options: AgentCommandOptions,
     dependencies: CliCommandDependencies,
 ): Promise<void> {
-    const request = createAgentRequestPlan(definition, requestPath, input, options, undefined);
-    const body = request.body === undefined ? undefined : agentJsonValueSchema.parse(JSON.parse(request.body));
-    const requestDetails: AgentDryRunRequest = {
-        method: definition.method,
-        url: request.url.toString(),
-        headers: Object.fromEntries([...request.headers.entries()].filter(([name]) => name.toLowerCase() !== 'authorization')),
-    };
-    if (body !== undefined) requestDetails.body = body;
-    // Dry runs never reserve or write --output-file; their request plan remains an inline-only preview.
+    // Validate the caller's idempotency controls exactly as execution would (rejecting a malformed key or
+    // --idempotency-key with --no-idempotency), then prove a bounded, deterministic request can be
+    // constructed and discard it. Construction runs with idempotency disabled so no key is minted, and the
+    // receipt exposes no resolved input, resource IDs, headers, request body, or idempotency key.
+    assertApiIdempotencyControls(definition.method, options.idempotencyKey, options.idempotency ?? true);
+    createAgentRequestPlan(definition, requestPath, input, { ...options, idempotency: false, idempotencyKey: undefined }, undefined);
     await writeBoundedCommandPayload(dependencies.io, {
         payload: {
             dry_run: true,
             sent: false,
             tenant_binding: 'unavailable',
             concurrency_protection: 'unavailable',
-            request: requestDetails,
-            validation: { schema: definition.operationId, valid: true },
+            validation: {
+                valid: true,
+                checks: ['path_shape', 'input_shape', 'bundled_schema', 'semantic_constraints', 'option_conflicts', 'request_construction'],
+            },
         },
         meta: { operation_id: definition.operationId },
         format: options.format,
+        outputFile: options.outputFile,
         jq: options.jq,
-        allowAutomaticArtifact: false,
     });
 }
 
@@ -784,7 +777,12 @@ async function resolveAgentCommandInput(
     expectedSha256: string | undefined,
     dependencies: CliCommandDependencies,
 ): Promise<ResolvedAgentCommandInput | undefined> {
-    if (inputSource === undefined) return undefined;
+    if (inputSource === undefined) {
+        if (expectedSha256 !== undefined) {
+            throw new CliExit('--input-sha256 requires --input', 3, { code: 'CLI_INPUT_REQUIRED' });
+        }
+        return undefined;
+    }
 
     let rawText: string;
     if (inputSource === '-') {

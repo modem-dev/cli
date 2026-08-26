@@ -4,13 +4,13 @@ import { isValidHttpHeaderValue } from './http-header-value.ts';
 
 const IDEMPOTENT_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** Applies a validated idempotency key to write methods and never to read methods. */
-export function applyApiIdempotencyKey(
-    headers: Headers,
-    method: string,
-    explicitKey: string | undefined,
-    idempotencyEnabled: boolean,
-): void {
+/**
+ * Validates caller-supplied idempotency controls without minting or emitting a key.
+ *
+ * A dry run calls this to certify the controls exactly as execution would, then constructs a key-free
+ * request so it exposes no idempotency material.
+ */
+export function assertApiIdempotencyControls(method: string, explicitKey: string | undefined, idempotencyEnabled: boolean): void {
     if (!IDEMPOTENT_WRITE_METHODS.has(method)) {
         if (explicitKey !== undefined || !idempotencyEnabled) {
             throw new CliExit('Idempotency controls are available only for write methods', 3, {
@@ -23,8 +23,18 @@ export function applyApiIdempotencyKey(
         throw new CliExit('--idempotency-key cannot be combined with --no-idempotency', 3);
     }
     if (explicitKey !== undefined && (!explicitKey.trim() || explicitKey.length > 255 || !isValidHttpHeaderValue(explicitKey))) {
-        throw new CliExit('Idempotency key must be nonblank, free of control characters, and at most 255 characters', 3);
+        throw new CliExit('Idempotency key must be nonblank, contain only valid HTTP header bytes, and be at most 255 characters', 3);
     }
-    if (!idempotencyEnabled) return;
+}
+
+/** Validates the idempotency controls, then sets the header on a write method — minting a key when none is given. */
+export function applyApiIdempotencyKey(
+    headers: Headers,
+    method: string,
+    explicitKey: string | undefined,
+    idempotencyEnabled: boolean,
+): void {
+    assertApiIdempotencyControls(method, explicitKey, idempotencyEnabled);
+    if (!IDEMPOTENT_WRITE_METHODS.has(method) || !idempotencyEnabled) return;
     headers.set('Idempotency-Key', explicitKey ?? randomUUID());
 }

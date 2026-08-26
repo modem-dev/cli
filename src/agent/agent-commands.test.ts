@@ -442,23 +442,149 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
+        const serialized = io.stdout.join('');
         const plan = parseTestSuccess(
-            io.stdout.join(''),
+            serialized,
             z.object({
                 dry_run: z.literal(true),
-                sent: z.boolean(),
-                request: z.object({ url: z.string(), headers: z.record(z.string(), z.string()), body: testAgentJsonValueSchema }),
+                sent: z.literal(false),
+                tenant_binding: z.literal('unavailable'),
+                concurrency_protection: z.literal('unavailable'),
+                validation: z.object({ valid: z.literal(true), checks: z.array(z.string()) }),
             }),
             z.object({ operation_id: z.literal('topics.update') }),
         );
         expect(fetchCalls).toBe(0);
-        expect(plan.data.sent).toBe(false);
-        expect(plan.data.request.url).toBe('https://api.modem.dev/v1/topics/11111111-1111-4111-8111-111111111111');
-        expect(plan.data.request.headers).not.toHaveProperty('authorization');
-        expect(plan.data.request.headers).toHaveProperty('idempotency-key');
-        expect(plan.data.request.body).toEqual({ priority: 'high' });
+        expect(plan.data.validation.checks).toEqual(
+            expect.arrayContaining([
+                'path_shape',
+                'input_shape',
+                'bundled_schema',
+                'semantic_constraints',
+                'option_conflicts',
+                'request_construction',
+            ]),
+        );
+        // The receipt exposes no resolved input, resource IDs, headers, request body, or idempotency key.
+        expect(plan.data).not.toHaveProperty('request');
+        expect(serialized).not.toContain('idempotency-key');
+        expect(serialized).not.toContain('11111111-1111-4111-8111-111111111111');
+        expect(serialized).not.toContain('priority');
         expect(plan.data).not.toHaveProperty('next_steps');
         expect(plan).not.toHaveProperty('next_steps');
+    });
+
+    it('rejects invalid idempotency controls during a dry run instead of certifying them', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('dry-run must not fetch');
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                '--dry-run',
+                '--idempotency-key',
+                'valid-key',
+                '--no-idempotency',
+            ]),
+        ).rejects.toThrow('--idempotency-key cannot be combined with --no-idempotency');
+        expect(io.stdout.join('')).toBe('');
+    });
+
+    it('rejects an idempotency key that live Headers cannot represent', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('dry-run must not fetch');
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                '--idempotency-key',
+                'caller-💥',
+                '--dry-run',
+            ]),
+        ).rejects.toThrow('Idempotency key must be nonblank, contain only valid HTTP header bytes');
+        expect(io.stdout.join('')).toBe('');
+    });
+
+    it('rejects --input-sha256 without optional generated input', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('invalid input controls must not fetch');
+        });
+
+        await expect(command.parseAsync(['node', 'modem', 'topics', 'list', '--input-sha256', 'a'.repeat(64)])).rejects.toMatchObject({
+            code: 'CLI_INPUT_REQUIRED',
+            exitCode: 3,
+        });
+        expect(io.stdout.join('')).toBe('');
+    });
+
+    it('passes the complete dry-run envelope to jq without request values', async () => {
+        const transformed = '{"valid":true}\n';
+        const io = createTestCliIo({ runCommand: () => ({ code: 0, stdout: transformed, stderr: '' }) });
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('dry-run must not fetch');
+        });
+
+        await command.parseAsync([
+            'node',
+            'modem',
+            'topics',
+            'update',
+            '11111111-1111-4111-8111-111111111111',
+            '--input',
+            '{"priority":"high"}',
+            '--dry-run',
+            '--jq',
+            '.data.validation',
+        ]);
+
+        expect(io.stdout.join('')).toBe(transformed);
+        expect(io.commands[0]).toMatchObject({ command: 'jq', args: ['--', '.data.validation'] });
+        const jqInput = io.commands[0]?.stdin ?? '';
+        expect(JSON.parse(jqInput)).toMatchObject({ ok: true, data: { dry_run: true, validation: { valid: true } } });
+        expect(jqInput).not.toContain('11111111-1111-4111-8111-111111111111');
+        expect(jqInput).not.toContain('priority');
+    });
+
+    it('rejects JSONL for a generated mutation dry-run', async () => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'update',
+                '11111111-1111-4111-8111-111111111111',
+                '--input',
+                '{"priority":"high"}',
+                '--dry-run',
+                '--format',
+                'jsonl',
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_JSONL_REQUIRES_LIST', exitCode: 3 });
+        expect(fetchCalls).toBe(0);
     });
 
     it('does not advertise or accept the removed --plan option', async () => {
@@ -483,11 +609,8 @@ describe('Modem agent-first commands', () => {
         ).rejects.toThrow("unknown option '--plan'");
     });
 
-    it('plans without refusing an output path a dry run would never write', async () => {
-        const io = createAuthenticatedTestCliIo({
-            env: { MODEM_OUTPUT_BUDGET_BYTES: '1' },
-            files: { 'topic.json': '{}' },
-        });
+    it('writes the dry-run receipt to --output-file and returns an artifact receipt', async () => {
+        const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
         const command = createAgentTestCommand(io, async () => {
             fetchCalls += 1;
@@ -504,16 +627,57 @@ describe('Modem agent-first commands', () => {
             '{"priority":"high"}',
             '--dry-run',
             '--output-file',
-            'topic.json',
+            'dry.json',
             '--format',
             'json',
         ]);
 
         expect(fetchCalls).toBe(0);
-        const plan = parseTestSuccess(io.stdout.join(''), z.object({ dry_run: z.literal(true) }));
-        expect(plan.data).not.toHaveProperty('next_steps');
-        expect(io.files.get('/workspace/topic.json')).toBe('{}');
-        expect([...io.files.keys()]).not.toEqual(expect.arrayContaining([expect.stringContaining('/artifacts/')]));
+        // The dry-run receipt follows normal output rules: written to the file, with a receipt on stdout.
+        const receipt = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({ artifact: z.object({ path: z.string(), automatic: z.boolean() }) }),
+        );
+        expect(receipt.data.artifact.automatic).toBe(false);
+        const written = io.files.get(receipt.data.artifact.path);
+        expect(written).toBeDefined();
+        expect(JSON.parse(written ?? '{}')).toMatchObject({ ok: true, data: { dry_run: true, validation: { valid: true } } });
+        // The externalized receipt still carries no request block or idempotency material.
+        expect(written).not.toContain('idempotency-key');
+        expect(written).not.toContain('"request"');
+    });
+
+    it('automatically externalizes an over-budget dry-run receipt without request data', async () => {
+        const io = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '10' } });
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('dry-run must not fetch');
+        });
+
+        await command.parseAsync([
+            'node',
+            'modem',
+            'topics',
+            'update',
+            '11111111-1111-4111-8111-111111111111',
+            '--input',
+            '{"priority":"high"}',
+            '--idempotency-key',
+            'caller-key',
+            '--dry-run',
+            '--format',
+            'json',
+        ]);
+
+        const receipt = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({ artifact: z.object({ path: z.string(), automatic: z.literal(true) }) }),
+        );
+        const written = io.files.get(receipt.data.artifact.path);
+        expect(written).toBeDefined();
+        expect(JSON.parse(written ?? '{}')).toMatchObject({ ok: true, data: { dry_run: true, validation: { valid: true } } });
+        for (const requestValue of ['11111111-1111-4111-8111-111111111111', 'priority', 'caller-key', '"request"']) {
+            expect(written).not.toContain(requestValue);
+        }
     });
 
     it.each([
@@ -779,15 +943,14 @@ describe('Modem agent-first commands', () => {
             'json',
         ]);
 
-        const plan = parseTestSuccess(
-            dryRunIo.stdout.join(''),
-            z.object({
-                request: z.object({ body: testAgentJsonValueSchema, headers: z.record(z.string(), z.string()) }),
-            }),
-        ).data;
-        expect(plan.request.body).toEqual({ archived: true, archivedReason: 'duplicate' });
-        expect(plan.request.headers).toHaveProperty('idempotency-key');
-        expect(plan).not.toHaveProperty('next_steps');
+        const dryRunOut = dryRunIo.stdout.join('');
+        const plan = parseTestSuccess(dryRunOut, z.object({ dry_run: z.literal(true), validation: z.object({ valid: z.literal(true) }) }));
+        // The archive sugar's resolved body, reason, and idempotency key never appear in the dry-run receipt.
+        expect(plan.data).not.toHaveProperty('request');
+        expect(dryRunOut).not.toContain('archivedReason');
+        expect(dryRunOut).not.toContain('duplicate');
+        expect(dryRunOut).not.toContain('idempotency-key');
+        expect(plan.data).not.toHaveProperty('next_steps');
 
         const liveIo = createAuthenticatedTestCliIo();
         let capturedRequest: CapturedRequest | undefined;

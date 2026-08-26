@@ -45,10 +45,23 @@ interface RawApiRecoveryCollectionCandidate {
     readonly headers?: unknown;
 }
 
+/** Raw request fields that must fit the private replay contract before execution. */
+export interface RawApiRecoveryRequestBounds {
+    readonly path: string;
+    readonly query: readonly string[];
+}
+
 const rawApiRecoveryPathSchema = createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_PATH_BYTES);
 const rawApiRecoveryQueryEntrySchema = createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES);
 const rawApiRecoveryHeaderEntrySchema = createUtf8BoundedStringSchema(MAX_API_REQUEST_HEADER_ENTRY_BYTES);
 const rawApiRecoveryIdempotencyKeySchema = createUtf8BoundedStringSchema(MAX_RAW_API_RECOVERY_IDEMPOTENCY_KEY_BYTES);
+
+const rawApiRecoveryRequestBoundsSchema = z
+    .object({
+        path: rawApiRecoveryPathSchema,
+        query: z.array(rawApiRecoveryQueryEntrySchema).max(MAX_RAW_API_RECOVERY_QUERY_ENTRIES),
+    })
+    .superRefine(assertRawApiRecoveryCollectionBytes);
 
 const rawApiRecoveryManifestFields = {
     method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']),
@@ -93,6 +106,22 @@ export type RawApiRecoveryManifest = z.infer<typeof rawApiRecoveryManifestSchema
 export interface RawApiRecoveryReplay {
     readonly manifest: RawApiRecoveryManifest;
     readonly secureArtifactPaths: readonly string[];
+}
+
+/** Refuses raw requests that cannot fit the bounded replay contract used after ambiguous mutations. */
+export function assertRawApiRecoveryRequestBounds(request: RawApiRecoveryRequestBounds): void {
+    if (request.query.length > MAX_RAW_API_RECOVERY_QUERY_ENTRIES) {
+        throwRawApiRequestBoundsExceeded([
+            {
+                path: ['query'],
+                code: 'too_big',
+            },
+        ]);
+    }
+    const result = rawApiRecoveryRequestBoundsSchema.safeParse(request);
+    if (!result.success) {
+        throwRawApiRequestBoundsExceeded(result.error.issues.map(({ path, code }) => ({ path, code })));
+    }
 }
 
 /** Stores a bounded request envelope and its body in separate mode-0600 digest-bound artifacts. */
@@ -232,11 +261,13 @@ function createUtf8BoundedStringSchema(maximumBytes: number): z.ZodString {
 
 /** Adds cumulative byte issues after array cardinality has already been bounded. */
 function assertRawApiRecoveryCollectionBytes(
-    manifest: { readonly query: readonly string[]; readonly headers: readonly string[] },
+    manifest: { readonly query: readonly string[]; readonly headers?: readonly string[] },
     context: z.RefinementCtx,
 ): void {
     addCumulativeByteIssue(manifest.query, MAX_RAW_API_RECOVERY_QUERY_TOTAL_BYTES, ['query'], context);
-    addCumulativeByteIssue(manifest.headers, MAX_API_REQUEST_HEADER_TOTAL_BYTES, ['headers'], context);
+    if (manifest.headers !== undefined) {
+        addCumulativeByteIssue(manifest.headers, MAX_API_REQUEST_HEADER_TOTAL_BYTES, ['headers'], context);
+    }
 }
 
 /** Reports one stable Zod issue when a bounded collection exceeds its cumulative UTF-8 budget. */
@@ -275,6 +306,14 @@ function throwInvalidRawApiRecoveryManifest(error: z.ZodError): never {
     throw new CliExit('Raw API recovery manifest has an unsupported shape or version', 3, {
         code: 'CLI_API_REPLAY_MANIFEST_INVALID',
         safeDetails: { issues: error.issues.map(({ path, code }) => ({ path, code })) },
+    });
+}
+
+/** Maps live request bounds onto a stable preflight error without retaining caller values. */
+function throwRawApiRequestBoundsExceeded(issues: readonly { readonly path: PropertyKey[]; readonly code: string }[]): never {
+    throw new CliExit('Raw API request exceeds the bounded recovery contract', 3, {
+        code: 'CLI_API_REQUEST_BOUNDS_EXCEEDED',
+        safeDetails: { issues },
     });
 }
 

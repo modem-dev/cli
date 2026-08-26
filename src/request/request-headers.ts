@@ -35,11 +35,17 @@ export function createApiRequestHeaders(entries: readonly string[], credential?:
         const name = entry.slice(0, colonIndex).trim();
         const rawValue = entry.slice(colonIndex + 1);
         if (!isValidHttpHeaderValue(rawValue)) {
-            throw new CliExit('Header contains an invalid control character', 3);
+            throw new CliExit('Header contains an invalid value', 3);
         }
         const value = rawValue.trim();
-        if (!name || FORBIDDEN_HEADERS.has(name.toLowerCase())) {
+        const normalizedName = name.toLowerCase();
+        if (!name || FORBIDDEN_HEADERS.has(normalizedName)) {
             throw new CliExit(`Header is reserved and cannot be set: ${name || '(empty)'}`, 3);
+        }
+        if (normalizedName === 'content-type' && (headers.has(name) || !value || value.split(';', 1)[0]?.includes(','))) {
+            throw new CliExit('Content-Type header must name one media type and cannot be repeated', 3, {
+                code: 'CLI_REQUEST_CONTENT_TYPE_INVALID',
+            });
         }
         try {
             headers.append(name, value);

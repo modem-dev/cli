@@ -1,8 +1,8 @@
-/** Reports whether an HTTP header field value excludes every C0 and DEL control character. */
+/** Reports whether a value fits the control-free ByteString required by HTTP Headers. */
 export function isValidHttpHeaderValue(value: string): boolean {
     for (const character of value) {
         const codePoint = character.codePointAt(0);
-        if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f)) return false;
+        if (codePoint !== undefined && (codePoint <= 0x1f || codePoint === 0x7f || codePoint > 0xff)) return false;
     }
     return true;
 }

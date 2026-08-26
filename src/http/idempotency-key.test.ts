@@ -33,11 +33,12 @@ describe('applyApiIdempotencyKey', () => {
     });
 
     it('rejects invalid explicit keys and the disable conflict', () => {
-        const validationMessage = 'Idempotency key must be nonblank, free of control characters, and at most 255 characters';
+        const validationMessage = 'Idempotency key must be nonblank, contain only valid HTTP header bytes, and be at most 255 characters';
         expect(() => applyApiIdempotencyKey(new Headers(), 'POST', ' ', true)).toThrow(validationMessage);
         expect(() => applyApiIdempotencyKey(new Headers(), 'POST', 'x'.repeat(256), true)).toThrow(validationMessage);
         expect(() => applyApiIdempotencyKey(new Headers(), 'POST', 'line\nbreak', true)).toThrow(validationMessage);
         expect(() => applyApiIdempotencyKey(new Headers(), 'POST', 'delete\u007fme', true)).toThrow(validationMessage);
+        expect(() => applyApiIdempotencyKey(new Headers(), 'POST', 'emoji-💥', true)).toThrow(validationMessage);
         expect(() => applyApiIdempotencyKey(new Headers(), 'POST', 'key', false)).toThrow(
             '--idempotency-key cannot be combined with --no-idempotency',
         );

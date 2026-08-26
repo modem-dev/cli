@@ -66,7 +66,7 @@ modem topics list --jq '.data[] | {id, title}'
 modem describe topics list --jq '.data.input_schema'
 ```
 
-`--jq` is an explicit escape from the standard success envelope. Command failures keep the normal failure envelope unchanged. jq syntax or runtime failures return `CLI_JQ_FAILED`; a missing executable returns `CLI_JQ_NOT_FOUND`. jq cannot be combined with JSONL. Mutation dry runs remain inline previews and ignore `--output-file`, including when jq is used.
+`--jq` is an explicit escape from the standard success envelope. Command failures keep the normal failure envelope unchanged. jq syntax or runtime failures return `CLI_JQ_FAILED`; a missing executable returns `CLI_JQ_NOT_FOUND`. jq cannot be combined with JSONL. Generated mutation dry runs return only non-sensitive validation facts (no resolved input, resource IDs, headers, request body, or idempotency key, and no minted key); they follow normal output rules, so `--output-file` and jq both apply to the dry-run receipt.
 
 Request input from stdin or `@file` is capped at 16 MiB. File input must name a regular file; links, directories, pipes, devices, and sockets are refused.
 
@@ -77,7 +77,7 @@ modem api GET /topics --query limit=10
 modem api POST /companies --data '{"companies":[{"domain":"acme.example","name":"Acme"}]}'
 ```
 
-`modem api` is the raw escape hatch. Its `-d, --data` body (with the resolved bytes pinned by `--data-sha256`) is sent without schema validation or wrapping and is distinct from the schema-known `--input` above. Operation IDs remain discovery and schema identities only — there is no operation-ID execution form — and shell completions are not generated.
+`modem api` is the raw escape hatch. Its `-d, --data` body (with the resolved bytes pinned by `--data-sha256`) is sent without schema validation or wrapping and is distinct from the schema-known `--input` above. A body declared as `application/json` or `application/*+json` must still contain valid JSON. Operation IDs remain discovery and schema identities only — there is no operation-ID execution form — and shell completions are not generated.
 
 Normal commands return `{ "protocol_version": "1", "ok": true, "data": ..., "meta": ... }`: compact JSON for pipes and pretty JSON for interactive terminals. `commands list` and `describe` emit the same envelope without requiring an output flag. Successful output never contains `next_steps`; transport, pagination, operation, and provenance facts live in `meta`. Raw API responses, JSONL records, help, version output, and byte-faithful files remain native output. Raw API dry runs are shape-only: stdout contains the method, path/query/header counts, body byte count, a finite `json|form|text|other` body kind, and body SHA-256. They never echo caller-supplied request paths, query entries, headers, content types, idempotency keys, or bodies, and they create no recovery artifacts. Ambiguous live mutation failures preserve exact requests in separate mode-`0600`, digest-bound replay artifacts and bind retry commands to the organization returned by `GET /v1/whoami`.
 

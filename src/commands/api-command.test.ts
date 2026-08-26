@@ -3,7 +3,13 @@ import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY } from '../core/test-cli-io.ts';
 import { MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
+import {
+    MAX_RAW_API_RECOVERY_PATH_BYTES,
+    MAX_RAW_API_RECOVERY_QUERY_ENTRIES,
+    MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES,
+} from '../request/raw-api-recovery.ts';
 import { calculateRecoveryInputSha256 } from '../request/recovery-input.ts';
+import { MAX_API_REQUEST_HEADER_ENTRIES } from '../request/request-headers.ts';
 import { createModemCliCommand } from './api-command.ts';
 
 const apiDryRunPlanSchema = z
@@ -829,9 +835,195 @@ describe('Modem API command', () => {
         }
     });
 
+    it.each([
+        [
+            'a read-method idempotency key',
+            ['GET', '/topics', '--idempotency-key', 'caller-key'],
+            'Idempotency controls are available only for write methods',
+        ],
+        [
+            'an explicit key with disabled idempotency',
+            ['POST', '/topics', '--idempotency-key', 'caller-key', '--no-idempotency'],
+            '--idempotency-key cannot be combined with --no-idempotency',
+        ],
+        [
+            'a malformed key',
+            ['POST', '/topics', '--idempotency-key', 'caller\nkey'],
+            'Idempotency key must be nonblank, contain only valid HTTP header bytes, and be at most 255 characters',
+        ],
+        [
+            'a non-HTTP-byte key',
+            ['POST', '/topics', '--idempotency-key', 'caller-💥'],
+            'Idempotency key must be nonblank, contain only valid HTTP header bytes, and be at most 255 characters',
+        ],
+    ])('rejects %s during dry-run before credential or network access', async (_case, arguments_, expectedMessage) => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () => {
+                fetchCalls += 1;
+                return new Response();
+            },
+        });
+
+        await expect(command.parseAsync(['node', 'modem', 'api', ...arguments_, '--dry-run', '--json'])).rejects.toThrow(expectedMessage);
+        expect(fetchCalls).toBe(0);
+        expect(io.files.size).toBe(0);
+    });
+
+    it('preserves canonical header-limit errors during dry-run', async () => {
+        const io = createTestCliIo();
+        const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
+        const headerArguments = Array.from({ length: MAX_API_REQUEST_HEADER_ENTRIES + 1 }, () => ['--header', 'X-Test: value']).flat();
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'api', 'POST', '/topics', ...headerArguments, '--dry-run', '--json']),
+        ).rejects.toMatchObject({
+            code: 'CLI_REQUEST_HEADERS_TOO_MANY',
+            exitCode: 3,
+        });
+        expect(io.files.size).toBe(0);
+    });
+
+    it.each([
+        ['dry run', 'application/json', true],
+        ['dry run', 'application/vnd.modem+json; profile=test', true],
+        ['live request', 'application/json', false],
+        ['live request', 'application/vnd.modem+json; profile=test', false],
+    ])('rejects malformed declared JSON during a %s for %s', async (_case, contentType, dryRun) => {
+        const io = dryRun ? createTestCliIo() : createAuthenticatedTestCliIo();
+        let fetchCalls = 0;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () => {
+                fetchCalls += 1;
+                return new Response();
+            },
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics',
+                '--header',
+                `Content-Type: ${contentType}`,
+                '--data',
+                '{broken',
+                ...(dryRun ? ['--dry-run'] : []),
+                '--json',
+            ]),
+        ).rejects.toThrow('Request body must be valid JSON for the selected Content-Type');
+        expect(fetchCalls).toBe(0);
+        expect(getReplayArtifactPaths(io)).toEqual([]);
+    });
+
+    it.each([
+        ['dry run', true],
+        ['live request', false],
+    ])('rejects repeated Content-Type during a %s', async (_case, dryRun) => {
+        const io = dryRun ? createTestCliIo() : createAuthenticatedTestCliIo();
+        let fetchCalls = 0;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () => {
+                fetchCalls += 1;
+                return new Response();
+            },
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics',
+                '--header',
+                'Content-Type: application/json',
+                '--header',
+                'Content-Type: text/plain',
+                '--data',
+                '{broken',
+                ...(dryRun ? ['--dry-run'] : []),
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_REQUEST_CONTENT_TYPE_INVALID', exitCode: 3 });
+        expect(fetchCalls).toBe(0);
+        expect(getReplayArtifactPaths(io)).toEqual([]);
+    });
+
+    it.each([
+        ['dry run', true],
+        ['live request', false],
+    ])('rejects --data-sha256 without --data during a %s', async (_case, dryRun) => {
+        const io = dryRun ? createTestCliIo() : createAuthenticatedTestCliIo();
+        let fetchCalls = 0;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () => {
+                fetchCalls += 1;
+                return new Response();
+            },
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'api',
+                'POST',
+                '/topics/1',
+                '--data-sha256',
+                'a'.repeat(64),
+                ...(dryRun ? ['--dry-run'] : []),
+                '--json',
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_API_DATA_REQUIRED', exitCode: 3 });
+        expect(fetchCalls).toBe(0);
+        expect(getReplayArtifactPaths(io)).toEqual([]);
+    });
+
+    it.each([
+        ['path bytes', ['POST', `/${'a'.repeat(MAX_RAW_API_RECOVERY_PATH_BYTES)}`]],
+        [
+            'query cardinality',
+            ['POST', '/topics', ...Array.from({ length: MAX_RAW_API_RECOVERY_QUERY_ENTRIES + 1 }, () => ['--query', 'x=y']).flat()],
+        ],
+        ['query entry bytes', ['POST', '/topics', '--query', `q=${'a'.repeat(MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES)}`]],
+        [
+            'cumulative query bytes',
+            [
+                'POST',
+                '/topics',
+                ...Array.from({ length: 9 }, () => ['--query', `q=${'a'.repeat(MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES - 2)}`]).flat(),
+            ],
+        ],
+    ])('rejects raw API %s beyond replay bounds before credential or network access', async (_case, arguments_) => {
+        const io = createTestCliIo();
+        let fetchCalls = 0;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () => {
+                fetchCalls += 1;
+                return new Response();
+            },
+        });
+
+        await expect(command.parseAsync(['node', 'modem', 'api', ...arguments_, '--dry-run', '--json'])).rejects.toMatchObject({
+            code: 'CLI_API_REQUEST_BOUNDS_EXCEEDED',
+            exitCode: 3,
+        });
+        expect(fetchCalls).toBe(0);
+        expect(io.files.size).toBe(0);
+    });
+
     it('omits executable recovery and artifacts for an unkeyed mutation dry run', async () => {
         const io = createTestCliIo();
         const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
+        const queryArguments = Array.from({ length: MAX_RAW_API_RECOVERY_QUERY_ENTRIES + 1 }, () => ['--query', 'x=y']).flat();
 
         await command.parseAsync([
             'node',
@@ -841,13 +1033,14 @@ describe('Modem API command', () => {
             '/topics',
             '--data',
             '{"name":"topic"}',
+            ...queryArguments,
             '--no-idempotency',
             '--dry-run',
             '--json',
         ]);
 
         const plan = apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
-        expect(plan.request).toMatchObject({ header_count: 1 });
+        expect(plan.request).toMatchObject({ query_parameter_count: MAX_RAW_API_RECOVERY_QUERY_ENTRIES + 1, header_count: 1 });
         expect(plan.request.body).toMatchObject({
             body_omitted: true,
             kind: 'json',
@@ -902,6 +1095,16 @@ describe('Modem API command', () => {
         expect(io.stdout.join('')).not.toContain('limit=10');
         expect(io.stdout.join('')).not.toContain('X-Trace-Id: abc123');
         expect([...io.files.keys()]).toEqual([]);
+    });
+
+    it('keeps raw dry-run receipts on stdout when --output-file is present', async () => {
+        const io = createTestCliIo();
+        const command = createApiTestCommand({ io, fetchImplementation: async () => new Response() });
+
+        await command.parseAsync(['node', 'modem', 'api', 'GET', '/topics', '--dry-run', '--output-file', 'dry.json', '--json']);
+
+        apiDryRunPlanSchema.parse(JSON.parse(io.stdout.join('')));
+        expect(io.files.has('/workspace/dry.json')).toBe(false);
     });
 
     it('represents schema-less JSON dry-run bodies only by exact-byte digest metadata', async () => {

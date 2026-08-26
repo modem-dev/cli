@@ -7,6 +7,7 @@ import { createTestCliIo } from '../core/test-cli-io.ts';
 import { createProcessCliIo } from '../output/cli-output.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import {
+    assertRawApiRecoveryRequestBounds,
     createRawApiRecoveryManifest,
     MAX_RAW_API_RECOVERY_IDEMPOTENCY_KEY_BYTES,
     MAX_RAW_API_RECOVERY_MANIFEST_BYTES,
@@ -46,6 +47,39 @@ interface StoredManifestV2 {
 }
 
 describe('raw API recovery manifests', () => {
+    it.each([
+        [
+            'path bytes',
+            {
+                path: 'a'.repeat(MAX_RAW_API_RECOVERY_PATH_BYTES),
+                query: [],
+            },
+        ],
+        [
+            'query cardinality',
+            {
+                path: '/',
+                query: Array.from({ length: MAX_RAW_API_RECOVERY_QUERY_ENTRIES }, () => 'x=y'),
+            },
+        ],
+        [
+            'query entry bytes',
+            {
+                path: '/',
+                query: ['a'.repeat(MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES)],
+            },
+        ],
+        [
+            'cumulative query bytes',
+            {
+                path: '/',
+                query: Array.from({ length: 8 }, () => 'a'.repeat(MAX_RAW_API_RECOVERY_QUERY_ENTRY_BYTES)),
+            },
+        ],
+    ])('accepts raw request %s at the replay boundary', (_case, request) => {
+        expect(() => assertRawApiRecoveryRequestBounds(request)).not.toThrow();
+    });
+
     it('passes the 1 MiB manifest cap to fake IO and preserves its stable limit error', async () => {
         let observedMaximumBytes: number | undefined;
         const baseIo = createTestCliIo();

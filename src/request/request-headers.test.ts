@@ -43,7 +43,17 @@ describe('createApiRequestHeaders', () => {
 
     it('does not reflect rejected header field values in errors', () => {
         expect(() => createApiRequestHeaders(['X-Test: sensitive\u0001value'], new RedactedCredential('secret'))).toThrow(
-            /^Header contains an invalid control character$/u,
+            /^Header contains an invalid value$/u,
+        );
+    });
+
+    it.each([
+        ['duplicate', ['Content-Type: application/json', 'content-type: text/plain']],
+        ['list', ['Content-Type: application/json, text/plain']],
+        ['empty', ['Content-Type: ']],
+    ])('rejects a %s Content-Type header', (_case, entries) => {
+        expect(() => createApiRequestHeaders(entries)).toThrow(
+            expect.objectContaining({ code: 'CLI_REQUEST_CONTENT_TYPE_INVALID', exitCode: 3 }),
         );
     });
 

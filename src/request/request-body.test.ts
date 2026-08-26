@@ -27,14 +27,21 @@ describe('resolveApiRequestBody', () => {
         });
     });
 
-    it('sets JSON content type only for validated implicit JSON', async () => {
+    it('validates implicit and declared JSON while preserving explicit non-JSON bodies', async () => {
         const implicitHeaders = new Headers();
         await resolveApiRequestBody('{}', 'POST', implicitHeaders, createTestCliIo());
         expect(implicitHeaders.get('Content-Type')).toBe('application/json');
 
-        const explicitHeaders = new Headers({ 'Content-Type': 'text/plain' });
-        await expect(resolveApiRequestBody('not json', 'POST', explicitHeaders, createTestCliIo())).resolves.toBe('not json');
-        expect(explicitHeaders.get('Content-Type')).toBe('text/plain');
+        for (const contentType of ['application/json', 'application/vnd.modem+json; profile=test']) {
+            const jsonHeaders = new Headers({ 'Content-Type': contentType });
+            await expect(resolveApiRequestBody('{broken', 'POST', jsonHeaders, createTestCliIo())).rejects.toThrow(
+                'Request body must be valid JSON for the selected Content-Type',
+            );
+        }
+
+        const textHeaders = new Headers({ 'Content-Type': 'text/plain' });
+        await expect(resolveApiRequestBody('not json', 'POST', textHeaders, createTestCliIo())).resolves.toBe('not json');
+        expect(textHeaders.get('Content-Type')).toBe('text/plain');
     });
 
     it('binds replayed body files to the reviewed digest', async () => {
@@ -103,6 +110,13 @@ describe('resolveApiRequestBody', () => {
         expect(headers.has('Content-Type')).toBe(false);
     });
 
+    it('rejects a body digest without a body', async () => {
+        await expect(resolveApiRequestBody(undefined, 'POST', new Headers(), createTestCliIo(), 'a'.repeat(64))).rejects.toMatchObject({
+            code: 'CLI_API_DATA_REQUIRED',
+            exitCode: 3,
+        });
+    });
+
     it.each(['GET', 'HEAD'])('rejects a body on %s', async (method) => {
         await expect(resolveApiRequestBody('{}', method, new Headers(), createTestCliIo())).rejects.toThrow(
             `${method} requests cannot include a body`,
@@ -117,7 +131,7 @@ describe('resolveApiRequestBody', () => {
             'Body file could not be read: missing.json',
         );
         await expect(resolveApiRequestBody('invalid', 'POST', new Headers(), createTestCliIo())).rejects.toThrow(
-            'Request body must be valid JSON unless Content-Type is set explicitly',
+            'Request body must be valid JSON for the selected Content-Type',
         );
     });
 });

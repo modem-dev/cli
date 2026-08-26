@@ -3,7 +3,7 @@ import type { CliIo } from '../core/cli-io.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import { assertRecoveryArtifactFresh, assertRecoveryInputSha256 } from './recovery-input.ts';
 
-/** Reads the single body source and validates JSON unless the user chose a content type. */
+/** Reads the single body source and validates bodies declared as JSON. */
 export async function resolveApiRequestBody(
     data: string | undefined,
     method: string,
@@ -11,7 +11,12 @@ export async function resolveApiRequestBody(
     io: CliIo,
     expectedSha256?: string,
 ): Promise<string | undefined> {
-    if (data === undefined) return undefined;
+    if (data === undefined) {
+        if (expectedSha256 !== undefined) {
+            throw new CliExit('--data-sha256 requires --data', 3, { code: 'CLI_API_DATA_REQUIRED' });
+        }
+        return undefined;
+    }
     if (method === 'GET' || method === 'HEAD') throw new CliExit(`${method} requests cannot include a body`, 3);
 
     let body: string;
@@ -33,12 +38,16 @@ export async function resolveApiRequestBody(
 
     assertRecoveryInputSha256(body, expectedSha256, 'Request body');
 
-    if (!headers.has('Content-Type')) {
+    const contentType = headers.get('Content-Type');
+    const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
+    if (contentType === null || mediaType === 'application/json' || mediaType?.endsWith('+json')) {
         try {
             JSON.parse(body);
         } catch {
-            throw new CliExit('Request body must be valid JSON unless Content-Type is set explicitly', 3);
+            throw new CliExit('Request body must be valid JSON for the selected Content-Type', 3);
         }
+    }
+    if (contentType === null) {
         headers.set('Content-Type', 'application/json');
     }
     return body;

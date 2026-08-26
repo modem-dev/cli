@@ -14,7 +14,7 @@ import {
     type ClassifyApiResponseOptions,
     type CliHttpResponse,
 } from '../http/http-transport.ts';
-import { applyApiIdempotencyKey } from '../http/idempotency-key.ts';
+import { applyApiIdempotencyKey, assertApiIdempotencyControls } from '../http/idempotency-key.ts';
 import { createAppliedMutationOutputFailure, sendIdempotentMutation } from '../http/mutation-executor.ts';
 import {
     applyJsonFormatAlias,
@@ -26,6 +26,7 @@ import {
 } from '../output/cli-output.ts';
 import { assertCommandOutputWritable, reserveRawCommandOutput, writeBoundedCommandPayload } from '../output/command-output.ts';
 import {
+    assertRawApiRecoveryRequestBounds,
     createRawApiRecoveryManifest,
     readRawApiRecoveryReplay,
     removeRawApiRecoveryReplay,
@@ -197,7 +198,7 @@ Examples:
         .option('--idempotency-key <key>', 'explicit idempotency key')
         .option('--expected-org-id <id>', 'refuse a mutation under another active organization')
         .option('--no-idempotency', 'disable automatic idempotency keys')
-        .option('--dry-run', 'validate and print a redacted request plan without sending it')
+        .option('--dry-run', 'validate request grammar offline and print shape-only metadata without sending it')
         .option('--format <format>', 'json or pretty', parseCliOutputFormat)
         .option('--json', 'alias for --format json')
         .option('--output-file <path>', 'write full successful API output to a secure file; do not commit blindly')
@@ -206,7 +207,8 @@ Examples:
             `
 This is the raw escape hatch. Its --data is the request body sent without schema
 validation or wrapping, distinct from generated resource commands, whose --input is a
-schema-known JSON object. Either way, send the exact OpenAPI request shape, including
+schema-known JSON object. A raw body declared as JSON must still contain valid JSON.
+Either way, send the exact OpenAPI request shape, including
 plural wrappers such as companies, people, and identifications; the CLI never wraps or
 unwraps a singular form.
 
@@ -223,6 +225,13 @@ Examples:
                 });
             }
             const execution = await resolveRawApiExecution(method, path, options, dependencies);
+            assertApiIdempotencyControls(execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
+            if (isMutationMethod(execution.method) && execution.idempotency) {
+                assertRawApiRecoveryRequestBounds({
+                    path: execution.path,
+                    query: execution.query,
+                });
+            }
             if (options.dryRun) {
                 await writeApiDryRun(execution, options, dependencies);
                 return;
