@@ -23,11 +23,20 @@ const historyResponseSchema = z
 const DASHBOARD_URL_OPERATION_IDS = new Set(['topics.list', 'topics.get']);
 
 /** One failed row of a batch mutation, identified by whichever stable field the API or request carried. */
-interface FailedBatchIdentifier {
+type FailedBatchIdentifier = {
     readonly index: number;
     readonly field?: string;
     readonly value?: string;
-}
+};
+
+/** Whether a count-only batch response proves that every requested row succeeded. */
+export type CountOnlyBatchProof =
+    | { readonly status: 'complete'; readonly summary: BatchMutationSummary }
+    | {
+          readonly status: 'indeterminate';
+          readonly reason: string;
+          readonly requested_count?: number;
+      };
 
 /** Whether generated batch results are safely bound to the exact validated request rows. */
 export type BatchMutationBindingValidation =
@@ -39,12 +48,21 @@ export type BatchMutationBindingValidation =
           readonly returned_count: number;
       };
 
-/** Per-item outcome summary attached to a batch mutation that returned HTTP 200 with failures inside. */
-export interface BatchMutationSummary {
-    readonly success_count: number;
-    readonly failure_count: number;
-    readonly failed_identifiers: readonly FailedBatchIdentifier[];
-}
+/**
+ * Proof-oriented per-batch outcome summary carried by every recognized batch mutation.
+ *
+ * `outcome` is `complete` when every requested row is confirmed succeeded, `partial` when some rows are
+ * confirmed failed, and `indeterminate` when the response cannot be bound to the request. Counts report only
+ * what is proven; `failed_identifiers` appears only for failures bound to exact request rows.
+ */
+export type BatchMutationSummary = {
+    readonly outcome: 'complete' | 'partial' | 'indeterminate';
+    readonly requested_count: number;
+    readonly confirmed_success_count: number;
+    readonly confirmed_failure_count: number;
+    readonly unresolved_count: number;
+    readonly failed_identifiers?: readonly FailedBatchIdentifier[];
+};
 
 /** Reports whether a command can attach production dashboard URLs to its response. */
 export function supportsDashboardUrl(definition: AgentCommandDefinition): boolean {
@@ -102,17 +120,43 @@ export function createHistoryTruncationAnnotation(
     };
 }
 
-/** Summarizes per-item HTTP 200 failures without dropping the original batch results. */
+/** Builds the complete or partial summary for a bound batch, naming only rows tied to exact request rows. */
 export function createBatchMutationSummary(
     definition: AgentCommandDefinition,
     results: readonly AgentJsonObject[],
     failedIndexes: readonly number[],
     input: AgentJsonObject | undefined,
 ): BatchMutationSummary {
+    const requestedCount = getBatchInputItems(definition, input)?.length ?? results.length;
+    const confirmedFailureCount = failedIndexes.length;
+    const summary: BatchMutationSummary = {
+        outcome: confirmedFailureCount === 0 ? 'complete' : 'partial',
+        requested_count: requestedCount,
+        confirmed_success_count: results.length - confirmedFailureCount,
+        confirmed_failure_count: confirmedFailureCount,
+        unresolved_count: 0,
+    };
+    if (confirmedFailureCount === 0) return summary;
     return {
-        success_count: results.length - failedIndexes.length,
-        failure_count: failedIndexes.length,
+        ...summary,
         failed_identifiers: failedIndexes.map((index) => findFailedBatchIdentifier(definition, results[index], input, index)),
+    };
+}
+
+/** Builds the indeterminate summary: nothing is confirmed, so every requested row is reported unresolved. */
+export function createIndeterminateBatchSummary(
+    definition: AgentCommandDefinition,
+    input: AgentJsonObject | undefined,
+    requestedCount: number | undefined,
+    returnedCount: number | undefined,
+): BatchMutationSummary {
+    const requested = requestedCount ?? getBatchRequestedRowCount(definition, input) ?? returnedCount ?? 0;
+    return {
+        outcome: 'indeterminate',
+        requested_count: requested,
+        confirmed_success_count: 0,
+        confirmed_failure_count: 0,
+        unresolved_count: requested,
     };
 }
 
@@ -169,6 +213,71 @@ const MERGE_RESULT_BINDING_FIELDS = new Map<string, MergeResultBindingFields>([
     ['people.merge', { sourceField: 'sourcePersonIds', targetField: 'targetPersonId', resultFields: ['personId', 'sourcePersonId'] }],
     ['topics.merge', { sourceField: 'sourceTopicIds', targetField: 'targetTopicId', resultFields: ['topicId', 'sourceTopicId'] }],
 ]);
+
+/** Request and response fields whose documented counts can prove a result-less batch outcome. */
+interface CountOnlyProofFields {
+    readonly requestField: string;
+    readonly countField: string;
+}
+
+/**
+ * Operations whose documented success response proves outcomes with a count instead of per-row results.
+ *
+ * Server work for row outcomes on merges and topic bulk update is deferred, so their documented count is the
+ * only proof available: it succeeds only when it equals the number of requested rows, and is otherwise
+ * indeterminate. Identify is absent because its documented rows carry no success signal and no count at all.
+ */
+const COUNT_ONLY_PROOF_FIELDS = new Map<string, CountOnlyProofFields>([
+    ['companies.merge', { requestField: 'sourceCompanyIds', countField: 'mergedCount' }],
+    ['people.merge', { requestField: 'sourcePersonIds', countField: 'mergedCount' }],
+    ['topics.merge', { requestField: 'sourceTopicIds', countField: 'mergedCount' }],
+    ['topics.bulkUpdate', { requestField: 'topicIds', countField: 'updatedCount' }],
+]);
+
+/** Reports whether an operation proves its batch outcome with a documented count rather than row results. */
+export function hasCountOnlyBatchProof(definition: AgentCommandDefinition): boolean {
+    return COUNT_ONLY_PROOF_FIELDS.has(definition.operationId);
+}
+
+/**
+ * Proves a result-less batch outcome from the documented count, or reports why it cannot be proven.
+ *
+ * A count proves completeness only when it equals the number of distinct requested rows. Nothing else is
+ * inferred: a short, long, missing, or malformed count leaves every requested row unresolved.
+ */
+export function proveCountOnlyBatchOutcome(
+    definition: AgentCommandDefinition,
+    input: AgentJsonObject | undefined,
+    response: AgentJsonObject | undefined,
+): CountOnlyBatchProof {
+    const fields = COUNT_ONLY_PROOF_FIELDS.get(definition.operationId);
+    if (fields === undefined) return { status: 'indeterminate', reason: 'unsupported_operation' };
+
+    const requestedResult = z.array(z.string().min(1)).safeParse(input?.[fields.requestField]);
+    if (!requestedResult.success) return { status: 'indeterminate', reason: 'count_request_identifiers_unavailable' };
+    const requested = requestedResult.data;
+    const requestedCount = requested.length;
+    if (new Set(requested).size !== requestedCount) {
+        return { status: 'indeterminate', reason: 'count_request_identifiers_invalid', requested_count: requestedCount };
+    }
+
+    const countResult = z.number().int().nonnegative().safeParse(response?.[fields.countField]);
+    if (!countResult.success) return { status: 'indeterminate', reason: 'count_proof_absent', requested_count: requestedCount };
+    if (countResult.data !== requestedCount) {
+        return { status: 'indeterminate', reason: 'count_proof_mismatch', requested_count: requestedCount };
+    }
+
+    return {
+        status: 'complete',
+        summary: {
+            outcome: 'complete',
+            requested_count: requestedCount,
+            confirmed_success_count: requestedCount,
+            confirmed_failure_count: 0,
+            unresolved_count: 0,
+        },
+    };
+}
 
 interface BatchResultBindingFields {
     readonly collectionField: string;
@@ -296,6 +405,18 @@ function createIndeterminateBatchBinding(
 ): BatchMutationBindingValidation {
     if (requestedCount === undefined) return { status: 'indeterminate', reason, returned_count: returnedCount };
     return { status: 'indeterminate', reason, requested_count: requestedCount, returned_count: returnedCount };
+}
+
+/** Counts the requested rows for any recognized batch, merge, or count-only operation, so indeterminate summaries are complete. */
+function getBatchRequestedRowCount(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): number | undefined {
+    const items = getBatchInputItems(definition, input);
+    if (items !== undefined) return items.length;
+    const requestField =
+        COUNT_ONLY_PROOF_FIELDS.get(definition.operationId)?.requestField ??
+        MERGE_RESULT_BINDING_FIELDS.get(definition.operationId)?.sourceField;
+    if (requestField === undefined || input === undefined) return undefined;
+    const requestedResult = z.array(agentJsonValueSchema).safeParse(input[requestField]);
+    return requestedResult.success ? requestedResult.data.length : undefined;
 }
 
 /** Returns the index-aligned batch input rows for operations that expose independent per-item results. */

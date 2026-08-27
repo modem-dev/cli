@@ -103,21 +103,56 @@ Normal failures use the versioned envelope by default, write it only to stdout, 
 
 `retryable` means the identical request could succeed later without modification. `details` and `meta` are always present; `next_steps` is omitted unless deterministic recovery is available, and when present is a one-element array. Execute `next_steps[0].argv` once as an argument array and evaluate the new result before continuing. Exit codes are stable: `1` runtime/network/server or partial batch failure, `2` authentication, `3` usage/validation/client errors, `4` not found, and `5` rate limited. Valid JSON errors are decoded before exact-secret and credential-field redaction, so JSON escapes cannot bypass redaction. Non-object JSON diagnostics appear under `error.details.body`. Malformed or non-JSON error bodies are omitted and represented only by content type, byte count, and SHA-256. Interactive output pretty-prints the envelope and renders untrusted control bytes inert. JSONL failures use the same envelope on stderr so stdout remains record-only. A raw `modem api` HTTP failure writes exact response bytes to piped or redirected stdout and exits nonzero. Interactive output escapes control bytes, and a body that reflects a known request secret fails closed with the safe standard envelope. A CLI failure before any response also uses the standard envelope.
 
-## Partial batch results
+## Batch outcomes
 
-Batch endpoints may return HTTP 200 while individual rows fail. The standard failure envelope preserves the full `results` array and adds this summary under `error.details`:
+Every recognized batch mutation carries one proof-oriented `batch_summary`: `outcome` (`complete`, `partial`, or `indeterminate`), `requested_count`, `confirmed_success_count`, `confirmed_failure_count`, and `unresolved_count`. `failed_identifiers` appears only for failures bound to exact request rows. A fully successful batch places the summary in `meta`:
 
 ```json
 {
-    "batch_summary": {
-        "success_count": 1,
-        "failure_count": 1,
-        "failed_identifiers": [{ "index": 1, "field": "companyId", "value": "42" }]
+    "meta": {
+        "batch_summary": {
+            "outcome": "complete",
+            "requested_count": 2,
+            "confirmed_success_count": 2,
+            "confirmed_failure_count": 0,
+            "unresolved_count": 0
+        }
     }
 }
 ```
 
-and exits nonzero. Failed-only recovery is omitted unless every selected row has structured server retryability and maps exactly to one request item. Oversized failures keep a small `ok: false` envelope on stdout, place an automatic artifact receipt in `error.details.artifact`, and store the full failure envelope in that artifact. A partial failure never writes to an explicit success `--output-file` path.
+Batch endpoints may return HTTP 200 while individual rows fail. A partial failure uses the standard failure envelope (`ok: false`, `data: null`, nonzero exit) and places the summary and the full row results under `error.details.batch`:
+
+```json
+{
+    "error": {
+        "details": {
+            "batch": {
+                "summary": {
+                    "outcome": "partial",
+                    "requested_count": 2,
+                    "confirmed_success_count": 1,
+                    "confirmed_failure_count": 1,
+                    "unresolved_count": 0,
+                    "failed_identifiers": [{ "index": 1, "field": "companyId", "value": "42" }]
+                },
+                "results": [
+                    { "companyId": "41", "success": true },
+                    { "companyId": "42", "success": false }
+                ]
+            }
+        }
+    }
+}
+```
+
+Overall partial-batch `retryable` is false, because retrying the identical full request would repeat already-successful rows. A failed-only retry command is emitted only when request/result cardinality and identifiers bind exactly and every selected failed row is explicitly marked retryable by a structured server contract; free-form row error strings are never parsed to infer retryability, so until the server supplies row retryability no failed-only retry is offered. Failed-only recovery is therefore omitted unless every selected row has structured server retryability and maps exactly to one request item.
+
+Reordered, duplicate, missing, extra, or identifier-mismatched results fail with `CLI_BATCH_RESPONSE_INDETERMINATE`, whose `error.details.batch.summary` reports `outcome: "indeterminate"` with every requested row unresolved, `binding_reason` names why, and no rows or retry command are guessed. Safe count-only server facts, when present, live under `error.details.batch.reported`.
+
+Merges and topic bulk update document no per-row results, so their documented count is the only proof of outcome. The count proves `outcome: "complete"` only when it equals the number of distinct requested rows: `mergedCount` against `sourceCompanyIds`, `sourcePersonIds`, or `sourceTopicIds`, and `updatedCount` against `topicIds`. A short, long, missing, or non-integer count proves nothing, so every requested row is reported unresolved under `CLI_BATCH_RESPONSE_INDETERMINATE` with `binding_reason` of `count_proof_mismatch` or `count_proof_absent` and the server's own counts under `error.details.batch.reported`. Nothing is inferred about which individual rows succeeded, and no retry command is offered. `identify` is not summarized at all: its documented rows carry neither a success signal nor a count, so P0 invents no outcome for it.
+
+Oversized failures keep a small `ok: false` envelope on stdout, place an automatic artifact receipt in `error.details.artifact`, and store the full failure envelope in that artifact; when even that artifact cannot be written, the batch classification is preserved under `error.details.batch`. A partial failure never writes to an explicit success `--output-file` path.
 
 ## Mutation planning and retries
 

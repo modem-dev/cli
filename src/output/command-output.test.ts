@@ -225,6 +225,44 @@ it('preserves mutation outcome and replay guidance when failure artifact creatio
     });
 });
 
+it('preserves the batch outcome classification when the failure artifact cannot be written', async () => {
+    const baseIo = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
+    const io = {
+        ...baseIo,
+        writeFile: async () => {
+            throw new Error('artifact storage unavailable');
+        },
+    };
+    const batch = {
+        summary: {
+            outcome: 'indeterminate',
+            requested_count: 2,
+            confirmed_success_count: 0,
+            confirmed_failure_count: 0,
+            unresolved_count: 2,
+        },
+        binding_reason: 'count_proof_mismatch',
+        reported: { mergedCount: 1 },
+    };
+    const originalFailure = new CliExit('Batch mutation response cannot be bound to the original request', 1, {
+        code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
+        safeDetails: {
+            batch,
+            request_outcome: 'applied',
+            values: Array.from({ length: 20 }, (_value, index) => ({ index })),
+        },
+    });
+
+    const preparedFailure = await prepareBoundedCliFailure(io, originalFailure);
+
+    // The unbound batch is the whole point of this failure, so it survives a degraded artifact write.
+    expect(preparedFailure).toMatchObject({
+        code: 'CLI_OUTPUT_WRITE_FAILED',
+        outputExternalizationOutcome: 'failed',
+        safeDetails: { batch, request_outcome: 'applied' },
+    });
+});
+
 it('preserves externalized mutation recovery when the first failure write throws', async () => {
     const baseIo = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
     let writeAttempts = 0;

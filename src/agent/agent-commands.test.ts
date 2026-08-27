@@ -1507,20 +1507,28 @@ describe('Modem agent-first commands', () => {
                 ok: z.literal(false),
                 error: z.object({
                     details: z.object({
-                        results: z.array(testAgentJsonValueSchema),
-                        batch_summary: z.object({
-                            success_count: z.number(),
-                            failure_count: z.number(),
-                            failed_identifiers: z.array(z.object({ index: z.number(), field: z.string(), value: z.string() })),
+                        batch: z.object({
+                            results: z.array(testAgentJsonValueSchema),
+                            summary: z.object({
+                                outcome: z.literal('partial'),
+                                requested_count: z.number(),
+                                confirmed_success_count: z.number(),
+                                confirmed_failure_count: z.number(),
+                                unresolved_count: z.number(),
+                                failed_identifiers: z.array(z.object({ index: z.number(), field: z.string(), value: z.string() })),
+                            }),
                         }),
                     }),
                 }),
             }),
         );
-        expect(payload.error.details.results).toHaveLength(2);
-        expect(payload.error.details.batch_summary).toEqual({
-            success_count: 1,
-            failure_count: 1,
+        expect(payload.error.details.batch.results).toHaveLength(2);
+        expect(payload.error.details.batch.summary).toEqual({
+            outcome: 'partial',
+            requested_count: 2,
+            confirmed_success_count: 1,
+            confirmed_failure_count: 1,
+            unresolved_count: 0,
             failed_identifiers: [{ index: 1, field: 'personId', value: '202' }],
         });
         expect(payload).not.toHaveProperty('next_steps');
@@ -1564,15 +1572,188 @@ describe('Modem agent-first commands', () => {
                 ok: z.literal(false),
                 error: z.object({
                     details: z.object({
-                        batch_summary: z.object({ failure_count: z.number() }),
+                        batch: z.object({ summary: z.object({ confirmed_failure_count: z.number() }) }),
                     }),
                 }),
             }),
         );
-        expect(failure.error.details.batch_summary.failure_count).toBe(1);
+        expect(failure.error.details.batch.summary.confirmed_failure_count).toBe(1);
         expect(failure).not.toHaveProperty('next_steps');
 
         expect(io.files.has('/workspace/batch.json')).toBe(false);
+    });
+
+    it('summarizes a fully successful batch with a complete batch_summary in meta', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () =>
+            Response.json({
+                results: [
+                    { personId: '101', success: true, data: { id: '101' } },
+                    { personId: '202', success: true, data: { id: '202' } },
+                ],
+            }),
+        );
+
+        await command.parseAsync([
+            'node',
+            'modem',
+            'people',
+            'bulk-update',
+            '--input',
+            '{"people":[{"personId":"101","isVip":true},{"personId":"202","isVip":false}]}',
+            '--format',
+            'json',
+        ]);
+
+        const envelope = parseTestSuccess(
+            io.stdout.join(''),
+            testAgentJsonValueSchema,
+            z.object({
+                operation_id: z.literal('people.bulkUpdate'),
+                batch_summary: z.object({
+                    outcome: z.literal('complete'),
+                    requested_count: z.number(),
+                    confirmed_success_count: z.number(),
+                    confirmed_failure_count: z.number(),
+                    unresolved_count: z.number(),
+                }),
+            }),
+        );
+        expect(envelope.meta.batch_summary).toEqual({
+            outcome: 'complete',
+            requested_count: 2,
+            confirmed_success_count: 2,
+            confirmed_failure_count: 0,
+            unresolved_count: 0,
+        });
+        // A complete batch names no failed rows.
+        expect(envelope.meta.batch_summary).not.toHaveProperty('failed_identifiers');
+    });
+
+    it('proves a result-less merge complete when the documented count covers every requested source', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => Response.json({ mergedCount: 2 }));
+
+        await command.parseAsync([
+            'node',
+            'modem',
+            'companies',
+            'merge',
+            '--input',
+            '{"targetCompanyId":"100","sourceCompanyIds":["101","102"]}',
+            '--format',
+            'json',
+        ]);
+
+        const envelope = parseTestSuccess(
+            io.stdout.join(''),
+            testAgentJsonValueSchema,
+            z.object({
+                operation_id: z.literal('companies.merge'),
+                batch_summary: z.object({
+                    outcome: z.literal('complete'),
+                    requested_count: z.number(),
+                    confirmed_success_count: z.number(),
+                    confirmed_failure_count: z.number(),
+                    unresolved_count: z.number(),
+                }),
+            }),
+        );
+        expect(envelope.meta.batch_summary).toEqual({
+            outcome: 'complete',
+            requested_count: 2,
+            confirmed_success_count: 2,
+            confirmed_failure_count: 0,
+            unresolved_count: 0,
+        });
+    });
+
+    it.each([
+        { name: 'a short count', body: { mergedCount: 1 }, reason: 'count_proof_mismatch', reported: { mergedCount: 1 } },
+        { name: 'a long count', body: { mergedCount: 3 }, reason: 'count_proof_mismatch', reported: { mergedCount: 3 } },
+        { name: 'a missing count', body: { merged: true }, reason: 'count_proof_absent', reported: undefined },
+        { name: 'a non-integer count', body: { mergedCount: 1.5 }, reason: 'count_proof_absent', reported: { mergedCount: 1.5 } },
+    ])('reports a result-less merge with $name as indeterminate', async ({ body, reason, reported }) => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => Response.json(body));
+
+        let error: unknown;
+        try {
+            await command.parseAsync([
+                'node',
+                'modem',
+                'companies',
+                'merge',
+                '--input',
+                '{"targetCompanyId":"100","sourceCompanyIds":["101","102"]}',
+                '--format',
+                'json',
+            ]);
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
+            safeDetails: expect.objectContaining({
+                batch: expect.objectContaining({
+                    summary: expect.objectContaining({
+                        outcome: 'indeterminate',
+                        requested_count: 2,
+                        confirmed_success_count: 0,
+                        confirmed_failure_count: 0,
+                        unresolved_count: 2,
+                    }),
+                    binding_reason: reason,
+                }),
+            }),
+        } satisfies Partial<CliExit>);
+        // The safe server-reported count is preserved without ever being treated as proof of success.
+        const details = z
+            .object({ batch: z.object({ reported: z.record(z.string(), z.unknown()).optional() }) })
+            .parse(requireCliExit(error).safeDetails);
+        expect(details.batch.reported).toEqual(reported);
+        expect(requireCliExit(error).nextStep).toBeUndefined();
+    });
+
+    it('proves a topic bulk update complete only when its documented count covers every requested topic', async () => {
+        const requestedTopicIds = ['3f1a9f4c-9c1e-4f2a-8f77-2b0d5f1c1a01', '3f1a9f4c-9c1e-4f2a-8f77-2b0d5f1c1a02'];
+        const input = JSON.stringify({ topicIds: requestedTopicIds, priority: 'high' });
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => Response.json({ updatedCount: 2, updatedTopicIds: requestedTopicIds }));
+
+        await command.parseAsync(['node', 'modem', 'topics', 'bulk-update', '--input', input, '--format', 'json']);
+
+        const envelope = parseTestSuccess(
+            io.stdout.join(''),
+            testAgentJsonValueSchema,
+            z.object({ batch_summary: z.object({ outcome: z.literal('complete'), confirmed_success_count: z.number() }) }),
+        );
+        expect(envelope.meta.batch_summary.confirmed_success_count).toBe(2);
+
+        const partialIo = createAuthenticatedTestCliIo();
+        const partialCommand = createAgentTestCommand(partialIo, async () =>
+            Response.json({ updatedCount: 1, updatedTopicIds: [requestedTopicIds[0]] }),
+        );
+
+        let error: unknown;
+        try {
+            await partialCommand.parseAsync(['node', 'modem', 'topics', 'bulk-update', '--input', input, '--format', 'json']);
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(error).toMatchObject({
+            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
+            safeDetails: expect.objectContaining({
+                batch: expect.objectContaining({
+                    summary: expect.objectContaining({ outcome: 'indeterminate', requested_count: 2, unresolved_count: 2 }),
+                    binding_reason: 'count_proof_mismatch',
+                    reported: { updatedCount: 1 },
+                }),
+            }),
+        } satisfies Partial<CliExit>);
+        expect(requireCliExit(error).nextStep).toBeUndefined();
     });
 
     it('automatically externalizes a partial-batch failure that exceeds the output budget', async () => {
@@ -1718,16 +1899,22 @@ describe('Modem agent-first commands', () => {
                 z.object({
                     error: z.object({
                         details: z.object({
-                            mergedCount: z.number(),
-                            results: z.array(testAgentJsonValueSchema),
-                            batch_summary: z.object({ failed_identifiers: z.array(testAgentJsonValueSchema) }),
+                            batch: z.object({
+                                results: z.array(testAgentJsonValueSchema),
+                                summary: z.object({
+                                    outcome: z.literal('partial'),
+                                    failed_identifiers: z.array(testAgentJsonValueSchema),
+                                }),
+                                reported: z.object({ mergedCount: z.number() }),
+                            }),
                         }),
                     }),
                 }),
             );
-            expect(payload.error.details.mergedCount).toBe(1);
-            expect(payload.error.details.results).toEqual(results);
-            expect(payload.error.details.batch_summary.failed_identifiers).toEqual(expectedIdentifiers);
+            expect(payload.error.details.batch.results).toEqual(results);
+            expect(payload.error.details.batch.summary.failed_identifiers).toEqual(expectedIdentifiers);
+            // Safe server-reported aggregate counts are preserved under batch.reported.
+            expect(payload.error.details.batch.reported.mergedCount).toBe(1);
 
             expect(payload).not.toHaveProperty('next_steps');
         },
@@ -2324,9 +2511,11 @@ describe('Modem agent-first commands', () => {
             idempotencyKey: 'batch-binding-key',
             safeDetails: expect.objectContaining({
                 request_outcome: 'applied',
-                batch_item_outcome: 'indeterminate',
-                binding_reason: reason,
                 idempotency_key: 'batch-binding-key',
+                batch: expect.objectContaining({
+                    summary: expect.objectContaining({ outcome: 'indeterminate' }),
+                    binding_reason: reason,
+                }),
             }),
         } satisfies Partial<CliExit>);
         const cliError = requireCliExit(error);
@@ -2367,8 +2556,17 @@ describe('Modem agent-first commands', () => {
             code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
             safeDetails: expect.objectContaining({
                 request_outcome: 'applied',
-                batch_item_outcome: 'indeterminate',
-                binding_reason: 'merge_result_identifier_mismatch',
+                batch: expect.objectContaining({
+                    // Merge sources are counted even when the result envelope cannot be bound.
+                    summary: expect.objectContaining({
+                        outcome: 'indeterminate',
+                        requested_count: 2,
+                        unresolved_count: 2,
+                        confirmed_success_count: 0,
+                        confirmed_failure_count: 0,
+                    }),
+                    binding_reason: 'merge_result_identifier_mismatch',
+                }),
             }),
         } satisfies Partial<CliExit>);
         expect(requireCliExit(error).nextStep).toBeUndefined();

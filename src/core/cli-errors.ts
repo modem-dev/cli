@@ -142,6 +142,7 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
     let localState: z.infer<typeof appliedLocalStateDetailsSchema> | undefined;
     let mutationState: z.infer<typeof mutationOutcomeDetailsSchema> | undefined;
     let artifact: unknown;
+    let batch: unknown;
     let bodyOmitted = false;
     let current: unknown = original;
     for (let depth = 0; depth < 8 && current instanceof CliExit; depth += 1) {
@@ -159,6 +160,7 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
         if (details.success) {
             bodyOmitted ||= details.data.body_omitted === true;
             if (artifact === undefined && Object.hasOwn(details.data, 'artifact')) artifact = details.data.artifact;
+            if (batch === undefined && Object.hasOwn(details.data, 'batch')) batch = details.data.batch;
         }
         current = current.cause;
     }
@@ -166,6 +168,7 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
         localState === undefined &&
         mutationState === undefined &&
         artifact === undefined &&
+        batch === undefined &&
         nextStep === undefined &&
         idempotencyKey === undefined
     ) {
@@ -176,6 +179,7 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
     if (localState !== undefined) Object.assign(safeDetails, localState);
     if (mutationState !== undefined) Object.assign(safeDetails, mutationState);
     if (artifact !== undefined) safeDetails.artifact = artifact;
+    if (batch !== undefined) safeDetails.batch = batch;
     if (bodyOmitted) safeDetails.body_omitted = true;
 
     return new CliExit(replacement.message, replacement.exitCode, {
@@ -253,6 +257,4 @@ const mutationOutcomeDetailsSchema = z.object({
     request_outcome: z.enum(['applied', 'unknown']),
     request_status: z.number().optional(),
     idempotency_key: z.string().optional(),
-    batch_item_outcome: z.literal('indeterminate').optional(),
-    binding_reason: z.string().optional(),
 });

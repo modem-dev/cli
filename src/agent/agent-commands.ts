@@ -38,11 +38,15 @@ import { registerAgentCommandDescription, registerAgentCommandDiscovery } from '
 import {
     createBatchMutationSummary,
     createHistoryTruncationAnnotation,
+    createIndeterminateBatchSummary,
     getBatchMutationResultRequirement,
+    hasCountOnlyBatchProof,
     prepareAgentResponseItems,
     prepareAgentResponseObject,
+    proveCountOnlyBatchOutcome,
     supportsDashboardUrl,
     validateBatchMutationResultBinding,
+    type BatchMutationSummary,
 } from './agent-response.ts';
 import { assertAgentCommandInput, assertAgentCommandPathParameter } from './command-input-validation.ts';
 import { findAgentCommandDefinition, loadAgentCommandDefinitions, type AgentCommandDefinition } from './openapi-command-catalog.ts';
@@ -65,6 +69,8 @@ const batchResultEnvelopeSchema = z
         results: z.array(z.object({ success: z.boolean() }).catchall(agentJsonValueSchema)),
     })
     .catchall(agentJsonValueSchema);
+/** A finite number, the only batch-response aggregate safe to echo back as a reported count. */
+const safeReportedCountSchema = z.number().finite();
 
 interface TopicArchiveOptions extends AgentCommandOptions {
     readonly reason?: string;
@@ -87,11 +93,12 @@ interface AgentRequestPlan {
     readonly body?: string;
 }
 
-interface IndeterminateBatchResponseDetails {
-    batch_item_outcome: 'indeterminate';
-    binding_reason: string;
-    requested_count?: number;
-    returned_count?: number;
+/** The `error.details.batch` block shared by partial and indeterminate batch failures. */
+interface BatchFailureDetail {
+    readonly summary: BatchMutationSummary;
+    readonly binding_reason?: string;
+    readonly results?: readonly AgentJsonValue[];
+    readonly reported?: AgentJsonObject;
 }
 
 /** One completed request plus the key that makes replaying it safe. */
@@ -691,26 +698,52 @@ async function writeAgentCommandResponse(
 
     const batchResultRequirement = getBatchMutationResultRequirement(definition);
     const responseRecordResult = agentJsonObjectSchema.safeParse(responsePayloadResult.data);
-    const hasBatchResults = responseRecordResult.success && Object.hasOwn(responseRecordResult.data, 'results');
+    const responseRecord = responseRecordResult.success ? responseRecordResult.data : undefined;
+    const hasBatchResults = responseRecord !== undefined && Object.hasOwn(responseRecord, 'results');
     const batchResult = batchResultEnvelopeSchema.safeParse(responsePayloadResult.data);
+    let batchSummary: BatchMutationSummary | undefined;
+    // Every recognized batch mutation must resolve to a proven outcome. Row results are the strongest proof
+    // and are mandatory wherever the contract declares them; otherwise the documented count is the only proof,
+    // and a response that proves nothing is reported indeterminate rather than assumed complete.
     if (
         definition.sideEffect === 'mutation' &&
         (batchResultRequirement === 'required' || (batchResultRequirement === 'optional' && hasBatchResults))
     ) {
-        if (!batchResult.success) throwIndeterminateBatchResponse(definition, 'result_envelope_invalid');
+        if (!batchResult.success) {
+            // A present-but-malformed results envelope is a server contract violation, distinct from an
+            // absent one where the server reported only aggregate counts.
+            const reason = hasBatchResults ? 'result_envelope_invalid' : 'result_envelope_absent';
+            throwIndeterminateBatchResponse(definition, input, reason, undefined, undefined, responseRecord);
+        }
         const binding = validateBatchMutationResultBinding(definition, input, batchResult.data.results);
         if (binding.status === 'indeterminate') {
-            throwIndeterminateBatchResponse(definition, binding.reason, binding.requested_count, binding.returned_count);
+            throwIndeterminateBatchResponse(
+                definition,
+                input,
+                binding.reason,
+                binding.requested_count,
+                binding.returned_count,
+                batchResult.data,
+            );
         }
         const failedIndexes = batchResult.data.results.flatMap((result, index) => (result.success ? [] : [index]));
         if (failedIndexes.length > 0) {
             throwBatchPartialFailure(definition, response, batchResult.data, failedIndexes, input);
         }
+        // Every recognized successful batch carries a complete batch_summary in meta.
+        batchSummary = createBatchMutationSummary(definition, batchResult.data.results, [], input);
+    } else if (definition.sideEffect === 'mutation' && hasCountOnlyBatchProof(definition)) {
+        const proof = proveCountOnlyBatchOutcome(definition, input, responseRecord);
+        if (proof.status === 'indeterminate') {
+            throwIndeterminateBatchResponse(definition, input, proof.reason, proof.requested_count, undefined, responseRecord);
+        }
+        batchSummary = proof.summary;
     }
 
     const historyAnnotation = createHistoryTruncationAnnotation(definition, responsePayloadResult.data);
     const preparedResponse = prepareAgentResponseObject(definition, responsePayloadResult.data, options, dependencies.io);
     const responseMeta: CliSuccessMeta = { operation_id: definition.operationId };
+    if (batchSummary !== undefined) responseMeta.batch_summary = batchSummary;
     if (historyAnnotation !== undefined) responseMeta.history = historyAnnotation;
     await writeBoundedCommandPayload(dependencies.io, {
         payload: preparedResponse,
@@ -731,20 +764,26 @@ function getDecodedAgentResponseBody(response: CliHttpResponse): AgentJsonValue 
 /** Stops subset recovery when returned batch rows cannot be proven to match the original request. */
 function throwIndeterminateBatchResponse(
     definition: AgentCommandDefinition,
+    input: AgentJsonObject | undefined,
     reason: string,
     requestedCount?: number,
     returnedCount?: number,
+    reportedSource?: AgentJsonObject,
 ): never {
-    const safeDetails: IndeterminateBatchResponseDetails = {
-        batch_item_outcome: 'indeterminate',
-        binding_reason: reason,
-    };
-    if (requestedCount !== undefined) safeDetails.requested_count = requestedCount;
-    if (returnedCount !== undefined) safeDetails.returned_count = returnedCount;
+    const summary = createIndeterminateBatchSummary(definition, input, requestedCount, returnedCount);
+    const reported = reportedSource === undefined ? undefined : collectSafeReportedCounts(reportedSource);
+    const batch: BatchFailureDetail =
+        reported === undefined ? { summary, binding_reason: reason } : { summary, binding_reason: reason, reported };
     throw new CliExit(`Batch mutation response cannot be bound to the original request for ${definition.command}`, 1, {
         code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
-        safeDetails,
+        safeDetails: { batch },
     });
+}
+
+/** Copies a batch response's safe top-level numeric aggregates (such as mergedCount) into a reported block. */
+function collectSafeReportedCounts(record: AgentJsonObject): AgentJsonObject | undefined {
+    const counts = Object.entries(record).filter(([key, value]) => key !== 'results' && safeReportedCountSchema.safeParse(value).success);
+    return counts.length === 0 ? undefined : Object.fromEntries(counts);
 }
 
 /** Converts HTTP-200 per-item failures into one standard failure envelope. */
@@ -755,9 +794,12 @@ function throwBatchPartialFailure(
     failedIndexes: readonly number[],
     input: AgentJsonObject | undefined,
 ): never {
-    const { results } = envelope;
-    const batchSummary = createBatchMutationSummary(definition, results, failedIndexes, input);
-    const message = `Batch mutation completed with ${batchSummary.failure_count} failed item${batchSummary.failure_count === 1 ? '' : 's'}`;
+    const summary = createBatchMutationSummary(definition, envelope.results, failedIndexes, input);
+    const failureCount = summary.confirmed_failure_count;
+    const message = `Batch mutation completed with ${failureCount} failed item${failureCount === 1 ? '' : 's'}`;
+    const reported = collectSafeReportedCounts(envelope);
+    const batch: BatchFailureDetail =
+        reported === undefined ? { summary, results: envelope.results } : { summary, results: envelope.results, reported };
     const transportDetails = {
         code: 'CLI_BATCH_PARTIAL_FAILURE',
         status: response.status,
@@ -766,7 +808,7 @@ function throwBatchPartialFailure(
     };
     throw new CliExit(message, 1, {
         ...transportDetails,
-        safeDetails: { ...envelope, batch_summary: batchSummary },
+        safeDetails: { batch },
     });
 }
 
