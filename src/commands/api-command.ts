@@ -1,7 +1,6 @@
 import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
-import packageMetadata from '../../package.json' with { type: 'json' };
 import { registerAgentCommands } from '../agent/agent-commands.ts';
 import { MODEM_PRODUCTION_API_URL, resolveCliCredential } from '../auth/cli-config.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
@@ -25,6 +24,7 @@ import {
     type CliOutputFormat,
 } from '../output/cli-output.ts';
 import { assertCommandOutputWritable, reserveRawCommandOutput, writeBoundedCommandPayload } from '../output/command-output.ts';
+import { MODEM_CLI_VERSION } from '../package-assets.ts';
 import {
     assertRawApiRecoveryRequestBounds,
     createRawApiRecoveryManifest,
@@ -50,8 +50,7 @@ import { registerAuthCommands } from './auth-command.ts';
 import { registerSkillCommand } from './skill-command.ts';
 
 const methodSchema = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
-/** Package version rendered by `modem --version` and structured request plans. */
-export const MODEM_CLI_VERSION = packageMetadata.version;
+export { MODEM_CLI_VERSION };
 /** Version of the machine-readable command and recovery-step contract. */
 export const MODEM_COMMAND_SPEC_VERSION = '2';
 

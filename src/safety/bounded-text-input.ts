@@ -30,7 +30,7 @@ export async function readUtf8FileWithLimit(filePath: string, options?: CliReadT
 }
 
 /** Decodes chunks while enforcing the cumulative source-byte limit before retaining an overflowing chunk. */
-export async function readBoundedUtf8Chunks(chunks: AsyncIterable<Buffer | string>, maximumBytes: number): Promise<string> {
+export async function readBoundedUtf8Chunks(chunks: AsyncIterable<Uint8Array | string>, maximumBytes: number): Promise<string> {
     const decoder = new StringDecoder('utf8');
     let byteCount = 0;
     let contents = '';

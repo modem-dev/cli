@@ -395,7 +395,9 @@ describe('modem bin', () => {
         const symlinkPath = path.join(temporaryDirectory, 'linked.json');
         const originalHome = process.env.HOME;
         await mkdir(credentialDirectory);
-        await writeFile(path.join(credentialDirectory, 'credentials.json'), JSON.stringify({ api_key: 'modem_test_key' }));
+        await writeFile(path.join(credentialDirectory, 'credentials.json'), JSON.stringify({ api_key: 'modem_test_key' }), {
+            mode: 0o600,
+        });
         await writeFile(existingPath, 'keep-me');
         await symlink(existingPath, symlinkPath);
         process.env.HOME = temporaryDirectory;
@@ -451,7 +453,8 @@ describe('modem bin', () => {
 async function runModemBin(arguments_: readonly string[]): Promise<ModemBinResult> {
     const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-bin-home-'));
     try {
-        return await runModemBinWithEnvironment(arguments_, { HOME: isolatedHome });
+        // The bundled catalog pin keeps spawned-binary assertions deterministic and off the network.
+        return await runModemBinWithEnvironment(arguments_, { HOME: isolatedHome, MODEM_CATALOG_SOURCE: 'bundled' });
     } finally {
         await rm(isolatedHome, { recursive: true, force: true });
     }

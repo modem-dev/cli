@@ -28,7 +28,7 @@ function readPackageManifest() {
 function runBuiltRawApiFailure(body: Uint8Array, apiKey = 'modem_process_test_key', contentType = 'application/json') {
     const home = mkdtempSync(path.join(tmpdir(), 'modem-process-test-'));
     mkdirSync(path.join(home, '.modem'));
-    writeFileSync(path.join(home, '.modem', 'credentials.json'), JSON.stringify({ api_key: apiKey }));
+    writeFileSync(path.join(home, '.modem', 'credentials.json'), JSON.stringify({ api_key: apiKey }), { mode: 0o600 });
     const bootstrapScript = `
 globalThis.fetch = async () => new Response(Uint8Array.from(${JSON.stringify([...body])}), {
   status: 500,

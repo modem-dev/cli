@@ -122,21 +122,40 @@ export function assertAgentCommandPathParameter(definition: AgentCommandDefiniti
     });
 }
 
+/**
+ * Compiles every validator a candidate catalog's commands will need, or throws.
+ *
+ * Ajv compiles lazily, so without this an uncompilable schema — an unresolvable `$ref`, a malformed
+ * keyword — would surface only when someone ran the affected command, long after the catalog it came
+ * from was adopted, as an unexpected failure of an otherwise valid invocation. Compiling the whole
+ * catalog up front turns that into a rejection the caller can still act on, which is what lets a bad
+ * remote spec fall back to the bundled one. Validators install only after every schema compiled, so a
+ * rejected catalog never leaves its own validators behind for the catalog that replaces it.
+ */
+export function precompileAgentCommandValidators(definitions: readonly AgentCommandDefinition[]): void {
+    const inputValidators = new Map<string, ValidateFunction>();
+    const pathValidators = new Map<string, ValidateFunction>();
+    for (const definition of definitions) {
+        inputValidators.set(definition.operationId, compileCommandInputValidator(definition));
+        const pathParameter = definition.pathParameters[0];
+        if (pathParameter === undefined) continue;
+        pathValidators.set(
+            createPathValidatorKey(definition.operationId, pathParameter.name),
+            compileCommandPathValidator(definition, pathParameter.schema),
+        );
+    }
+    validatorsByOperation.clear();
+    pathValidatorsByOperation.clear();
+    for (const [operationId, validator] of inputValidators) validatorsByOperation.set(operationId, validator);
+    for (const [cacheKey, validator] of pathValidators) pathValidatorsByOperation.set(cacheKey, validator);
+}
+
 /** Compiles and caches one validator per stable OpenAPI operation id. */
 function getCommandInputValidator(definition: AgentCommandDefinition): ValidateFunction {
     const cached = validatorsByOperation.get(definition.operationId);
     if (cached !== undefined) return cached;
 
-    const schemaResult = agentJsonObjectSchema.safeParse(definition.inputSchema);
-    if (!schemaResult.success) {
-        throw new CliExit(`Bundled input schema is invalid for ${definition.command}`, 1, {
-            code: 'CLI_CATALOG_INVALID',
-        });
-    }
-    const closedSchemaResult = agentJsonObjectSchema.safeParse(closeGeneratedMutationObjectSchemas(schemaResult.data));
-    const validationSchema =
-        definition.sideEffect === 'mutation' && closedSchemaResult.success ? closedSchemaResult.data : schemaResult.data;
-    const validator = ajv.compile(validationSchema);
+    const validator = compileCommandInputValidator(definition);
     validatorsByOperation.set(definition.operationId, validator);
     return validator;
 }
@@ -147,19 +166,51 @@ function getCommandPathValidator(
     parameterName: string,
     schema: AgentCommandDefinition['inputSchema'],
 ): ValidateFunction {
-    const cacheKey = `${definition.operationId}:${parameterName}`;
+    const cacheKey = createPathValidatorKey(definition.operationId, parameterName);
     const cached = pathValidatorsByOperation.get(cacheKey);
     if (cached !== undefined) return cached;
 
-    const schemaResult = agentJsonObjectSchema.safeParse(schema);
+    const validator = compileCommandPathValidator(definition, schema);
+    pathValidatorsByOperation.set(cacheKey, validator);
+    return validator;
+}
+
+function createPathValidatorKey(operationId: string, parameterName: string): string {
+    return `${operationId}:${parameterName}`;
+}
+
+/** Builds the input validator for one command, closing generated mutation objects first. */
+function compileCommandInputValidator(definition: AgentCommandDefinition): ValidateFunction {
+    const schemaResult = agentJsonObjectSchema.safeParse(definition.inputSchema);
     if (!schemaResult.success) {
-        throw new CliExit(`Bundled path schema is invalid for ${definition.command}`, 1, {
+        throw new CliExit(`Command input schema is invalid for ${definition.command}`, 1, {
             code: 'CLI_CATALOG_INVALID',
         });
     }
-    const validator = ajv.compile(schemaResult.data);
-    pathValidatorsByOperation.set(cacheKey, validator);
-    return validator;
+    const closedSchemaResult = agentJsonObjectSchema.safeParse(closeGeneratedMutationObjectSchemas(schemaResult.data));
+    const validationSchema =
+        definition.sideEffect === 'mutation' && closedSchemaResult.success ? closedSchemaResult.data : schemaResult.data;
+    return compileCatalogSchema(validationSchema, `Command input schema cannot be compiled for ${definition.command}`);
+}
+
+/** Builds the positional path validator for one command. */
+function compileCommandPathValidator(definition: AgentCommandDefinition, schema: AgentCommandDefinition['inputSchema']): ValidateFunction {
+    const schemaResult = agentJsonObjectSchema.safeParse(schema);
+    if (!schemaResult.success) {
+        throw new CliExit(`Command path schema is invalid for ${definition.command}`, 1, {
+            code: 'CLI_CATALOG_INVALID',
+        });
+    }
+    return compileCatalogSchema(schemaResult.data, `Command path schema cannot be compiled for ${definition.command}`);
+}
+
+/** Compiles one catalog schema, reporting an Ajv refusal as an invalid catalog rather than an unexpected failure. */
+function compileCatalogSchema(schema: AgentJsonObject, message: string): ValidateFunction {
+    try {
+        return ajv.compile(schema);
+    } catch (cause) {
+        throw new CliExit(message, 1, { code: 'CLI_CATALOG_INVALID', cause });
+    }
 }
 
 /** Converts Ajv's pointer and keyword metadata into a stable field issue. */

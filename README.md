@@ -27,7 +27,7 @@ modem auth login
 
 Login opens `https://app.modem.dev/org/settings/api-keys?create=cli`. Sign in if needed; the existing create-key dialog opens with the name `Modem CLI`, where you choose an expiry, create the key, and copy it once. Return to the terminal and paste the key into the masked prompt. The CLI verifies it with `GET /v1/whoami` before replacing any existing credential. Pass `--no-open` to print that URL instead of opening a browser; it still prompts for the pasted key.
 
-The only credential source is `~/.modem/credentials.json`, containing exactly `{ "api_key": "modem_..." }`. The directory is mode `0700` and the file is mode `0600`; this CLI does not use an OS keychain. An unavailable credential exits `2` with one `CLI_AUTH_REQUIRED` code and an `error.details.reason` (`missing`, `invalid`, `unreadable`, `insecure`, or `rejected` for a server 401); `modem auth login` recovery is offered only for the repairable reasons, and `modem auth logout` refuses to delete through an unsafe ancestor path. (Read-path filesystem checks — refusing a non-regular file, wrong owner, or group/other-readable mode, reported as `insecure` — are planned.)
+The only credential source is `~/.modem/credentials.json`, containing exactly `{ "api_key": "modem_..." }`. The directory is mode `0700` and the file is mode `0600`; this CLI does not use an OS keychain. An unavailable credential exits `2` with one `CLI_AUTH_REQUIRED` code and an `error.details.reason` (`missing`, `invalid`, `unreadable`, `insecure`, `unprotected`, or `rejected` for a server 401); `modem auth login` recovery is offered only for the repairable reasons, and `modem auth logout` refuses to delete through an unsafe ancestor path. The credential read is bounded, which opens it no-follow: a symlinked or non-regular credential path, or one owned by another user, is reported as `insecure` rather than read. A credential you own but that other local users can read is reported as `unprotected`; `modem auth login` repairs it by rewriting at mode `0600`, and `chmod 600 ~/.modem/credentials.json` fixes it without replacing the key.
 
 Interactive login is intentionally unavailable to agents and CI. Automation must securely provision that exact file under `HOME`, then verify it before work begins:
 
@@ -117,10 +117,47 @@ pnpm run release
 
 The package uses concrete registry versions, so either pnpm or npm can publish it without package-manager-specific protocol rewriting.
 
-## Updating the OpenAPI command catalog
+## The OpenAPI command catalog
 
-The committed `openapi/openapi.json` file is the CLI's public source of truth. To refresh it, obtain a reviewed public
-OpenAPI export from the API maintainers, preserve its generated formatting, and inspect every description for private
+Generated commands, their input schemas, and discovery output all come from one OpenAPI artifact resolved at startup.
+The CLI is remote-first: it fetches the live public spec from `https://api.modem.dev/v1/openapi.json` (unauthenticated)
+and derives the catalog from it, so newly shipped resources and parameters are usable without a CLI release.
+
+Resolution is cached on disk under the Modem cache root (`~/.cache/modem/catalog/openapi.json` plus
+`openapi.meta.json`). A cache entry younger than five minutes serves without touching the network, a stale entry is
+revalidated with an `If-None-Match` conditional request, and a fetch failure is remembered for 60 seconds so repeated
+runs stay fast while offline. A remote spec is adopted only after it passes the same parsing, schema, catalog
+invariant, and command-registration checks the bundled spec does; a newly fetched spec must also have every input and
+path schema compile before it is adopted, so an uncompilable schema is a rejected spec rather than a failure of
+whichever command is run first. Its body is read under a hard 8 MiB budget enforced as the response streams, and
+control and format characters are stripped from spec prose before it is printed as command help. Any failure — offline, timeout, non-200, an oversized body, or an invalid spec —
+silently keeps the previous catalog, so freshness degrades but commands never break.
+
+Across failures a cached spec keeps serving only inside the endpoint's `stale-while-revalidate` window (24 hours);
+past that the bundled spec is used instead, so a long outage cannot pin the CLI to an indefinitely old catalog. The
+cache itself is treated as security-relevant, because every command is derived from it: the catalog directory is
+created mode 0700 and its files mode 0600, writes stage through an unpredictable temporary name and an atomic rename,
+symlinked cache paths are refused, every directory from the cache home down to the catalog directory must be owned by
+this user and not writable by anyone else, and the cache is used only under an explicit per-user cache home
+(`XDG_CACHE_HOME` or `HOME`) rather than a predictable shared temporary directory. Cache metadata records the
+artifact's SHA-256, so a torn or interleaved write can never pair one response's bytes with another's entity tag.
+
+Discovery output reports which artifact a run used: `modem commands list` and `modem describe <resource> <action>`
+carry `catalog_source` in envelope metadata, either `remote_openapi` or `bundled_openapi`.
+
+```bash
+modem commands list --jq '.meta'                  # { "schema_version": ..., "catalog_source": "remote_openapi" }
+MODEM_CATALOG_SOURCE=bundled modem commands list  # pins the bundled catalog, skips the network entirely
+```
+
+`MODEM_CATALOG_SOURCE=bundled` is the kill switch for air-gapped runs and deterministic tests; the test suite and
+`pnpm run verify:pack` set it so spawned binaries never depend on the live API.
+
+### Updating the bundled fallback
+
+The committed `openapi/openapi.json` file remains the offline and failure fallback, and is still the CLI's public
+source of truth for what ships in a release, so keep it current. To refresh it, obtain a reviewed public OpenAPI
+export from the API maintainers, preserve its generated formatting, and inspect every description for private
 implementation or rollout details before committing it:
 
 ```bash

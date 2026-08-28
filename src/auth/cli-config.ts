@@ -34,7 +34,7 @@ export class RedactedCredential {
 }
 
 /** Reasons whose state `modem auth login` can safely repair, so an executable recovery command is offered. */
-const REPAIRABLE_CREDENTIAL_REASONS = new Set<CredentialFailureReason>(['missing', 'invalid']);
+const REPAIRABLE_CREDENTIAL_REASONS = new Set<CredentialFailureReason>(['missing', 'invalid', 'unprotected']);
 
 /** Human-safe message for each unavailable-credential reason; none reveals credential material. */
 const CREDENTIAL_FAILURE_MESSAGES = {
@@ -42,6 +42,7 @@ const CREDENTIAL_FAILURE_MESSAGES = {
     invalid: 'Stored Modem credential is invalid; run `modem auth login`',
     unreadable: 'Stored Modem credential could not be read',
     insecure: 'Stored Modem credential path is unsafe to read',
+    unprotected: 'Stored Modem credential is readable by other users; run `modem auth login` to rewrite it at mode 0600, or chmod 600 it',
 } satisfies Record<CredentialFailureReason, string>;
 
 /** Resolves the sole file credential without consulting environment overrides, flags, or standard input. */

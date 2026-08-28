@@ -28,9 +28,25 @@ pnpm install --frozen-lockfile
 # environment does not set CODEX_AUTH_JSON. The sed strips a stray
 # "CODEX_AUTH_JSON=" prefix if the secret was double-wrapped (no-op otherwise).
 if [ -n "${CODEX_AUTH_JSON:-}" ]; then
-    mkdir -p "$HOME/.codex" && chmod 700 "$HOME/.codex"
-    # umask 077 in a subshell so the redirect creates auth.json owner-only from
-    # the start. Writing then chmod'ing would leave a brief window where the
-    # credential is group/other readable under a permissive session umask.
-    ( umask 077; printf '%s' "$CODEX_AUTH_JSON" | sed '1s/^CODEX_AUTH_JSON=//' > "$HOME/.codex/auth.json" )
+    codex_home="$HOME/.codex"
+    codex_auth="$codex_home/auth.json"
+    # A pre-planted symlink at either the directory or the file would redirect the
+    # credential outside the owner-only path, so refuse rather than follow it.
+    # Checked again after mkdir: the link could be planted in between.
+    reject_codex_links() {
+        if [ -L "$codex_home" ] || [ -L "$codex_auth" ]; then
+            echo "session-start: refusing to write Codex credentials through a symlinked path" >&2
+            exit 1
+        fi
+    }
+    reject_codex_links
+    mkdir -p "$codex_home" && chmod 700 "$codex_home"
+    reject_codex_links
+    # mktemp creates an owner-only file with an unpredictable name, so the credential is
+    # never group/other readable under a permissive session umask and no reader ever sees
+    # a half-written auth.json: it appears whole through the atomic rename.
+    codex_tmp="$(mktemp "$codex_home/auth.json.XXXXXXXXXXXX")"
+    printf '%s' "$CODEX_AUTH_JSON" | sed '1s/^CODEX_AUTH_JSON=//' > "$codex_tmp"
+    chmod 600 "$codex_tmp"
+    mv -f "$codex_tmp" "$codex_auth"
 fi

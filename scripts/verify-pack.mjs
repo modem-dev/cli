@@ -84,7 +84,7 @@ try {
             return execFileSync(path.join(consumerDirectory, 'node_modules', '.bin', 'modem'), arguments_, {
                 cwd: consumerDirectory,
                 encoding: 'utf8',
-                env: { ...process.env, HOME: workspace },
+                env: { ...process.env, HOME: workspace, MODEM_CATALOG_SOURCE: 'bundled' },
                 timeout: 60_000,
             });
         } catch (error) {

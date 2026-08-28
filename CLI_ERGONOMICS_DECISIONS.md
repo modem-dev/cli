@@ -174,7 +174,7 @@ The minimal P0 `describe` payload contains only `command`, `summary`, `input_sch
 ### 11. Credentials
 
 - Use one public `CLI_AUTH_REQUIRED` error code for every unavailable authentication state.
-- `error.details.reason` is one of `missing`, `invalid`, `unreadable`, `insecure`, or `rejected`.
+- `error.details.reason` is one of `missing`, `invalid`, `unreadable`, `insecure`, `unprotected`, or `rejected`.
 - Never read a credential through a non-regular file, symlink leaf, symlink/junction ancestor, wrong POSIX owner, or group/other-readable mode. Accept secure owner-only read modes such as `0400` and `0600`.
 - Include `modem auth login` as deterministic failure recovery only when login can safely repair the state. Unsafe or unreadable paths identify the reason safely but omit executable recovery.
 - A normal-command server 401 maps to `CLI_AUTH_REQUIRED` with `reason: "rejected"`. Raw `modem api` preserves its byte-faithful HTTP response behavior.

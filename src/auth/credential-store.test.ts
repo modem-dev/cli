@@ -73,6 +73,56 @@ describe('credential store', () => {
         await expect(access(path.join(unrelatedDirectory, 'credentials.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
+    it.runIf(process.platform !== 'win32')('refuses a symlinked credential file instead of reading through it', async () => {
+        const temporaryRoot = await mkdtemp(path.join(tmpdir(), 'modem-credential-read-link-'));
+        onTestFinished(async () => rm(temporaryRoot, { recursive: true, force: true }));
+        const temporaryHome = path.join(temporaryRoot, 'home');
+        await mkdir(path.join(temporaryHome, '.modem'), { recursive: true, mode: 0o700 });
+        const plantedCredential = path.join(temporaryRoot, 'planted.json');
+        await writeFile(plantedCredential, JSON.stringify({ api_key: 'modem_planted_key' }), { mode: 0o600 });
+        await symlink(plantedCredential, path.join(temporaryHome, '.modem', 'credentials.json'));
+        const processIo = createProcessCliIo(() => undefined);
+        const io = { ...processIo, env: { HOME: temporaryHome }, cwd: () => temporaryHome };
+
+        // Following the link would send a key from a file the CLI was pointed at, not one it stored.
+        expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'insecure' });
+    });
+
+    it.runIf(process.platform !== 'win32')('refuses a credential other local users can read', async () => {
+        const temporaryHome = await mkdtemp(path.join(tmpdir(), 'modem-credential-mode-'));
+        onTestFinished(async () => rm(temporaryHome, { recursive: true, force: true }));
+        const credentialDirectory = path.join(temporaryHome, '.modem');
+        await mkdir(credentialDirectory, { mode: 0o700 });
+        const credentialPath = path.join(credentialDirectory, 'credentials.json');
+        await writeFile(credentialPath, JSON.stringify({ api_key: TEST_CLI_API_KEY }), { mode: 0o644 });
+        // The owner and permission checks only run against the real process environment, so this test
+        // points the real HOME at the scratch tree rather than overriding `env` on a copied IO object.
+        const previousHome = process.env.HOME;
+        process.env.HOME = temporaryHome;
+        onTestFinished(() => {
+            if (previousHome === undefined) delete process.env.HOME;
+            else process.env.HOME = previousHome;
+        });
+        const io = createProcessCliIo(() => undefined);
+
+        expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'unprotected' });
+
+        // Login repairs it in place, so the reason is one the CLI offers executable recovery for.
+        await writeStoredCredential(io, TEST_CLI_API_KEY);
+        expect((await stat(credentialPath)).mode & 0o777).toBe(0o600);
+        expect(await readStoredCredential(io)).toEqual({ status: 'ok', credential: { api_key: TEST_CLI_API_KEY } });
+    });
+
+    it('classifies a symlinked credential path as insecure rather than reading it', async () => {
+        const io = createTestCliIo({
+            env: { HOME: TEST_CLI_HOME },
+            files: { '/elsewhere/planted.json': JSON.stringify({ api_key: 'modem_planted_key' }) },
+        });
+        io.links.set(TEST_CLI_CREDENTIAL_PATH, '/elsewhere/planted.json');
+
+        expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'insecure' });
+    });
+
     it.runIf(process.platform !== 'win32')('refuses to delete through a real symlinked credential directory', async () => {
         const temporaryRoot = await mkdtemp(path.join(tmpdir(), 'modem-credential-unlink-'));
         onTestFinished(async () => rm(temporaryRoot, { recursive: true, force: true }));

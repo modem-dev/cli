@@ -7,6 +7,7 @@ import { agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from 
 import { supportsDashboardUrl } from './agent-response.ts';
 import {
     findAgentCommandDefinition,
+    getAgentCatalogProvenance,
     getAgentCatalogSchemaVersion,
     loadAgentCommandDefinitions,
     type AgentCommandDefinition,
@@ -59,7 +60,7 @@ export function registerAgentCommandDiscovery(program: Command, dependencies: Cl
     ).action(async (resource: string | undefined, options: DiscoveryCommandOptions) => {
         await writeBoundedCommandPayload(dependencies.io, {
             payload: resource === undefined ? listResourceIndex() : listResourceActions(resource),
-            meta: { schema_version: getAgentCatalogSchemaVersion() },
+            meta: { schema_version: getAgentCatalogSchemaVersion(), catalog_source: getAgentCatalogProvenance().source },
             jq: options.jq,
         });
     });
@@ -95,6 +96,7 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
             meta: {
                 operation_id: definition.operationId,
                 schema_version: getAgentCatalogSchemaVersion(),
+                catalog_source: getAgentCatalogProvenance().source,
             },
             jq: options.jq,
         });

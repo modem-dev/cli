@@ -6,6 +6,20 @@ import { BUNDLED_OPENAPI_PATH } from '../package-assets.ts';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 const MAX_COMMAND_HELP_SUMMARY_LENGTH = 100;
+/** Root command names the CLI registers itself, which a catalog resource can never also claim. */
+const RESERVED_ROOT_COMMAND_NAMES: ReadonlySet<string> = new Set(['api', 'auth', 'commands', 'describe', 'help', 'skill']);
+/** Hand-written sub-commands registered after a resource's generated actions, keyed by resource. */
+const RESERVED_RESOURCE_ACTION_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+    ['topics', new Set(['archive', 'unarchive', 'url'])],
+]);
+/** Command tokens Commander registers unambiguously: lowercase kebab-case words, no option or argument syntax. */
+const COMMAND_TOKEN_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+/** Path parameter names safe to interpolate into a Commander `<argument>` declaration. */
+const PATH_PARAMETER_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/u;
+/** Command registration binds one positional argument, so an operation with more has no CLI shape. */
+const MAX_COMMAND_PATH_PARAMETERS = 1;
+/** Control and format characters removed from spec prose before it is printed as command help. */
+const CATALOG_DISPLAY_CONTROL_PATTERN = /[\p{Cc}\p{Cf}]/gu;
 const httpMethodSchema = z.enum(HTTP_METHODS);
 const unknownRecordSchema = z.record(z.string(), z.unknown());
 const openApiDocumentSchema = z.object({
@@ -80,13 +94,36 @@ export interface AgentCommandDefinition {
     readonly examples: readonly AgentCommandExample[];
 }
 
-/** Provenance for the derived OpenAPI artifact shipped with this CLI installation. */
-export interface AgentCatalogProvenance {
-    readonly source: 'bundled_openapi';
-    readonly artifact: 'openapi/openapi.json';
+/** Fields shared by every catalog provenance source. */
+interface AgentCatalogProvenanceBase {
     readonly openapi_version: string;
     readonly api_title: string;
     readonly api_version: string;
+    readonly sha256: string;
+}
+
+/** Provenance for the derived OpenAPI artifact backing this process's command catalog. */
+export type AgentCatalogProvenance =
+    | (AgentCatalogProvenanceBase & {
+          readonly source: 'bundled_openapi';
+          readonly artifact: 'openapi/openapi.json';
+      })
+    | (AgentCatalogProvenanceBase & {
+          readonly source: 'remote_openapi';
+          /** The exact public spec URL the artifact was fetched from. */
+          readonly artifact: string;
+          /** RFC 9110 entity tag returned with the artifact, when the endpoint sent one. */
+          readonly etag?: string;
+          /** When the artifact was fetched or last revalidated, as an ISO timestamp. */
+          readonly fetched_at: string;
+      });
+
+/** One catalog derived from a spec artifact, before a provenance source is attached. */
+export interface DerivedAgentCatalog {
+    readonly definitions: readonly AgentCommandDefinition[];
+    readonly openapiVersion: string;
+    readonly apiTitle: string;
+    readonly apiVersion: string;
     readonly sha256: string;
 }
 
@@ -209,20 +246,48 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
     if (cachedAgentCommandDefinitions !== undefined) return cachedAgentCommandDefinitions;
 
     let artifactText: string;
-    let parsedJson: unknown;
     try {
         artifactText = readFileSync(BUNDLED_OPENAPI_PATH, 'utf8');
-        parsedJson = JSON.parse(artifactText);
     } catch (cause) {
         throw new CliExit('Bundled OpenAPI command catalog could not be read', 1, {
             code: 'CLI_CATALOG_UNAVAILABLE',
             cause,
         });
     }
+    const derived = deriveAgentCatalog(artifactText, 'Bundled');
+    adoptAgentCatalog(derived.definitions, {
+        source: 'bundled_openapi',
+        artifact: 'openapi/openapi.json',
+        openapi_version: derived.openapiVersion,
+        api_title: derived.apiTitle,
+        api_version: derived.apiVersion,
+        sha256: derived.sha256,
+    });
+    return derived.definitions;
+}
+
+/**
+ * Parses and validates one OpenAPI artifact and derives the full command catalog from it.
+ *
+ * Both catalog sources share this path, so a remote spec passes exactly the checks the bundled one
+ * does: the document schema, per-operation schemas, the load-time catalog invariants, and the
+ * registration invariants command construction depends on. Deriving is therefore a complete accept
+ * or reject decision — a spec that survives it cannot fail later while building the command tree.
+ */
+export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Bundled' | 'Remote'): DerivedAgentCatalog {
+    let parsedJson: unknown;
+    try {
+        parsedJson = JSON.parse(artifactText);
+    } catch (cause) {
+        throw new CliExit(`${artifactLabel} OpenAPI command catalog is invalid`, 1, {
+            code: 'CLI_CATALOG_INVALID',
+            cause,
+        });
+    }
 
     const documentResult = openApiDocumentSchema.safeParse(parsedJson);
     if (!documentResult.success) {
-        throw new CliExit('Bundled OpenAPI command catalog is invalid', 1, {
+        throw new CliExit(`${artifactLabel} OpenAPI command catalog is invalid`, 1, {
             code: 'CLI_CATALOG_INVALID',
             fieldIssues: documentResult.error.issues.map((issue) => ({
                 path: issue.path.join('.'),
@@ -232,14 +297,6 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
         });
     }
 
-    cachedAgentCatalogProvenance = {
-        source: 'bundled_openapi',
-        artifact: 'openapi/openapi.json',
-        openapi_version: documentResult.data.openapi,
-        api_title: documentResult.data.info.title,
-        api_version: documentResult.data.info.version,
-        sha256: createHash('sha256').update(artifactText).digest('hex'),
-    };
     const definitions: AgentCommandDefinition[] = [];
     for (const [pathname, pathItem] of Object.entries(documentResult.data.paths)) {
         for (const [rawMethod, rawOperation] of Object.entries(pathItem)) {
@@ -247,7 +304,7 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
             if (!methodResult.success) continue;
             const operationResult = openApiOperationSchema.safeParse(rawOperation);
             if (!operationResult.success) {
-                throw new CliExit(`Bundled OpenAPI operation is invalid: ${rawMethod.toUpperCase()} ${pathname}`, 1, {
+                throw new CliExit(`${artifactLabel} OpenAPI operation is invalid: ${rawMethod.toUpperCase()} ${pathname}`, 1, {
                     code: 'CLI_CATALOG_INVALID',
                 });
             }
@@ -256,16 +313,39 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
     }
     assertAgentInputConstraintsCovered(definitions);
     assertAgentResourceGroupingConsistent(definitions);
+    assertAgentCommandRegistrationSafe(definitions);
 
-    cachedAgentCommandDefinitions = definitions;
-    return definitions;
+    return {
+        definitions,
+        openapiVersion: documentResult.data.openapi,
+        apiTitle: documentResult.data.info.title,
+        apiVersion: documentResult.data.info.version,
+        sha256: createHash('sha256').update(artifactText).digest('hex'),
+    };
 }
 
-/** Returns compact provenance for the exact bundled spec used to derive command discovery. */
+/**
+ * Installs one derived catalog as this process's active catalog.
+ *
+ * The remote catalog resolver calls this before any command is registered; afterwards every sync
+ * accessor serves the installed catalog, so one invocation never mixes two catalog versions.
+ */
+export function adoptAgentCatalog(definitions: readonly AgentCommandDefinition[], provenance: AgentCatalogProvenance): void {
+    cachedAgentCommandDefinitions = definitions;
+    cachedAgentCatalogProvenance = provenance;
+}
+
+/** Clears the process-level catalog memo so tests can exercise both catalog sources. */
+export function resetAgentCatalogForTesting(): void {
+    cachedAgentCommandDefinitions = undefined;
+    cachedAgentCatalogProvenance = undefined;
+}
+
+/** Returns compact provenance for the exact spec artifact this process derived commands from. */
 export function getAgentCatalogProvenance(): AgentCatalogProvenance {
     loadAgentCommandDefinitions();
     if (cachedAgentCatalogProvenance === undefined) {
-        throw new CliExit('Bundled OpenAPI command catalog provenance is unavailable', 1, {
+        throw new CliExit('OpenAPI command catalog provenance is unavailable', 1, {
             code: 'CLI_CATALOG_UNAVAILABLE',
         });
     }
@@ -275,7 +355,7 @@ export function getAgentCatalogProvenance(): AgentCatalogProvenance {
 /**
  * Returns the single public schema version discovery output carries in envelope metadata.
  *
- * This is the canonical API version from the bundled spec's `info.version`. The exact artifact
+ * This is the canonical API version from the active spec's `info.version`. The exact artifact
  * SHA-256 stays an internal build-verification detail (see `getAgentCatalogProvenance`) and is
  * deliberately kept out of normal discovery output.
  */
@@ -298,7 +378,7 @@ function createAgentCommandDefinition(
     const commandArgv = overlay?.argv ?? deriveCommandArgv(operation.operationId, pathname);
     const resource = commandArgv[0];
     if (resource === undefined) {
-        throw new CliExit(`Bundled OpenAPI operation has no CLI resource: ${operation.operationId}`, 1, {
+        throw new CliExit(`OpenAPI operation has no CLI resource: ${operation.operationId}`, 1, {
             code: 'CLI_CATALOG_INVALID',
         });
     }
@@ -319,7 +399,8 @@ function createAgentCommandDefinition(
     const outputSchema = operation.responses['200']?.content?.['application/json']?.schema ?? null;
     const outputSchemaResult = unknownRecordSchema.safeParse(outputSchema);
     const sideEffect = method === 'GET' ? 'none' : 'mutation';
-    const description = operation.description || operation.summary || operation.operationId;
+    const summary = sanitizeCatalogDisplayText(operation.summary);
+    const description = sanitizeCatalogDisplayText(operation.description) || summary || operation.operationId;
 
     const definition = {
         resource,
@@ -328,7 +409,7 @@ function createAgentCommandDefinition(
         argv: ['modem', ...commandArgv, ...pathParameters.map(({ name }) => `<${name}>`), ...(inputRequired ? ['--input', '<json>'] : [])],
         operationId: operation.operationId,
         description,
-        helpSummary: deriveAgentCommandHelpSummary(operation.summary, description),
+        helpSummary: deriveAgentCommandHelpSummary(summary, description),
         method,
         path: pathname,
         pathParameters,
@@ -344,6 +425,19 @@ function createAgentCommandDefinition(
     if (definition.action !== undefined) return definition;
     const { action: _omittedAction, ...definitionWithoutAction } = definition;
     return definitionWithoutAction;
+}
+
+/**
+ * Strips characters that would let spec prose control the terminal it is printed in.
+ *
+ * Descriptions and summaries are the only remote strings the CLI prints verbatim, in Commander help.
+ * Control characters there mean ANSI escape sequences — cursor moves, colour, screen clears — and
+ * format characters mean invisible or direction-reversing text, both of which let a compromised spec
+ * forge what help appears to say. Newlines and tabs are the legitimate layout the markdown needs.
+ */
+function sanitizeCatalogDisplayText(value: string | undefined): string | undefined {
+    if (value === undefined) return undefined;
+    return value.replaceAll(CATALOG_DISPLAY_CONTROL_PATTERN, (character) => (character === '\n' || character === '\t' ? character : ''));
 }
 
 /**
@@ -447,6 +541,58 @@ function assertAgentResourceGroupingConsistent(definitions: readonly AgentComman
             });
         }
     }
+}
+
+/**
+ * Fails catalog construction on anything the CLI command tree cannot register.
+ *
+ * `registerAgentCommands` feeds these definitions straight to Commander, which throws on a duplicate
+ * command name, and the CLI adds its own root commands and per-resource sugar around them. Checking the
+ * invariants here — while the previous catalog is still the active one — means a remote spec that would
+ * break startup is rejected like any other invalid spec and the bundled catalog stays in use, instead of
+ * being adopted and then taking the whole CLI down when commands are built.
+ */
+function assertAgentCommandRegistrationSafe(definitions: readonly AgentCommandDefinition[]): void {
+    const seenCommands = new Set<string>();
+    for (const definition of definitions) {
+        assertAgentCommandToken(definition.resource, definition.operationId);
+        if (definition.action !== undefined) assertAgentCommandToken(definition.action, definition.operationId);
+        if (RESERVED_ROOT_COMMAND_NAMES.has(definition.resource)) {
+            throw new CliExit(`CLI resource collides with a built-in command: ${definition.resource}`, 1, {
+                code: 'CLI_CATALOG_INVALID',
+            });
+        }
+        if (definition.action !== undefined && RESERVED_RESOURCE_ACTION_NAMES.get(definition.resource)?.has(definition.action) === true) {
+            throw new CliExit(`CLI action collides with a built-in ${definition.resource} command: ${definition.action}`, 1, {
+                code: 'CLI_CATALOG_INVALID',
+            });
+        }
+        if (seenCommands.has(definition.command)) {
+            throw new CliExit(`CLI command name is claimed by more than one operation: ${definition.command}`, 1, {
+                code: 'CLI_CATALOG_INVALID',
+            });
+        }
+        seenCommands.add(definition.command);
+        if (definition.pathParameters.length > MAX_COMMAND_PATH_PARAMETERS) {
+            throw new CliExit(`CLI command has unsupported multiple path parameters: ${definition.command}`, 1, {
+                code: 'CLI_CATALOG_INVALID',
+            });
+        }
+        for (const pathParameter of definition.pathParameters) {
+            if (PATH_PARAMETER_NAME_PATTERN.test(pathParameter.name)) continue;
+            throw new CliExit(`CLI path parameter name is unusable as an argument: ${definition.command} ${pathParameter.name}`, 1, {
+                code: 'CLI_CATALOG_INVALID',
+            });
+        }
+    }
+}
+
+/** Rejects a derived command token that Commander would read as an option, argument list, or empty name. */
+function assertAgentCommandToken(token: string, operationId: string): void {
+    if (COMMAND_TOKEN_PATTERN.test(token)) return;
+    throw new CliExit(`CLI command token is not a safe command name: ${operationId} -> ${token}`, 1, {
+        code: 'CLI_CATALOG_INVALID',
+    });
 }
 
 /** Detects the uniform public list envelope and page controls without a manual endpoint list. */

@@ -1,4 +1,5 @@
 import { CommanderError, type Command } from 'commander';
+import { primeAgentCommandCatalog } from './agent/remote-catalog.ts';
 import { createModemCliCommand } from './commands/api-command.ts';
 import { CliExit } from './core/cli-errors.ts';
 import { createProcessCliIo, detectCliOutputFormatArgv } from './output/cli-output.ts';
@@ -14,6 +15,8 @@ let usageHelpArgv = ['modem', '--help'];
 
 try {
     const arguments_ = process.argv.slice(2);
+    // Generated commands register from the active catalog, so the remote spec resolves first.
+    await primeAgentCommandCatalog({ io, fetchImplementation: fetch });
     const program = createModemCliCommand({ io, fetchImplementation: fetch, usageErrorFormat: requestedFormat });
     const canonicalHelpArgv = createCanonicalHelpArgv(program, arguments_);
     if (canonicalHelpArgv !== undefined) {
