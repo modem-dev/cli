@@ -1,0 +1,124 @@
+# Release flow
+
+This document describes how a release of `@modem-dev/cli` gets from a merged
+commit on `main` to a published package on the npm registry.
+
+## When a release is needed
+
+The CLI is remote-first for its command catalog. It fetches the live OpenAPI
+spec from `https://api.modem.dev/v1/openapi.json` at startup and derives the
+generated commands from it. New API resources and parameters therefore reach
+users without a CLI release. A release is needed only when the CLI's own
+behavior changes: the envelope protocol, auth, caching, error codes, the
+bundled agent skill, or the build itself.
+
+## What a release contains
+
+- **One version.** The version lives in one place: the `version` field of
+  [package.json](package.json). The packed executable must report the same
+  value from `modem --version`; `verify:pack` checks this.
+- **One executable.** `prepack` runs
+  [scripts/build-package.mjs](scripts/build-package.mjs), which bundles
+  `src/index.ts` with esbuild into `dist/modem.js` — ESM, Node 24 target,
+  dependencies external, shebang added, mode `0755`. Every pack rebuilds it;
+  a stale `dist` cannot be published.
+- **Two shipped directories.** The `files` list in `package.json` ships `dist`
+  and `skills`. The tarball carries no OpenAPI spec; the catalog is resolved
+  at runtime.
+- **Concrete registry versions.** Dependencies use exact registry specifiers,
+  never `workspace:` or `catalog:` protocols, so either pnpm or npm can
+  publish the package without package-manager-specific rewriting.
+  `verify:pack` rejects a manifest that breaks this.
+
+## The steps
+
+### 1. Prepare the release PR
+
+Open a PR against `main` that bumps `version` in `package.json`. Follow the
+existing convention for the commit message: `chore(release): prepare stable
+<version>` (see the 0.1.0 release, PR #12). Update anything else the version
+touches, such as README examples that show version output.
+
+### 2. Let CI verify it
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every push and
+pull request:
+
+1. `pnpm install --frozen-lockfile`
+2. `pnpm typecheck`
+3. `pnpm test`
+4. `node scripts/verify-pack.mjs`
+
+There is no publish workflow. CI proves the package is releasable; it never
+publishes. Merge only when CI is green.
+
+### 3. Publish from a clean local checkout
+
+Publishing is manual and runs from the machine of whoever releases. From the
+merged `main` commit:
+
+```bash
+git checkout main && git pull
+test -z "$(git status --porcelain)" || { echo "Working tree is not clean" >&2; exit 1; }
+test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "Local main is not origin/main" >&2; exit 1; }
+pnpm install --frozen-lockfile
+pnpm run release
+```
+
+The two guards matter because `pnpm publish` packages the working tree, not a
+commit. The first catches local modifications and untracked files, which
+`git checkout main && git pull` keeps and `prepack` would build into the
+tarball. The second catches a clean local `main` that carries unpushed
+commits: the tree is clean, but it is still not the merged release commit.
+Together they guarantee the published bytes come from `origin/main`.
+
+`release` is defined in `package.json` as:
+
+```
+pnpm run verify:pack && pnpm publish --access public
+```
+
+so the pack verification always runs immediately before the publish, on the
+same tree that gets published. Publishing needs an npm account with publish
+rights on the `@modem-dev` scope.
+
+### 4. Confirm the published package
+
+```bash
+npm view @modem-dev/cli version
+```
+
+Then install it somewhere clean and confirm the executable reports the new
+version:
+
+```bash
+npx -y @modem-dev/cli@latest --version
+```
+
+## What `verify:pack` proves
+
+[scripts/verify-pack.mjs](scripts/verify-pack.mjs) is the release gate. It is
+a release-time check, not a unit test: it shells out to `npm pack`, which runs
+the real `prepack` and produces the same tarball a publish would. It then:
+
+- **Checks the normalized manifest.** npm rewrites the manifest during pack;
+  the check confirms `bin.modem` survived as `dist/modem.js` and that no
+  dependency uses a `workspace:` or `catalog:` specifier.
+- **Installs the tarball into an empty consumer project.** A separate
+  temporary project does a real production-only install, so a missing
+  production dependency cannot be masked by the checkout's `node_modules`.
+- **Runs the installed CLI.** It confirms `--version` matches the manifest,
+  `auth login --help` exposes `--no-open`, a catalog-derived command
+  (`topics list --help`) works with a pinned spec, and `skill path` resolves
+  to the bundled agent skill.
+
+The check pins `MODEM_CATALOG_FILE` to the committed
+[openapi/openapi.json](openapi/openapi.json), so it never depends on the live
+API and works offline against a warmed pnpm store.
+
+## Current gaps
+
+- Releases are not tagged in git. The published versions on the registry are
+  the release history.
+- Publishing depends on one person's local npm credentials; there is no
+  automated or provenance-attested publish.

@@ -115,7 +115,7 @@ pnpm run verify:pack   # packs, installs into an empty production consumer, and 
 pnpm run release
 ```
 
-The package uses concrete registry versions, so either pnpm or npm can publish it without package-manager-specific protocol rewriting.
+The package uses concrete registry versions, so either pnpm or npm can publish it without package-manager-specific protocol rewriting. The full flow — version bump, CI gates, publish, and what `verify:pack` proves — is documented in [RELEASE.md](RELEASE.md).
 
 ## The OpenAPI command catalog
 
