@@ -66,7 +66,7 @@ modem topics list --jq '.data[] | {id, title}'
 modem describe topics list --jq '.data.input_schema'
 ```
 
-`--jq` is an explicit escape from the standard success envelope. Command failures keep the normal failure envelope unchanged. jq syntax or runtime failures return `CLI_JQ_FAILED`; a missing executable returns `CLI_JQ_NOT_FOUND`. jq cannot be combined with JSONL. Generated mutation dry runs return only non-sensitive validation facts (no resolved input, resource IDs, headers, request body, or idempotency key, and no minted key); they follow normal output rules, so `--output-file` and jq both apply to the dry-run receipt.
+`--jq` is an explicit escape from the standard success envelope. Command failures keep the normal failure envelope unchanged. jq syntax or runtime failures return `CLI_JQ_FAILED`, carrying `jq_exit_code` in `error.details` — or `termination` in its place when the run was killed for exceeding its time or output budget — plus a bounded, control-escaped `jq_stderr` excerpt whenever jq wrote any stderr; a missing executable returns `CLI_JQ_NOT_FOUND`. jq cannot be combined with JSONL. Generated mutation dry runs return only non-sensitive validation facts (no resolved input, resource IDs, headers, request body, or idempotency key, and no minted key); they follow normal output rules, so `--output-file` and jq both apply to the dry-run receipt.
 
 Request input from stdin or `@file` is capped at 16 MiB. File input must name a regular file; links, directories, pipes, devices, and sockets are refused.
 
@@ -127,14 +127,17 @@ Resolution is cached on disk under the Modem cache root (`~/.cache/modem/catalog
 `openapi.meta.json`). A cache entry younger than five minutes serves without touching the network, a stale entry is
 revalidated with an `If-None-Match` conditional request, and a fetch failure is remembered for 60 seconds so repeated
 runs stay fast while offline. A remote spec is adopted only after it passes the same parsing, schema, catalog
-invariant, and command-registration checks the bundled spec does; a newly fetched spec must also have every input and
+invariant, and command-registration checks every source shares; a newly fetched spec must also have every input and
 path schema compile before it is adopted, so an uncompilable schema is a rejected spec rather than a failure of
 whichever command is run first. Its body is read under a hard 8 MiB budget enforced as the response streams, and
 control and format characters are stripped from spec prose before it is printed as command help. Any failure — offline, timeout, non-200, an oversized body, or an invalid spec —
-silently keeps the previous catalog, so freshness degrades but commands never break.
+degrades to the cached copy, so freshness degrades before commands break.
 
 Across failures a cached spec keeps serving only inside the endpoint's `stale-while-revalidate` window (24 hours);
-past that the bundled spec is used instead, so a long outage cannot pin the CLI to an indefinitely old catalog. The
+past that no catalog is adopted, so a long outage cannot pin the CLI to an indefinitely old catalog. The package
+ships no spec of its own: on a cold start with no network and no cache, generated commands and discovery fail with
+one stable, retryable `CLI_CATALOG_UNAVAILABLE` error while `auth`, `skill`, `api`, `topics url` (which derives its link from its arguments alone), and
+`--version` keep working. The
 cache itself is treated as security-relevant, because every command is derived from it: the catalog directory is
 created mode 0700 and its files mode 0600, writes stage through an unpredictable temporary name and an atomic rename,
 symlinked cache paths are refused, every directory from the cache home down to the catalog directory must be owned by
@@ -143,22 +146,26 @@ this user and not writable by anyone else, and the cache is used only under an e
 artifact's SHA-256, so a torn or interleaved write can never pair one response's bytes with another's entity tag.
 
 Discovery output reports which artifact a run used: `modem commands list` and `modem describe <resource> <action>`
-carry `catalog_source` in envelope metadata, either `remote_openapi` or `bundled_openapi`.
+carry `catalog_source` in envelope metadata, either `remote_openapi` or `local_file`.
 
 ```bash
-modem commands list --jq '.meta'                  # { "schema_version": ..., "catalog_source": "remote_openapi" }
-MODEM_CATALOG_SOURCE=bundled modem commands list  # pins the bundled catalog, skips the network entirely
+modem commands list --jq '.meta'                            # { "schema_version": ..., "catalog_source": "remote_openapi" }
+MODEM_CATALOG_FILE=./openapi/openapi.json modem commands list  # pins a local spec file, skips the network and cache
 ```
 
-`MODEM_CATALOG_SOURCE=bundled` is the kill switch for air-gapped runs and deterministic tests; the test suite and
-`pnpm run verify:pack` set it so spawned binaries never depend on the live API.
+`MODEM_CATALOG_FILE=<path>` is the pin for air-gapped runs, deterministic tests, and spec development; the test suite
+and `pnpm run verify:pack` set it so spawned binaries never depend on the live API. Unlike the network path, a pin
+that cannot be read or does not validate fails loudly — it is caller configuration, not a freshness degradation. An
+unreadable path exits `3` with `CLI_CATALOG_FILE_INVALID` rather than the retryable, network-class
+`CLI_CATALOG_UNAVAILABLE`, since no amount of retrying makes a wrong path appear; a file whose contents do not
+validate exits `1` with `CLI_CATALOG_INVALID`.
 
-### Updating the bundled fallback
+### Updating the committed development spec
 
-The committed `openapi/openapi.json` file remains the offline and failure fallback, and is still the CLI's public
-source of truth for what ships in a release, so keep it current. To refresh it, obtain a reviewed public OpenAPI
-export from the API maintainers, preserve its generated formatting, and inspect every description for private
-implementation or rollout details before committing it:
+The committed `openapi/openapi.json` file is not shipped in the package; it exists for the test suite, pack
+verification, and offline development pins. Keep it current so tests exercise the real contract. To refresh it,
+obtain a reviewed public OpenAPI export from the API maintainers, preserve its generated formatting, and inspect
+every description for private implementation or rollout details before committing it:
 
 ```bash
 # Replace openapi/openapi.json with the reviewed public export, then validate it:

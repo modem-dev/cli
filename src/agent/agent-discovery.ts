@@ -194,7 +194,7 @@ function getAgentCommandCapabilities(definition: AgentCommandDefinition): readon
 function parseCatalogJsonValue(definition: AgentCommandDefinition, value: AgentCommandDefinition['inputSchema']): AgentJsonValue {
     const result = agentJsonValueSchema.safeParse(value);
     if (result.success) return result.data;
-    throw new CliExit(`Bundled schema is invalid for ${definition.command}`, 1, { code: 'CLI_CATALOG_INVALID' });
+    throw new CliExit(`Catalog schema is invalid for ${definition.command}`, 1, { code: 'CLI_CATALOG_INVALID' });
 }
 
 /** Filters discovery by an exact root resource and reports valid roots on mistakes. */

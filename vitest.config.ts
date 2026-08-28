@@ -5,5 +5,6 @@ export default defineConfig({
         environment: 'node',
         globals: true,
         silent: 'passed-only',
+        setupFiles: ['./src/test-catalog-setup.ts'],
     },
 });

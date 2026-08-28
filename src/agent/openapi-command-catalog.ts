@@ -1,8 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { CliExit } from '../core/cli-errors.ts';
-import { BUNDLED_OPENAPI_PATH } from '../package-assets.ts';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 const MAX_COMMAND_HELP_SUMMARY_LENGTH = 100;
@@ -105,8 +103,9 @@ interface AgentCatalogProvenanceBase {
 /** Provenance for the derived OpenAPI artifact backing this process's command catalog. */
 export type AgentCatalogProvenance =
     | (AgentCatalogProvenanceBase & {
-          readonly source: 'bundled_openapi';
-          readonly artifact: 'openapi/openapi.json';
+          readonly source: 'local_file';
+          /** The absolute path of the explicitly pinned local spec file. */
+          readonly artifact: string;
       })
     | (AgentCatalogProvenanceBase & {
           readonly source: 'remote_openapi';
@@ -241,40 +240,35 @@ const commandOverlayByOperationId = new Map<string, CommandOverlay>(Object.entri
 let cachedAgentCommandDefinitions: readonly AgentCommandDefinition[] | undefined;
 let cachedAgentCatalogProvenance: AgentCatalogProvenance | undefined;
 
-/** Loads the bundled OpenAPI artifact and derives the stable agent command catalog. */
+/** True once a catalog has been adopted, so registration and routing can tell absence from a bad command. */
+export function isAgentCatalogAvailable(): boolean {
+    return cachedAgentCommandDefinitions !== undefined;
+}
+
+/**
+ * Returns the catalog the startup resolver adopted.
+ *
+ * The CLI ships no spec of its own: the catalog always comes from the remote endpoint, its disk
+ * cache, or an explicit local file pin. When none of those resolved, every generated-command and
+ * discovery path fails with this one stable, retryable code.
+ */
 export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[] {
     if (cachedAgentCommandDefinitions !== undefined) return cachedAgentCommandDefinitions;
-
-    let artifactText: string;
-    try {
-        artifactText = readFileSync(BUNDLED_OPENAPI_PATH, 'utf8');
-    } catch (cause) {
-        throw new CliExit('Bundled OpenAPI command catalog could not be read', 1, {
-            code: 'CLI_CATALOG_UNAVAILABLE',
-            cause,
-        });
-    }
-    const derived = deriveAgentCatalog(artifactText, 'Bundled');
-    adoptAgentCatalog(derived.definitions, {
-        source: 'bundled_openapi',
-        artifact: 'openapi/openapi.json',
-        openapi_version: derived.openapiVersion,
-        api_title: derived.apiTitle,
-        api_version: derived.apiVersion,
-        sha256: derived.sha256,
+    throw new CliExit('The OpenAPI command catalog is unavailable; the spec could not be fetched and no usable cached copy exists', 1, {
+        code: 'CLI_CATALOG_UNAVAILABLE',
+        retryable: true,
     });
-    return derived.definitions;
 }
 
 /**
  * Parses and validates one OpenAPI artifact and derives the full command catalog from it.
  *
- * Both catalog sources share this path, so a remote spec passes exactly the checks the bundled one
- * does: the document schema, per-operation schemas, the load-time catalog invariants, and the
+ * Every catalog source shares this path, so a remote spec, a cached copy, and a pinned local file
+ * pass identical checks: the document schema, per-operation schemas, the load-time catalog invariants, and the
  * registration invariants command construction depends on. Deriving is therefore a complete accept
  * or reject decision — a spec that survives it cannot fail later while building the command tree.
  */
-export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Bundled' | 'Remote'): DerivedAgentCatalog {
+export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote' | 'Local'): DerivedAgentCatalog {
     let parsedJson: unknown;
     try {
         parsedJson = JSON.parse(artifactText);
@@ -548,9 +542,9 @@ function assertAgentResourceGroupingConsistent(definitions: readonly AgentComman
  *
  * `registerAgentCommands` feeds these definitions straight to Commander, which throws on a duplicate
  * command name, and the CLI adds its own root commands and per-resource sugar around them. Checking the
- * invariants here — while the previous catalog is still the active one — means a remote spec that would
- * break startup is rejected like any other invalid spec and the bundled catalog stays in use, instead of
- * being adopted and then taking the whole CLI down when commands are built.
+ * invariants here — before adoption — means a remote spec that would break startup is rejected like
+ * any other invalid spec and the resolver degrades to its cached copy, instead of the spec being
+ * adopted and then taking the whole CLI down when commands are built.
  */
 function assertAgentCommandRegistrationSafe(definitions: readonly AgentCommandDefinition[]): void {
     const seenCommands = new Set<string>();

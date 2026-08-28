@@ -72,7 +72,6 @@ try {
     check(realpathSync(packageDirectory) !== realpathSync(packageRoot), 'consumer install resolved back to the source checkout');
     for (const [assetName, assetPath] of [
         ['CLI executable', 'dist/modem.js'],
-        ['OpenAPI catalog', 'openapi/openapi.json'],
         ['agent skill', 'skills/modem-cli/SKILL.md'],
     ]) {
         check(existsSync(path.join(packageDirectory, assetPath)), `packed tarball did not ship the required ${assetName}: ${assetPath}`);
@@ -84,7 +83,8 @@ try {
             return execFileSync(path.join(consumerDirectory, 'node_modules', '.bin', 'modem'), arguments_, {
                 cwd: consumerDirectory,
                 encoding: 'utf8',
-                env: { ...process.env, HOME: workspace, MODEM_CATALOG_SOURCE: 'bundled' },
+                // The packed CLI ships no spec; pin the checkout's committed spec so the check stays offline.
+                env: { ...process.env, HOME: workspace, MODEM_CATALOG_FILE: path.join(packageRoot, 'openapi', 'openapi.json') },
                 timeout: 60_000,
             });
         } catch (error) {
@@ -94,8 +94,8 @@ try {
 
     check(run(['--version']).trim() === manifest.version, 'packed executable did not report the package version');
     check(run(['auth', 'login', '--help']).includes('--no-open'), 'packed CLI did not expose the manual auth-login browser control');
-    // A catalog-derived command: without the bundled OpenAPI artifact this exits CLI_CATALOG_UNAVAILABLE.
-    check(run(['topics', 'list', '--help']).includes('--limit'), 'packed OpenAPI artifact did not produce resource commands');
+    // A catalog-derived command: without a resolvable spec this exits CLI_CATALOG_UNAVAILABLE.
+    check(run(['topics', 'list', '--help']).includes('--limit'), 'pinned OpenAPI spec did not produce resource commands');
     check(
         run(['skill', 'path']).trim() === path.join(realpathSync(packageDirectory), 'skills/modem-cli'),
         'packed tarball did not ship the bundled agent skill',

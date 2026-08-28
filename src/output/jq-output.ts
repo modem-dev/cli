@@ -1,10 +1,12 @@
 import type { Command } from 'commander';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
+import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import type { CliSuccessEnvelope } from './cli-output.ts';
 
 const JQ_EXECUTION_TIMEOUT_MS = 30_000;
 const MAX_JQ_OUTPUT_BYTES = 64 * 1024 * 1024;
+const MAX_JQ_STDERR_DETAIL_BYTES = 2_048;
 const JQ_ENVIRONMENT_VARIABLE_NAMES = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE'] as const;
 type JqEnvironmentVariableName = (typeof JQ_ENVIRONMENT_VARIABLE_NAMES)[number];
 
@@ -33,13 +35,44 @@ export async function projectCliSuccessWithJq(io: CliIo, envelope: CliSuccessEnv
         throw new CliExit('The system jq executable was not found', 1, { code: 'CLI_JQ_NOT_FOUND' });
     }
     if (result.code !== 0) {
-        const safeDetails = result.termination === undefined ? { jq_exit_code: result.code } : { termination: result.termination };
+        const safeDetails = {
+            ...(result.termination === undefined ? { jq_exit_code: result.code } : { termination: result.termination }),
+            ...describeJqStderr(result.stderr),
+        };
         throw new CliExit('jq could not transform the command output', 1, {
             code: 'CLI_JQ_FAILED',
             safeDetails,
         });
     }
     return result.stdout;
+}
+
+/**
+ * jq stderr may only reflect the caller's own expression and the success envelope the caller
+ * would have received on stdout, so echoing a bounded, control-escaped excerpt discloses
+ * nothing the caller could not already see.
+ */
+function describeJqStderr(stderr: string) {
+    const trimmed = stderr.trim();
+    if (trimmed === '') return {};
+    const safeText = renderTerminalSafeText(trimmed, { preserveLineFeeds: true });
+    const excerpt = truncateToUtf8Bytes(safeText, MAX_JQ_STDERR_DETAIL_BYTES);
+    if (excerpt === safeText) return { jq_stderr: safeText };
+    return { jq_stderr: excerpt, jq_stderr_truncated: true as const };
+}
+
+/** Truncates at a UTF-8 byte budget without ever splitting a code point, so the excerpt stays valid text. */
+function truncateToUtf8Bytes(value: string, maximumBytes: number): string {
+    if (Buffer.byteLength(value, 'utf8') <= maximumBytes) return value;
+    let excerpt = '';
+    let usedBytes = 0;
+    for (const character of value) {
+        const characterBytes = Buffer.byteLength(character, 'utf8');
+        if (usedBytes + characterBytes > maximumBytes) break;
+        excerpt += character;
+        usedBytes += characterBytes;
+    }
+    return excerpt;
 }
 
 /** Allows executable lookup and locale handling without exposing unrelated parent secrets to jq's `env` builtin. */

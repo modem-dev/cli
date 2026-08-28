@@ -49,7 +49,12 @@ import {
     type BatchMutationSummary,
 } from './agent-response.ts';
 import { assertAgentCommandInput, assertAgentCommandPathParameter } from './command-input-validation.ts';
-import { findAgentCommandDefinition, loadAgentCommandDefinitions, type AgentCommandDefinition } from './openapi-command-catalog.ts';
+import {
+    findAgentCommandDefinition,
+    isAgentCatalogAvailable,
+    loadAgentCommandDefinitions,
+    type AgentCommandDefinition,
+} from './openapi-command-catalog.ts';
 import { registerTopicDashboardCommands, resolveTopicDashboardLocation } from './topic-dashboard-command.ts';
 
 /** Maximum total response bytes retained while following every pagination page. */
@@ -112,6 +117,17 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
     registerAgentCommandDiscovery(program, dependencies);
     registerAgentCommandDescription(program, dependencies);
 
+    // Without a resolved catalog there is no generated command to register. Hand-written commands
+    // (auth, skill, api, version, help) stay usable; generated-resource invocations surface the catalog
+    // failure through command routing, and discovery commands raise it when they load definitions.
+    // `topics url` is the exception worth keeping: it derives a dashboard link locally from arguments
+    // alone, so the skill promises it works offline, and dropping it with the catalog would break that
+    // promise exactly when the network the catalog needs is the thing that is missing.
+    if (!isAgentCatalogAvailable()) {
+        registerTopicDashboardCommands(createResourceCommand(program, 'topics'), dependencies);
+        return;
+    }
+
     const resourceCommands = new Map<string, Command>();
     for (const definition of loadAgentCommandDefinitions()) {
         if (definition.action === undefined) {
@@ -121,8 +137,7 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
 
         let resourceCommand = resourceCommands.get(definition.resource);
         if (resourceCommand === undefined) {
-            resourceCommand = program.command(definition.resource).description(`Work with Modem ${definition.resource}`);
-            resourceCommand.action(() => resourceCommand?.outputHelp());
+            resourceCommand = createResourceCommand(program, definition.resource);
             resourceCommands.set(definition.resource, resourceCommand);
         }
         registerAgentEndpointCommand(resourceCommand, definition, dependencies);
@@ -136,6 +151,13 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
             registerTopicArchiveCommands(topicsCommand, topicUpdateDefinition, dependencies);
         }
     }
+}
+
+/** Creates one noun-first resource group whose bare invocation prints the actions registered beneath it. */
+function createResourceCommand(program: Command, resource: string): Command {
+    const resourceCommand = program.command(resource).description(`Work with Modem ${resource}`);
+    resourceCommand.action(() => resourceCommand.outputHelp());
+    return resourceCommand;
 }
 
 /** Adds the output controls every generated command shares. */
@@ -612,7 +634,7 @@ async function writeAgentDryRun(
             concurrency_protection: 'unavailable',
             validation: {
                 valid: true,
-                checks: ['path_shape', 'input_shape', 'bundled_schema', 'semantic_constraints', 'option_conflicts', 'request_construction'],
+                checks: ['path_shape', 'input_shape', 'catalog_schema', 'semantic_constraints', 'option_conflicts', 'request_construction'],
             },
         },
         meta: { operation_id: definition.operationId },
@@ -939,7 +961,7 @@ function resolveAgentCommandPath(definition: AgentCommandDefinition, pathId: str
     return definition.path.replace(`{${pathParameter.name}}`, encodeURIComponent(pathId));
 }
 
-/** Reads one numeric constraint (such as a limit's `maximum`) from a bundled property schema, if present. */
+/** Reads one numeric constraint (such as a limit's `maximum`) from a catalog property schema, if present. */
 function getSchemaNumericConstraint(
     schema: AgentCommandDefinition['inputSchema'],
     property: string,
@@ -955,7 +977,7 @@ function getSchemaNumericConstraint(
     return value.success ? value.data : undefined;
 }
 
-/** Composes a pagination option's help from its bundled property schema: default, lower bound, and cap when present. */
+/** Composes a pagination option's help from its catalog property schema: default, lower bound, and cap when present. */
 function describePaginationOption(schema: AgentCommandDefinition['inputSchema'], property: string, baseLabel: string): string {
     const facts: string[] = [];
     const defaultValue = getSchemaNumericConstraint(schema, property, 'default');

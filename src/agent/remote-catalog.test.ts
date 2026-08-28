@@ -78,6 +78,11 @@ function createCatalogTestIo(files: Record<string, string> = {}, env: Record<str
     return createTestCliIo({ env: { HOME: TEST_CLI_HOME, ...env }, files });
 }
 
+/** Asserts resolution ended with no catalog: every definition access fails with the stable code. */
+function expectNoCatalogAdopted(): void {
+    expect(() => loadAgentCommandDefinitions()).toThrowError(expect.objectContaining({ code: 'CLI_CATALOG_UNAVAILABLE', retryable: true }));
+}
+
 function hasCatalogOperation(operationId: string): boolean {
     return loadAgentCommandDefinitions().some((definition) => definition.operationId === operationId);
 }
@@ -110,7 +115,7 @@ function createOversizedSpecResponse(): Response {
  */
 function useRealCacheHome(cacheHome: string): CliIo {
     vi.stubEnv('XDG_CACHE_HOME', cacheHome);
-    vi.stubEnv('MODEM_CATALOG_SOURCE', undefined);
+    vi.stubEnv('MODEM_CATALOG_FILE', undefined);
     onTestFinished(() => {
         vi.unstubAllEnvs();
     });
@@ -215,7 +220,7 @@ describe('remote command catalog resolution', () => {
         });
     });
 
-    it('falls back to the bundled catalog when the network fails with no cache, and records backoff', async () => {
+    it('adopts no catalog when the network fails with no cache, and records backoff', async () => {
         const io = createCatalogTestIo();
         const failingFetch: CliFetch = async () => {
             throw new Error('offline');
@@ -223,8 +228,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: failingFetch, now: () => FIXED_NOW_MS });
 
-        expect(hasStoriesCommand()).toBe(false);
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expectNoCatalogAdopted();
         expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
             last_failure_at: '2026-08-28T12:00:00.000Z',
         });
@@ -240,7 +244,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expectNoCatalogAdopted();
         expect(remoteFetch.calls).toHaveLength(0);
     });
 
@@ -264,18 +268,61 @@ describe('remote command catalog resolution', () => {
         });
     });
 
-    it('keeps the bundled catalog when the remote spec fails validation, and records backoff', async () => {
+    it('adopts no catalog when the remote spec fails validation, and records backoff', async () => {
         const io = createCatalogTestIo();
         const remoteFetch = createRecordingFetch([() => new Response('{"not":"an openapi document"}', { status: 200 })]);
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(hasStoriesCommand()).toBe(false);
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expectNoCatalogAdopted();
         expect(io.files.has(CACHE_ARTIFACT_PATH)).toBe(false);
         expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
             last_failure_at: '2026-08-28T12:00:00.000Z',
         });
+    });
+
+    it('serves the servable cached spec when a freshly fetched one fails validation', async () => {
+        const staleFetchedAt = new Date(FIXED_NOW_MS - 60 * 60 * 1000).toISOString();
+        const cachedSpecText = createRemoteSpecText();
+        const io = createCatalogTestIo({
+            [CACHE_ARTIFACT_PATH]: cachedSpecText,
+            [CACHE_METADATA_PATH]: createCacheMetadata(cachedSpecText, { etag: '"tag-1"', fetched_at: staleFetchedAt }),
+        });
+        const remoteFetch = createRecordingFetch([() => new Response('{"not":"an openapi document"}', { status: 200 })]);
+
+        await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
+
+        // A bad spec deploy is a spec problem, not a network one, so the cached copy is exactly what can
+        // still serve; degrading only on transport failures would take discovery down with the deploy.
+        expect(hasStoriesCommand()).toBe(true);
+        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'remote_openapi', etag: '"tag-1"', fetched_at: staleFetchedAt });
+        expect(io.files.get(CACHE_ARTIFACT_PATH)).toBe(cachedSpecText);
+        // Recording the failure must not unbind the cached artifact from the digest that verifies it.
+        expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
+            etag: '"tag-1"',
+            fetched_at: staleFetchedAt,
+            sha256: createHash('sha256').update(cachedSpecText).digest('hex'),
+            last_failure_at: '2026-08-28T12:00:00.000Z',
+        });
+    });
+
+    it('adopts no catalog when both the fetched spec and the cached one fail validation', async () => {
+        const cachedSpecText = createRemoteSpecText((document) => {
+            document.paths['/topics/shadow-list'] = { get: createSpecOperation('topics.list', 'Shadow topics list') };
+        });
+        const io = createCatalogTestIo({
+            [CACHE_ARTIFACT_PATH]: cachedSpecText,
+            [CACHE_METADATA_PATH]: createCacheMetadata(cachedSpecText, {
+                fetched_at: new Date(FIXED_NOW_MS - 60 * 60 * 1000).toISOString(),
+            }),
+        });
+        const remoteFetch = createRecordingFetch([() => new Response('{"not":"an openapi document"}', { status: 200 })]);
+
+        await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
+
+        // A cache another CLI version wrote can be underivable by this one; that leaves no catalog
+        // rather than escaping the resolver as an unexpected startup failure.
+        expectNoCatalogAdopted();
     });
 
     it('ignores a cache written for a different spec URL', async () => {
@@ -336,14 +383,13 @@ describe('remote command catalog resolution', () => {
                 };
             },
         ],
-    ])('keeps the bundled catalog when the remote spec %s', async (_label, mutate) => {
+    ])('rejects a remote spec that %s without adopting a catalog', async (_label, mutate) => {
         const io = createCatalogTestIo();
         const remoteFetch = createRecordingFetch([() => new Response(createRemoteSpecText(mutate), { status: 200 })]);
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
-        expect(hasStoriesCommand()).toBe(false);
+        expectNoCatalogAdopted();
         expect(io.files.has(CACHE_ARTIFACT_PATH)).toBe(false);
         expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
             last_failure_at: '2026-08-28T12:00:00.000Z',
@@ -396,7 +442,7 @@ describe('remote command catalog resolution', () => {
         expect(getAgentCatalogProvenance()).toMatchObject({ source: 'remote_openapi', etag: '"tag-2"' });
     });
 
-    it('keeps the bundled catalog when a remote input schema cannot be compiled', async () => {
+    it('rejects a remote input schema that cannot be compiled without adopting a catalog', async () => {
         const io = createCatalogTestIo();
         const remoteFetch = createRecordingFetch([
             () =>
@@ -418,8 +464,7 @@ describe('remote command catalog resolution', () => {
 
         // Compiling before adoption is what keeps this a catalog rejection rather than an unexpected
         // failure of whichever command the user happened to run first.
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
-        expect(hasStoriesCommand()).toBe(false);
+        expectNoCatalogAdopted();
         expect(io.files.has(CACHE_ARTIFACT_PATH)).toBe(false);
         expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
             last_failure_at: '2026-08-28T12:00:00.000Z',
@@ -447,8 +492,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
-        expect(hasStoriesCommand()).toBe(false);
+        expectNoCatalogAdopted();
     });
 
     it('adopts the replacement entity tag a 304 carries', async () => {
@@ -494,7 +538,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expectNoCatalogAdopted();
         expect(io.files.has(CACHE_ARTIFACT_PATH)).toBe(false);
     });
 
@@ -504,7 +548,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expectNoCatalogAdopted();
         expect(io.files.has(CACHE_ARTIFACT_PATH)).toBe(false);
         expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
             last_failure_at: '2026-08-28T12:00:00.000Z',
@@ -524,8 +568,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: failingFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
-        expect(hasStoriesCommand()).toBe(false);
+        expectNoCatalogAdopted();
     });
 
     it('does not serve an expired cache through repeated failure backoff windows', async () => {
@@ -540,7 +583,7 @@ describe('remote command catalog resolution', () => {
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expectNoCatalogAdopted();
         expect(remoteFetch.calls).toHaveLength(0);
     });
 
@@ -675,14 +718,30 @@ describe('remote command catalog resolution', () => {
         expect(await readFile(path.join(catalogDirectory, 'openapi.json'), 'utf8')).toBe(plantedSpecText);
     });
 
-    it('honors the bundled catalog source pin without touching the network or cache', async () => {
-        const io = createCatalogTestIo({}, { MODEM_CATALOG_SOURCE: 'bundled' });
+    it('honors an explicit local catalog file pin without touching the network or cache', async () => {
+        const pinnedPath = `${TEST_CLI_HOME}/pinned-openapi.json`;
+        const io = createCatalogTestIo({ [pinnedPath]: createRemoteSpecText() }, { MODEM_CATALOG_FILE: pinnedPath });
         const remoteFetch = createRecordingFetch([]);
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'bundled_openapi' });
+        expect(hasStoriesCommand()).toBe(true);
+        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'local_file', artifact: pinnedPath });
         expect(remoteFetch.calls).toHaveLength(0);
-        expect(io.files.size).toBe(0);
+        expect(io.files.size).toBe(1);
+    });
+
+    it('fails loudly when the pinned local catalog file cannot be read', async () => {
+        const io = createCatalogTestIo({}, { MODEM_CATALOG_FILE: `${TEST_CLI_HOME}/missing-openapi.json` });
+        const remoteFetch = createRecordingFetch([]);
+
+        // An explicit pin is caller configuration: silently degrading would hide the misconfiguration.
+        // The path is caller configuration, so this is a usage error rather than the retryable,
+        // network-class code a missing remote catalog raises.
+        await expect(primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS })).rejects.toMatchObject({
+            code: 'CLI_CATALOG_FILE_INVALID',
+            exitCode: 3,
+        });
+        expect(remoteFetch.calls).toHaveLength(0);
     });
 });

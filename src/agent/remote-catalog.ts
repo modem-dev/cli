@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { MODEM_PRODUCTION_API_URL } from '../auth/cli-config.ts';
+import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import type { CliFetch } from '../http/http-contracts.ts';
 import { isValidHttpHeaderValue } from '../http/http-header-value.ts';
@@ -11,7 +12,7 @@ import { MODEM_CLI_VERSION } from '../package-assets.ts';
 import { readBoundedUtf8Chunks } from '../safety/bounded-text-input.ts';
 import { assertNoSymlinkOrJunctionAncestors } from '../safety/fs-containment.ts';
 import { precompileAgentCommandValidators } from './command-input-validation.ts';
-import { adoptAgentCatalog, deriveAgentCatalog, type AgentCatalogProvenance } from './openapi-command-catalog.ts';
+import { adoptAgentCatalog, deriveAgentCatalog, type AgentCatalogProvenance, type DerivedAgentCatalog } from './openapi-command-catalog.ts';
 
 /** The unauthenticated public spec endpoint the remote command catalog is fetched from. */
 export const REMOTE_CATALOG_URL = new URL('openapi.json', MODEM_PRODUCTION_API_URL).toString();
@@ -19,18 +20,18 @@ export const REMOTE_CATALOG_URL = new URL('openapi.json', MODEM_PRODUCTION_API_U
 const REMOTE_CATALOG_FRESH_MS = 5 * 60 * 1000;
 /**
  * How long a cached spec may still be served after a failed refresh, matching the endpoint's
- * `stale-while-revalidate`. Past this window the bundled spec is used instead, so a long outage
- * cannot pin the CLI to an indefinitely old catalog.
+ * `stale-while-revalidate`. Past this window the catalog is reported unavailable instead, so a long
+ * outage cannot pin the CLI to an indefinitely old catalog.
  */
 const REMOTE_CATALOG_MAX_STALE_MS = 24 * 60 * 60 * 1000;
 /** How long after a failed fetch or invalid spec the CLI stays off the network, so repeated runs stay fast. */
 const REMOTE_CATALOG_FAILURE_BACKOFF_MS = 60 * 1000;
 /** Upper bound on accepted spec bytes; the live spec is two orders of magnitude below this. */
 const REMOTE_CATALOG_MAX_BYTES = 8 * 1024 * 1024;
-/** Network budget for one spec fetch; a slower link degrades to the cached or bundled catalog. */
+/** Network budget for one spec fetch; a slower link degrades to the cached catalog. */
 const REMOTE_CATALOG_TIMEOUT_MS = 3500;
-/** Environment variable that pins the catalog source; `bundled` skips the network entirely. */
-const CATALOG_SOURCE_ENVIRONMENT_VARIABLE = 'MODEM_CATALOG_SOURCE';
+/** Environment variable naming a local spec file that replaces remote resolution entirely. */
+const CATALOG_FILE_ENVIRONMENT_VARIABLE = 'MODEM_CATALOG_FILE';
 /** Mode for the catalog cache directory: reachable by its owner only. */
 const CATALOG_CACHE_DIRECTORY_MODE = 0o700;
 /** Mode for cached spec and metadata files: readable and writable by their owner only. */
@@ -98,17 +99,24 @@ interface RemoteCatalogCachePaths {
 /**
  * Resolves the live API spec and installs it as this process's command catalog.
  *
- * Resolution is remote-first with a disk cache: a cache younger than the endpoint's `max-age`
- * serves without touching the network, a stale cache revalidates with `If-None-Match`, and any
- * failure — offline, timeout, a non-200, an oversized body, or a spec that fails catalog validation
- * — leaves the bundled catalog active. A cached spec keeps serving across failures only inside the
- * endpoint's `stale-while-revalidate` window; older than that it is discarded in favour of the
- * bundled spec, so repeated failure/backoff cycles cannot pin an indefinitely stale catalog.
- * This must never throw: a bad spec deploy or a dead network degrades discovery freshness, not the CLI.
+ * The CLI ships no spec: resolution is remote with a disk cache. A cache younger than the endpoint's
+ * `max-age` serves without touching the network, a stale cache revalidates with `If-None-Match`, and
+ * any failure — offline, timeout, a non-200, an oversized body, or a spec that fails catalog
+ * validation — degrades to the cached copy. A cached spec keeps serving across failures only inside
+ * the endpoint's `stale-while-revalidate` window; older than that it is discarded, so repeated
+ * failure/backoff cycles cannot pin an indefinitely stale catalog. When nothing resolves, no catalog
+ * is adopted and generated commands fail with one stable, retryable `CLI_CATALOG_UNAVAILABLE` code.
+ * The network path never throws: a bad spec deploy or a dead network degrades discovery freshness,
+ * not the CLI. An explicit `MODEM_CATALOG_FILE` pin is caller configuration, so its failures do
+ * throw instead of being silently absorbed.
  */
 export async function primeAgentCommandCatalog(dependencies: RemoteCatalogDependencies): Promise<void> {
     const { io } = dependencies;
-    if (io.env[CATALOG_SOURCE_ENVIRONMENT_VARIABLE]?.trim() === 'bundled') return;
+    const pinnedCatalogFile = io.env[CATALOG_FILE_ENVIRONMENT_VARIABLE]?.trim();
+    if (pinnedCatalogFile) {
+        await adoptPinnedCatalogFile(dependencies, pinnedCatalogFile);
+        return;
+    }
 
     const artifact = await resolveRemoteCatalogArtifact(dependencies);
     if (artifact === undefined) return;
@@ -116,29 +124,115 @@ export async function primeAgentCommandCatalog(dependencies: RemoteCatalogDepend
         const derived = deriveAgentCatalog(artifact.text, 'Remote');
         // Compile every validator the catalog needs before adoption. A schema Ajv cannot compile — an
         // unresolvable `$ref`, a malformed keyword — would otherwise surface only when someone ran that
-        // command, with the bundled catalog no longer available to fall back to. The step is skipped
+        // command, with no other catalog available to fall back to. The step is skipped
         // only for bytes this exact CLI version already compiled and recorded as such in the cache,
         // since paying Ajv on every invocation would roughly double startup; a CLI upgrade drops that
         // claim and compiles again, at most for the few runs before the cache is next rewritten.
         if (!artifact.precompiled) precompileAgentCommandValidators(derived.definitions);
-        let provenance: AgentCatalogProvenance = {
-            source: 'remote_openapi',
-            artifact: REMOTE_CATALOG_URL,
-            openapi_version: derived.openapiVersion,
-            api_title: derived.apiTitle,
-            api_version: derived.apiVersion,
-            sha256: derived.sha256,
-            fetched_at: artifact.fetchedAt,
-        };
-        if (artifact.etag !== undefined) provenance = { ...provenance, etag: artifact.etag };
-        adoptAgentCatalog(derived.definitions, provenance);
+        adoptAgentCatalog(derived.definitions, createRemoteCatalogProvenance(derived, artifact));
     } catch {
-        // An invalid remote spec keeps the bundled catalog active; back off so every run in the
-        // failure window is not spent refetching the same bad artifact.
-        await writeCacheMetadata(dependencies, { url: REMOTE_CATALOG_URL, last_failure_at: nowIso(dependencies) });
+        // An invalid remote spec leaves the CLI without a catalog rather than crashing startup; back off
+        // so every run in the failure window is not spent refetching the same bad artifact. The cache is
+        // read again here rather than threaded through resolution because this path is the rare one, and
+        // what it needs is exactly what resolution already discarded: the metadata that binds the cached
+        // spec to its digest, entity tag, and age, none of which a failure record may destroy.
+        const cached = await readCatalogCache(dependencies);
+        await recordCatalogFailure(dependencies, cached);
+        adoptServableCachedCatalog(dependencies, cached, artifact.text);
         return;
     }
     if (artifact.persist) await writeCatalogCache(dependencies, artifact);
+}
+
+/**
+ * Records a resolution failure for backoff without unbinding whatever the cache still holds.
+ *
+ * The failure timestamp is written onto the existing metadata rather than replacing it: dropping the
+ * recorded digest would leave the cached artifact unverifiable, so a spec that could still have served
+ * through the outage would be discarded by the very record of that outage.
+ *
+ * Two runs of the CLI can still interleave here — a slow failing run may land its metadata after a fast
+ * successful one and describe the wrong artifact. That race is accepted rather than locked against: the
+ * mismatch only costs one full refetch, since an artifact whose digest does not match its metadata is
+ * discarded and fetched again on the first run past the 60-second backoff window.
+ */
+async function recordCatalogFailure(dependencies: RemoteCatalogDependencies, cached: RemoteCatalogCacheEntry | undefined): Promise<void> {
+    const failureMetadata = cached?.metadata ?? { url: REMOTE_CATALOG_URL };
+    await writeCacheMetadata(dependencies, { ...failureMetadata, last_failure_at: nowIso(dependencies) });
+}
+
+/**
+ * Falls back to the cached spec after the resolved one failed derivation or compilation.
+ *
+ * A rejected artifact is a spec problem, not a network one, so the cached copy is exactly the thing that
+ * can still serve — but only when it is different bytes: on a cache hit the artifact that just failed is
+ * the cache, and deriving it a second time would fail identically. The attempt is itself guarded because
+ * a cache written by another CLI version can be underivable by this one, and a bad cache must leave the
+ * CLI without a catalog rather than escape as an unexpected startup crash.
+ */
+function adoptServableCachedCatalog(
+    dependencies: RemoteCatalogDependencies,
+    cached: RemoteCatalogCacheEntry | undefined,
+    rejectedText: string,
+): void {
+    const fallback = servableStaleArtifact(cached, (dependencies.now ?? Date.now)());
+    if (fallback === undefined || fallback.text === rejectedText) return;
+    try {
+        const derived = deriveAgentCatalog(fallback.text, 'Remote');
+        if (!fallback.precompiled) precompileAgentCommandValidators(derived.definitions);
+        adoptAgentCatalog(derived.definitions, createRemoteCatalogProvenance(derived, fallback));
+    } catch {
+        // Nothing left to fall back to; generated commands report the catalog as unavailable.
+    }
+}
+
+/** Describes one adopted remote artifact, dropping an entity tag the cache or response never carried. */
+function createRemoteCatalogProvenance(derived: DerivedAgentCatalog, artifact: RemoteCatalogArtifact): AgentCatalogProvenance {
+    const provenance: AgentCatalogProvenance = {
+        source: 'remote_openapi',
+        artifact: REMOTE_CATALOG_URL,
+        openapi_version: derived.openapiVersion,
+        api_title: derived.apiTitle,
+        api_version: derived.apiVersion,
+        sha256: derived.sha256,
+        fetched_at: artifact.fetchedAt,
+    };
+    return artifact.etag === undefined ? provenance : { ...provenance, etag: artifact.etag };
+}
+
+/**
+ * Adopts an explicitly pinned local spec file as this process's command catalog.
+ *
+ * The pin exists for offline tests, CI, and spec development. It bypasses the network and the disk
+ * cache entirely, and unlike the network path it fails loudly: a missing or invalid pinned file is a
+ * configuration error the caller must see, not a freshness degradation to absorb.
+ *
+ * An unreadable pin is a caller mistake — a wrong or unreachable path — so it exits 3 under its own
+ * `CLI_CATALOG_FILE_INVALID` code rather than borrowing the retryable, network-class
+ * `CLI_CATALOG_UNAVAILABLE`, which would tell an agent to retry a path that will never appear.
+ * Bad *contents* keep raising `deriveAgentCatalog`'s own `CLI_CATALOG_INVALID`.
+ */
+async function adoptPinnedCatalogFile(dependencies: RemoteCatalogDependencies, pinnedPath: string): Promise<void> {
+    const absolutePath = path.resolve(pinnedPath);
+    let artifactText: string;
+    try {
+        artifactText = await dependencies.io.readFile(absolutePath, { maxBytes: REMOTE_CATALOG_MAX_BYTES });
+    } catch (cause) {
+        throw new CliExit(`The pinned OpenAPI catalog file could not be read: ${absolutePath}`, 3, {
+            code: 'CLI_CATALOG_FILE_INVALID',
+            cause,
+        });
+    }
+    const derived = deriveAgentCatalog(artifactText, 'Local');
+    precompileAgentCommandValidators(derived.definitions);
+    adoptAgentCatalog(derived.definitions, {
+        source: 'local_file',
+        artifact: absolutePath,
+        openapi_version: derived.openapiVersion,
+        api_title: derived.apiTitle,
+        api_version: derived.apiVersion,
+        sha256: derived.sha256,
+    });
 }
 
 /** Serves the cached artifact when fresh, otherwise revalidates or refetches it from the network. */
@@ -156,7 +250,7 @@ async function resolveRemoteCatalogArtifact(dependencies: RemoteCatalogDependenc
     return fetchRemoteCatalogArtifact(dependencies, cached);
 }
 
-/** Fetches the spec, honoring a cached entity tag; every failure degrades to the stale cache or the bundled spec. */
+/** Fetches the spec, honoring a cached entity tag; every failure degrades to the stale cache when servable. */
 async function fetchRemoteCatalogArtifact(
     dependencies: RemoteCatalogDependencies,
     cached: RemoteCatalogCacheEntry | undefined,
@@ -234,8 +328,7 @@ async function degradeToStaleCache(
     dependencies: RemoteCatalogDependencies,
     cached: RemoteCatalogCacheEntry | undefined,
 ): Promise<RemoteCatalogArtifact | undefined> {
-    const failureMetadata = cached?.metadata ?? { url: REMOTE_CATALOG_URL };
-    await writeCacheMetadata(dependencies, { ...failureMetadata, last_failure_at: nowIso(dependencies) });
+    await recordCatalogFailure(dependencies, cached);
     return servableStaleArtifact(cached, (dependencies.now ?? Date.now)());
 }
 
@@ -243,8 +336,8 @@ async function degradeToStaleCache(
  * Returns the cached artifact when it may still stand in for a failed refresh.
  *
  * Serving a stale spec keeps discovery working through a transient outage, but only for as long as the
- * endpoint itself sanctions (`stale-while-revalidate`). Beyond that the caller falls back to the bundled
- * spec, which is at least pinned to a known CLI release rather than an unbounded amount of drift.
+ * endpoint itself sanctions (`stale-while-revalidate`). Beyond that the caller adopts no catalog at
+ * all, so commands fail with an explicit retryable error rather than an unbounded amount of drift.
  */
 function servableStaleArtifact(cached: RemoteCatalogCacheEntry | undefined, nowMs: number): RemoteCatalogArtifact | undefined {
     if (cached?.text === undefined) return undefined;

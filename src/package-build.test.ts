@@ -130,10 +130,11 @@ describe('publishable package', () => {
 
     it('ships every artifact the packed CLI needs at runtime, and verifies a clean consumer install', () => {
         const manifest = readPackageManifest();
-        // An installed copy has no source checkout: the bundled entrypoint, the OpenAPI
-        // artifact its resource commands are derived from, and the agent skill all have to be in
-        // `files`, or the CLI exits CLI_CATALOG_UNAVAILABLE before it can do anything.
-        expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'openapi', 'skills']));
+        // An installed copy has no source checkout: the bundled entrypoint and the agent skill have
+        // to be in `files`. The OpenAPI spec deliberately is not shipped — the CLI resolves it
+        // remotely at startup and caches it on disk.
+        expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'skills']));
+        expect(manifest.files).not.toContain('openapi');
 
         // The end-to-end pack/install check runs `npm pack`, then installs the generated tarball in
         // an otherwise empty production-only consumer project. It stays separate from the test runner
@@ -143,7 +144,7 @@ describe('publishable package', () => {
         const verifier = readFileSync(path.join(packageRoot, 'scripts/verify-pack.mjs'), 'utf8');
         expect(verifier).toContain("['pnpm', 'install', '--prod', '--ignore-scripts', '--prefer-offline']");
         expect(verifier).toContain("'node_modules', '.bin', 'modem'");
-        expect(verifier).toContain("'openapi/openapi.json'");
+        expect(verifier).toContain('MODEM_CATALOG_FILE');
         expect(verifier).toContain("'skills/modem-cli/SKILL.md'");
     });
 });

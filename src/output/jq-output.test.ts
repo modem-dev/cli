@@ -29,18 +29,69 @@ describe('jq success projection', () => {
         });
     });
 
-    it('does not expose jq stderr or the expression when jq fails', async () => {
-        const expression = 'error("private-expression")';
+    it('surfaces a control-escaped jq stderr excerpt when jq fails', async () => {
         const io = createTestCliIo({
-            runCommand: () => ({ code: 5, stdout: '', stderr: 'jq reflected private response data' }),
+            runCommand: () => ({
+                code: 5,
+                stdout: '',
+                stderr: 'jq: error (at <stdin>:0): Cannot index array with "resource"\x1b[31m\n',
+            }),
         });
 
-        const error = await projectCliSuccessWithJq(io, createCliSuccessEnvelope({ private: 'response' }), expression).then(
+        const error = await projectCliSuccessWithJq(io, createCliSuccessEnvelope({ private: 'response' }), '.data[]').then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+        expect(error).toMatchObject({
+            code: 'CLI_JQ_FAILED',
+            safeDetails: {
+                jq_exit_code: 5,
+                jq_stderr: 'jq: error (at <stdin>:0): Cannot index array with "resource"\\u001b[31m',
+            },
+        });
+    });
+
+    it('bounds a long jq stderr excerpt and marks the truncation', async () => {
+        const io = createTestCliIo({
+            runCommand: () => ({ code: 5, stdout: '', stderr: 'x'.repeat(10_000) }),
+        });
+
+        const error = await projectCliSuccessWithJq(io, createCliSuccessEnvelope(null), '.data').then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+        expect(error).toMatchObject({
+            code: 'CLI_JQ_FAILED',
+            safeDetails: { jq_exit_code: 5, jq_stderr: 'x'.repeat(2_048), jq_stderr_truncated: true },
+        });
+    });
+
+    it('bounds the stderr excerpt by UTF-8 bytes without splitting a code point', async () => {
+        // 700 three-byte characters is 2100 bytes; the 2048-byte budget fits exactly 682 of them.
+        const io = createTestCliIo({
+            runCommand: () => ({ code: 5, stdout: '', stderr: '€'.repeat(700) }),
+        });
+
+        const error = await projectCliSuccessWithJq(io, createCliSuccessEnvelope(null), '.data').then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+        expect(error).toMatchObject({
+            code: 'CLI_JQ_FAILED',
+            safeDetails: { jq_exit_code: 5, jq_stderr: '€'.repeat(682), jq_stderr_truncated: true },
+        });
+    });
+
+    it('omits the stderr detail when jq fails silently', async () => {
+        const io = createTestCliIo({
+            runCommand: () => ({ code: 5, stdout: '', stderr: '  \n' }),
+        });
+
+        const error = await projectCliSuccessWithJq(io, createCliSuccessEnvelope(null), '.data').then(
             () => undefined,
             (cause: unknown) => cause,
         );
         expect(error).toMatchObject({ code: 'CLI_JQ_FAILED', safeDetails: { jq_exit_code: 5 } });
-        expect(JSON.stringify(error)).not.toContain('private-expression');
-        expect(JSON.stringify(error)).not.toContain('private response data');
+        expect(JSON.stringify(error)).not.toContain('jq_stderr');
     });
 });

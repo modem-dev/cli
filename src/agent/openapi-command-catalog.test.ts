@@ -51,7 +51,7 @@ function readBundledOperationIds(): readonly string[] {
     );
 }
 
-describe('bundled CLI OpenAPI command catalog', () => {
+describe('committed CLI OpenAPI command catalog', () => {
     it('commits a non-empty document whose public operations all have operation ids', () => {
         const document = readBundledOpenApiDocument();
         const operations = Object.values(document.paths).flatMap((pathItem) =>
@@ -72,12 +72,12 @@ describe('bundled CLI OpenAPI command catalog', () => {
         expect(topicViewParameter?.schema?.description).toBe('Select the topic data view.');
     });
 
-    it('ships the committed artifact in the published package', () => {
+    it('keeps the committed spec out of the published package now that resolution is remote', () => {
         const manifest = packageManifestSchema.parse(
             JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../../package.json'), 'utf8')),
         );
 
-        expect(manifest.files).toContain('openapi');
+        expect(manifest.files).not.toContain('openapi');
     });
 
     it('reports the digest of the exact bytes its catalog was built from', () => {
@@ -160,10 +160,10 @@ describe('bundled CLI OpenAPI command catalog', () => {
         expect(cappedSummary).toMatch(/ cutting$/u);
     });
 
-    it('reports the exact bundled spec provenance and schema-valid safe create examples', () => {
+    it('reports the exact adopted spec provenance and schema-valid safe create examples', () => {
         expect(getAgentCatalogProvenance()).toMatchObject({
-            source: 'bundled_openapi',
-            artifact: 'openapi/openapi.json',
+            source: 'local_file',
+            artifact: bundledOpenApiPath,
             openapi_version: '3.1.1',
             api_title: 'Modem API',
             api_version: '1.0.0',

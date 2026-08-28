@@ -26,13 +26,13 @@ addFormats(ajv, {
     formats: ['date-time', 'email', 'uri', 'uuid'],
 });
 
-/** Semantic-search inputs kept in the bundled schema but not yet a supported public capability. */
+/** Semantic-search inputs kept in the catalog schema but not yet a supported public capability. */
 const UNAVAILABLE_SEMANTIC_SEARCH_FIELDS = ['embeddingSearch', 'minSimilarity'];
 
 /** Reads the declared property names of an object JSON Schema without asserting the schema's runtime shape. */
 const declaredPropertiesSchema = z.object({ properties: z.record(z.string(), z.unknown()).optional() });
 
-/** True only for the operation whose bundled schema carries the semantic-search fields (the topic-list schema). */
+/** True only for the operation whose catalog schema carries the semantic-search fields (the topic-list schema). */
 function schemaDeclaresSemanticSearch(inputSchema: AgentCommandDefinition['inputSchema']): boolean {
     const parsed = declaredPropertiesSchema.safeParse(inputSchema);
     const properties = parsed.success ? parsed.data.properties : undefined;
@@ -43,7 +43,7 @@ function schemaDeclaresSemanticSearch(inputSchema: AgentCommandDefinition['input
 /**
  * Rejects semantic-search inputs locally, before authentication or any network access.
  *
- * The bundled topic-list schema still carries `embeddingSearch`, `minSimilarity`, and a `similarity` sort so the
+ * The catalog topic-list schema still carries `embeddingSearch`, `minSimilarity`, and a `similarity` sort so the
  * contract stays faithful to the OpenAPI document, but the capability is not yet supported, so these are refused
  * with a stable unavailable-capability error rather than sent. The check is scoped to the operation whose schema
  * declares these fields; every other command reaches its own schema-validation result.
@@ -62,7 +62,7 @@ function assertSemanticSearchUnavailable(definition: AgentCommandDefinition, inp
     });
 }
 
-/** Validates command input against the exact JSON Schema bundled from the public OpenAPI document. */
+/** Validates command input against the exact JSON Schema carried by the public OpenAPI document. */
 export function assertAgentCommandInput(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): void {
     assertSemanticSearchUnavailable(definition, input);
     const validator = getCommandInputValidator(definition);
@@ -104,7 +104,7 @@ function dedupeFieldIssues(fieldIssues: readonly CliFieldIssue[]): readonly CliF
     });
 }
 
-/** Validates a positional path parameter against its exact bundled OpenAPI schema. */
+/** Validates a positional path parameter against its exact catalog OpenAPI schema. */
 export function assertAgentCommandPathParameter(definition: AgentCommandDefinition, pathValue: string | undefined): void {
     const pathParameter = definition.pathParameters[0];
     if (pathParameter === undefined || pathValue === undefined) return;
@@ -129,7 +129,7 @@ export function assertAgentCommandPathParameter(definition: AgentCommandDefiniti
  * keyword — would surface only when someone ran the affected command, long after the catalog it came
  * from was adopted, as an unexpected failure of an otherwise valid invocation. Compiling the whole
  * catalog up front turns that into a rejection the caller can still act on, which is what lets a bad
- * remote spec fall back to the bundled one. Validators install only after every schema compiled, so a
+ * remote spec degrade to the cached one. Validators install only after every schema compiled, so a
  * rejected catalog never leaves its own validators behind for the catalog that replaces it.
  */
 export function precompileAgentCommandValidators(definitions: readonly AgentCommandDefinition[]): void {

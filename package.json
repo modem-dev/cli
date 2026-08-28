@@ -22,7 +22,6 @@
     },
     "files": [
         "dist",
-        "openapi",
         "skills"
     ],
     "type": "module",

@@ -459,7 +459,7 @@ describe('Modem agent-first commands', () => {
             expect.arrayContaining([
                 'path_shape',
                 'input_shape',
-                'bundled_schema',
+                'catalog_schema',
                 'semantic_constraints',
                 'option_conflicts',
                 'request_construction',
@@ -2482,10 +2482,11 @@ describe('Modem agent-first commands', () => {
         expect(error).toMatchObject({
             code: 'CLI_JQ_FAILED',
             idempotencyKey: 'jq-applied-key',
-            safeDetails: expect.objectContaining({ request_outcome: 'applied' }),
+            // jq stderr may only reflect the caller's expression and the response the caller was
+            // already owed on stdout, so the excerpt surfaces beside the applied-outcome facts.
+            safeDetails: expect.objectContaining({ request_outcome: 'applied', jq_stderr: 'private response reflection' }),
         });
         expect(JSON.stringify(requireCliExit(error).nextStep)).not.toContain(expression);
-        expect(JSON.stringify(error)).not.toContain('private response reflection');
     });
 
     it('moves over-budget JSON into a deterministic cache artifact', async () => {
