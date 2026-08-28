@@ -1961,7 +1961,13 @@ describe('Modem agent-first commands', () => {
     });
 
     it.each([
-        { name: 'an unauthorized response', failure: 'unauthorized', extraArguments: [], code: 'UNAUTHORIZED', nextAction: 'authenticate' },
+        {
+            name: 'an unauthorized response',
+            failure: 'unauthorized',
+            extraArguments: [],
+            code: 'CLI_AUTH_REQUIRED',
+            nextAction: 'authenticate',
+        },
         {
             name: 'a non-idempotent transport failure',
             failure: 'transport',

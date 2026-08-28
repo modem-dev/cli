@@ -1,4 +1,4 @@
-import { access, mkdir, mkdtemp, readdir, rm, stat, symlink } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { onTestFinished } from 'vitest';
@@ -14,7 +14,7 @@ describe('credential store', () => {
 
         expect(JSON.parse(io.files.get(TEST_CLI_CREDENTIAL_PATH) ?? '')).toEqual({ api_key: TEST_CLI_API_KEY });
         expect([...io.files.keys()]).toEqual([TEST_CLI_CREDENTIAL_PATH]);
-        expect(await readStoredCredential(io)).toEqual({ api_key: TEST_CLI_API_KEY });
+        expect(await readStoredCredential(io)).toEqual({ status: 'ok', credential: { api_key: TEST_CLI_API_KEY } });
     });
 
     it('writes the temporary file at 0600 and creates the credential directory at 0700', async () => {
@@ -54,7 +54,7 @@ describe('credential store', () => {
         expect((await stat(credentialDirectory)).mode & 0o777).toBe(0o700);
         expect((await stat(credentialPath)).mode & 0o777).toBe(0o600);
         expect(await readdir(credentialDirectory)).toEqual(['credentials.json']);
-        expect(await readStoredCredential(io)).toEqual({ api_key: TEST_CLI_API_KEY });
+        expect(await readStoredCredential(io)).toEqual({ status: 'ok', credential: { api_key: TEST_CLI_API_KEY } });
     });
 
     it.runIf(process.platform !== 'win32')('rejects a credential-directory symlink without chmodding or writing its target', async () => {
@@ -71,6 +71,24 @@ describe('credential store', () => {
         await expect(writeStoredCredential(io, TEST_CLI_API_KEY)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED' });
         expect((await stat(unrelatedDirectory)).mode & 0o777).toBe(0o755);
         await expect(access(path.join(unrelatedDirectory, 'credentials.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it.runIf(process.platform !== 'win32')('refuses to delete through a real symlinked credential directory', async () => {
+        const temporaryRoot = await mkdtemp(path.join(tmpdir(), 'modem-credential-unlink-'));
+        onTestFinished(async () => rm(temporaryRoot, { recursive: true, force: true }));
+        const temporaryHome = path.join(temporaryRoot, 'home');
+        const unrelatedDirectory = path.join(temporaryRoot, 'unrelated');
+        await mkdir(temporaryHome);
+        await mkdir(unrelatedDirectory, { mode: 0o700 });
+        const plantedCredential = path.join(unrelatedDirectory, 'credentials.json');
+        await writeFile(plantedCredential, JSON.stringify({ api_key: TEST_CLI_API_KEY }), { mode: 0o600 });
+        await symlink(unrelatedDirectory, path.join(temporaryHome, '.modem'), 'dir');
+        const processIo = createProcessCliIo(() => undefined);
+        const io = { ...processIo, env: { HOME: temporaryHome }, cwd: () => temporaryHome };
+
+        await expect(deleteStoredCredential(io)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_PATH_UNSAFE' });
+        // Logout removed nothing through the link, so the file outside the trusted path survives.
+        await access(plantedCredential);
     });
 
     it('resolves the credential path under HOME, never XDG_CONFIG_HOME', () => {
@@ -92,8 +110,24 @@ describe('credential store', () => {
         expect(await deleteStoredCredential(io)).toBe(false);
         await writeStoredCredential(io, TEST_CLI_API_KEY);
         expect(await deleteStoredCredential(io)).toBe(true);
-        expect(await readStoredCredential(io)).toBeUndefined();
+        expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'missing' });
         expect(await deleteStoredCredential(io)).toBe(false);
+    });
+
+    it('refuses to delete a credential through a symlinked directory ancestor', async () => {
+        const base = createTestCliIo({
+            env: { HOME: TEST_CLI_HOME },
+            files: { [TEST_CLI_CREDENTIAL_PATH]: JSON.stringify({ api_key: TEST_CLI_API_KEY }) },
+        });
+        const io = {
+            ...base,
+            inspectPath: async (candidate: string) =>
+                candidate.endsWith('/.modem') ? ({ kind: 'symlink', target: '/elsewhere' } as const) : base.inspectPath(candidate),
+        };
+
+        await expect(deleteStoredCredential(io)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_PATH_UNSAFE' });
+        // The credential is left in place rather than deleted through the unsafe path.
+        expect(io.files.get(TEST_CLI_CREDENTIAL_PATH)).toBeDefined();
     });
 
     it.each([
@@ -109,13 +143,13 @@ describe('credential store', () => {
             files: { [TEST_CLI_CREDENTIAL_PATH]: serialized },
         });
 
-        expect(await readStoredCredential(io)).toBeUndefined();
+        expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'invalid' });
     });
 
     it('returns no credential when the file is missing', async () => {
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
 
-        expect(await readStoredCredential(io)).toBeUndefined();
+        expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'missing' });
     });
 
     it.each([
@@ -143,7 +177,7 @@ describe('credential store', () => {
         };
 
         await expect(writeStoredCredential(failingIo, TEST_CLI_API_KEY)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED' });
-        expect(await readStoredCredential(io)).toEqual({ api_key: 'modem_previous' });
+        expect(await readStoredCredential(io)).toEqual({ status: 'ok', credential: { api_key: 'modem_previous' } });
         expect([...io.files.keys()]).toEqual([TEST_CLI_CREDENTIAL_PATH]);
     });
 

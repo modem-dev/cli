@@ -44,10 +44,15 @@ describe('resolveCliCredential', () => {
     });
 
     it.each([
-        ['missing', undefined],
-        ['malformed', '{"api_key":'],
-        ['invalid', JSON.stringify({ api_key: 'modem_stored', base_url: 'https://custom.example/v1' })],
-    ])('directs the user to login when the stored credential is %s', async (_condition, contents) => {
+        ['missing', undefined, 'missing', 'No Modem credential is stored; run `modem auth login`'],
+        ['malformed', '{"api_key":', 'invalid', 'Stored Modem credential is invalid; run `modem auth login`'],
+        [
+            'invalid',
+            JSON.stringify({ api_key: 'modem_stored', base_url: 'https://custom.example/v1' }),
+            'invalid',
+            'Stored Modem credential is invalid; run `modem auth login`',
+        ],
+    ])('directs the user to login when the stored credential is %s', async (_condition, contents, reason, message) => {
         const io = createTestCliIo({
             env: { HOME: TEST_CLI_HOME, MODEM_API_KEY: 'modem_environment' },
             files: contents === undefined ? {} : { [TEST_CLI_CREDENTIAL_PATH]: contents },
@@ -62,11 +67,29 @@ describe('resolveCliCredential', () => {
         }
 
         expect(failure).toBeInstanceOf(CliExit);
+        // A repairable reason names itself and offers the exact login recovery.
         expect(failure).toMatchObject({
             code: 'CLI_AUTH_REQUIRED',
             exitCode: 2,
-            message: 'Stored Modem credential is missing or invalid; run `modem auth login`',
+            message,
+            safeDetails: { reason },
             nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login'] },
+        } satisfies Partial<CliExit>);
+    });
+
+    it('identifies an unreadable credential without offering executable recovery', async () => {
+        const unreadableIo = {
+            ...createTestCliIo({ env: { HOME: TEST_CLI_HOME } }),
+            inspectPath: async () => ({ kind: 'other' }) as const,
+            readFile: async () => {
+                throw new Error('EACCES: permission denied');
+            },
+        };
+        await expect(resolveCliCredential(unreadableIo)).rejects.toMatchObject({
+            code: 'CLI_AUTH_REQUIRED',
+            exitCode: 2,
+            safeDetails: { reason: 'unreadable' },
+            nextStep: undefined,
         } satisfies Partial<CliExit>);
     });
 });

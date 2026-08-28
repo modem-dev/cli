@@ -64,6 +64,20 @@ interface SafeErrorBodyOmission extends OpaqueBodySummary {
 
 type SafeErrorDetails = DecodedJsonValue | OpaqueBodySummary | SafeErrorBodyOmission | undefined;
 
+/** Parses the recursive JSON values already-redacted failure details are made of. */
+const decodedJsonValueSchema: z.ZodType<DecodedJsonValue> = z.lazy(() =>
+    z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(decodedJsonValueSchema), z.record(z.string(), decodedJsonValueSchema)]),
+);
+
+/** Parses the keyed failure details a credential reason can be recorded beside. */
+const keyedSafeErrorDetailsSchema = z.record(z.string(), decodedJsonValueSchema);
+
+/** A 401's safe details: the credential reason beside whatever safe facts the response body yielded. */
+interface RejectedAuthDetails {
+    readonly reason: 'rejected';
+    readonly [name: string]: DecodedJsonValue | undefined;
+}
+
 interface ClassifiedApiExitDetails {
     code: string;
     status: number;
@@ -71,7 +85,7 @@ interface ClassifiedApiExitDetails {
     requestId?: string;
     retryable?: boolean;
     idempotencyKey?: string;
-    safeDetails?: SafeErrorDetails;
+    safeDetails?: SafeErrorDetails | RejectedAuthDetails;
     fieldIssues?: readonly CliFieldIssue[];
     nextStep?: CliNextStep;
 }
@@ -215,8 +229,11 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
     let nextStep = retryable ? (options.retryNextStep ?? options.nextStep) : options.nextStep;
     if (response.status === 401 && nextStep?.action !== 'authenticate') nextStep = createAuthenticationNextStep();
 
+    // A normal-command server 401 is the single public rejected-credential state. Raw `modem api` still
+    // preserves byte-faithful bytes: its wrapper writes the response body and reuses only the exit status.
+    const isRejectedAuth = response.status === 401;
     const exitDetails: ClassifiedApiExitDetails = {
-        code: serverError?.code ?? `HTTP_${response.status}`,
+        code: isRejectedAuth ? 'CLI_AUTH_REQUIRED' : (serverError?.code ?? `HTTP_${response.status}`),
         status: response.status,
         retryAfter,
         requestId,
@@ -225,7 +242,8 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
     };
     if (retryable) exitDetails.retryable = true;
     if (retryable && options.idempotencyKey !== undefined) exitDetails.idempotencyKey = options.idempotencyKey;
-    if (safeDetails !== undefined) exitDetails.safeDetails = safeDetails;
+    if (isRejectedAuth) exitDetails.safeDetails = createRejectedAuthDetails(safeDetails);
+    else if (safeDetails !== undefined) exitDetails.safeDetails = safeDetails;
 
     throw new CliExit(serverError?.message ?? `API request failed with status ${response.status}`, exitCode, exitDetails);
 }
@@ -284,6 +302,22 @@ function createSafeErrorDetails(
     if (decodedBody !== undefined) return redactDecodedJsonSecrets(decodedBody, secrets);
     if (response.rawText === '') return undefined;
     return summarizeOpaqueBody(response.headers, response.rawBytes ?? response.rawText, secrets);
+}
+
+/**
+ * Names the rejected-credential reason without discarding the response's own safe failure diagnostics.
+ *
+ * Section 11 adds `reason` to a 401; it does not narrow the failure protocol, so the already-redacted body
+ * facts survive under the same keys every other status uses. `reason` is written last so a server body can
+ * never redefine the CLI's own classification.
+ */
+function createRejectedAuthDetails(safeDetails: SafeErrorDetails): RejectedAuthDetails {
+    if (safeDetails === undefined) return { reason: 'rejected' };
+    const keyedDetails = keyedSafeErrorDetailsSchema.safeParse(safeDetails);
+    if (keyedDetails.success) return { ...keyedDetails.data, reason: 'rejected' };
+    // A non-object body reaches the envelope under `body`, exactly as every other status reports it.
+    const bodyValue = decodedJsonValueSchema.safeParse(safeDetails);
+    return bodyValue.success ? { body: bodyValue.data, reason: 'rejected' } : { reason: 'rejected' };
 }
 
 /** Converts oRPC's flattened Zod issues into redacted, bounded path/message pairs. */

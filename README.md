@@ -27,7 +27,7 @@ modem auth login
 
 Login opens `https://app.modem.dev/org/settings/api-keys?create=cli`. Sign in if needed; the existing create-key dialog opens with the name `Modem CLI`, where you choose an expiry, create the key, and copy it once. Return to the terminal and paste the key into the masked prompt. The CLI verifies it with `GET /v1/whoami` before replacing any existing credential. Pass `--no-open` to print that URL instead of opening a browser; it still prompts for the pasted key.
 
-The only credential source is `~/.modem/credentials.json`, containing exactly `{ "api_key": "modem_..." }`. The directory is mode `0700` and the file is mode `0600`; this CLI does not use an OS keychain.
+The only credential source is `~/.modem/credentials.json`, containing exactly `{ "api_key": "modem_..." }`. The directory is mode `0700` and the file is mode `0600`; this CLI does not use an OS keychain. An unavailable credential exits `2` with one `CLI_AUTH_REQUIRED` code and an `error.details.reason` (`missing`, `invalid`, `unreadable`, `insecure`, or `rejected` for a server 401); `modem auth login` recovery is offered only for the repairable reasons, and `modem auth logout` refuses to delete through an unsafe ancestor path. (Read-path filesystem checks — refusing a non-regular file, wrong owner, or group/other-readable mode, reported as `insecure` — are planned.)
 
 Interactive login is intentionally unavailable to agents and CI. Automation must securely provision that exact file under `HOME`, then verify it before work begins:
 

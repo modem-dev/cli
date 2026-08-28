@@ -154,8 +154,66 @@ describe('HTTP transport', () => {
             error = caught;
         }
 
-        expect(error).toMatchObject({ message: 'Bearer [REDACTED]', code: 'REJECTED' });
+        // A 401 is the public rejected-credential state, so the code is normalized and the reason is named
+        // beside the response's own safe details rather than replacing them.
+        expect(error).toMatchObject({ message: 'Bearer [REDACTED]', code: 'CLI_AUTH_REQUIRED' });
+        expect(requireCliExit(error).safeDetails).toEqual({
+            reason: 'rejected',
+            code: 'REJECTED',
+            message: 'Bearer [REDACTED]',
+        });
         expect(JSON.stringify(requireCliExit(error).safeDetails)).not.toContain('modem_test_key');
+    });
+
+    it('names the rejected reason beside an opaque 401 body without discarding its safe summary', () => {
+        let error: unknown;
+        try {
+            classifyApiResponse(
+                {
+                    status: 401,
+                    headers: new Headers({ 'Content-Type': 'text/plain' }),
+                    rawText: 'denied modem_test_key',
+                    parsedBody: undefined,
+                },
+                { secrets: ['modem_test_key'] },
+            );
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(requireCliExit(error).safeDetails).toMatchObject({ reason: 'rejected', content_type: 'text/plain' });
+        expect(JSON.stringify(requireCliExit(error).safeDetails)).not.toContain('modem_test_key');
+    });
+
+    it('reports the rejected reason for a 401 that carries no body at all', () => {
+        let error: unknown;
+        try {
+            classifyApiResponse({ status: 401, headers: new Headers(), rawText: '', parsedBody: undefined }, {});
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(requireCliExit(error).safeDetails).toEqual({ reason: 'rejected' });
+    });
+
+    it('never lets a 401 body redefine the CLI credential reason', () => {
+        let error: unknown;
+        const rawText = '{"reason":"missing","code":"REJECTED"}';
+        try {
+            classifyApiResponse(
+                {
+                    status: 401,
+                    headers: new Headers({ 'Content-Type': 'application/json' }),
+                    rawText,
+                    parsedBody: JSON.parse(rawText),
+                },
+                {},
+            );
+        } catch (caught) {
+            error = caught;
+        }
+
+        expect(requireCliExit(error).safeDetails).toMatchObject({ reason: 'rejected' });
     });
 
     it('bounds a large typed API error envelope while retaining early safe issues and explicitly truncating the rest', () => {

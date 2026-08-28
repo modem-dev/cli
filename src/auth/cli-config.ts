@@ -1,7 +1,7 @@
 import { inspect } from 'node:util';
 import { CliExit, createAuthenticationNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import { readStoredCredential } from './credential-store.ts';
+import { readStoredCredential, type CredentialFailureReason } from './credential-store.ts';
 
 /** The fixed production API root used by every CLI request. */
 export const MODEM_PRODUCTION_API_URL = 'https://api.modem.dev/v1/';
@@ -33,14 +33,36 @@ export class RedactedCredential {
     }
 }
 
+/** Reasons whose state `modem auth login` can safely repair, so an executable recovery command is offered. */
+const REPAIRABLE_CREDENTIAL_REASONS = new Set<CredentialFailureReason>(['missing', 'invalid']);
+
+/** Human-safe message for each unavailable-credential reason; none reveals credential material. */
+const CREDENTIAL_FAILURE_MESSAGES = {
+    missing: 'No Modem credential is stored; run `modem auth login`',
+    invalid: 'Stored Modem credential is invalid; run `modem auth login`',
+    unreadable: 'Stored Modem credential could not be read',
+    insecure: 'Stored Modem credential path is unsafe to read',
+} satisfies Record<CredentialFailureReason, string>;
+
 /** Resolves the sole file credential without consulting environment overrides, flags, or standard input. */
 export async function resolveCliCredential(io: CliIo): Promise<RedactedCredential> {
-    const storedCredential = await readStoredCredential(io);
-    if (storedCredential === undefined) {
-        throw new CliExit('Stored Modem credential is missing or invalid; run `modem auth login`', 2, {
+    const result = await readStoredCredential(io);
+    if (result.status === 'ok') return new RedactedCredential(result.credential.api_key);
+    throw createCredentialAuthRequired(result.reason);
+}
+
+/** Maps an unavailable-credential reason to `CLI_AUTH_REQUIRED`, offering login recovery only when it can repair. */
+function createCredentialAuthRequired(reason: CredentialFailureReason): CliExit {
+    // Unsafe or unreadable paths identify the reason safely but omit executable recovery, since login cannot repair them.
+    if (REPAIRABLE_CREDENTIAL_REASONS.has(reason)) {
+        return new CliExit(CREDENTIAL_FAILURE_MESSAGES[reason], 2, {
             code: 'CLI_AUTH_REQUIRED',
+            safeDetails: { reason },
             nextStep: createAuthenticationNextStep(),
         });
     }
-    return new RedactedCredential(storedCredential.api_key);
+    return new CliExit(CREDENTIAL_FAILURE_MESSAGES[reason], 2, {
+        code: 'CLI_AUTH_REQUIRED',
+        safeDetails: { reason },
+    });
 }

@@ -29,6 +29,21 @@ const storedCredentialSchema = z.strictObject({
 
 type StoredCredential = z.infer<typeof storedCredentialSchema>;
 
+/**
+ * Why a stored credential could not be used, mapped to the public `error.details.reason`.
+ *
+ * `missing` — no file; `invalid` — present but not a valid one-field record; `unreadable` — the file
+ * could not be read; `insecure` — the path is unsafe to read (a symlink leaf that could redirect it).
+ * (POSIX owner and group/other-readable mode checks are deferred; they need file-stat surface the IO
+ * boundary does not yet expose.)
+ */
+export type CredentialFailureReason = 'missing' | 'invalid' | 'unreadable' | 'insecure';
+
+/** The stored credential, or the reason it is unavailable. */
+export type CredentialReadResult =
+    | { readonly status: 'ok'; readonly credential: StoredCredential }
+    | { readonly status: 'error'; readonly reason: CredentialFailureReason };
+
 /** Resolves the sole credential path under the user's home directory. */
 export function resolveCredentialFilePath(io: CliIo): string {
     const home = io.env.HOME?.trim();
@@ -40,14 +55,31 @@ export function resolveCredentialFilePath(io: CliIo): string {
     return path.join(home, CREDENTIAL_DIRECTORY_NAME, CREDENTIAL_FILE_NAME);
 }
 
-/** Reads the stored credential. Returns `undefined` when the file is missing, unreadable, or invalid. */
-export async function readStoredCredential(io: CliIo): Promise<StoredCredential | undefined> {
+/**
+ * Reads the stored credential, classifying why it is unavailable so callers can report a stable reason.
+ *
+ * The `missing` check is advisory only; the read itself is by path. Refusing a non-regular file, symlink,
+ * wrong POSIX owner, or group/other-readable mode requires no-follow, stat-carrying IO the boundary does
+ * not yet expose, so it is deferred — a separately checked-then-read symlink guard would only add a racy
+ * TOCTOU window, not real safety. `insecure` is reserved in the taxonomy for that follow-up.
+ */
+export async function readStoredCredential(io: CliIo): Promise<CredentialReadResult> {
     const credentialPath = resolveCredentialFilePath(io);
+    const state = await io.inspectPath(credentialPath).catch(() => undefined);
+    if (state?.kind === 'missing') return { status: 'error', reason: 'missing' };
+
+    let serialized: string;
     try {
-        return parseStoredCredential(await io.readFile(credentialPath));
+        serialized = await io.readFile(credentialPath);
     } catch {
-        return undefined;
+        // A credential that vanished between the check and the read is simply missing, not unreadable, so
+        // re-inspect before withholding the login recovery a missing credential is owed.
+        const recheck = await io.inspectPath(credentialPath).catch(() => undefined);
+        return { status: 'error', reason: recheck?.kind === 'missing' ? 'missing' : 'unreadable' };
     }
+    const credential = parseStoredCredential(serialized);
+    if (credential === undefined) return { status: 'error', reason: 'invalid' };
+    return { status: 'ok', credential };
 }
 
 /** Validates and atomically persists one API key under the strict one-field credential schema. */
@@ -61,6 +93,16 @@ export async function deleteStoredCredential(io: CliIo): Promise<boolean> {
     const credentialPath = resolveCredentialFilePath(io);
     const state = await io.inspectPath(credentialPath).catch(() => ({ kind: 'missing' }) as const);
     if (state.kind === 'missing') return false;
+    // Refuse deletion through an unsafe ancestor path so logout cannot be redirected outside the trusted path.
+    try {
+        await assertCredentialDirectoryIsSafe(io, credentialPath);
+    } catch (cause) {
+        throw new CliExit(`Refusing to delete a Modem credential through an unsafe path: ${credentialPath}`, 1, {
+            code: 'CLI_CREDENTIAL_PATH_UNSAFE',
+            safeDetails: { path: credentialPath },
+            cause,
+        });
+    }
     await io.removeFile(credentialPath);
     return true;
 }
