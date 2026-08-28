@@ -196,8 +196,12 @@ function registerAgentEndpointCommand(
     if (definition.sideEffect === 'mutation') addMutationOptions(command);
     if (definition.paginated) {
         command
-            .option('--page <number>', 'page number for one-page reads', parsePositiveInteger)
-            .option('--limit <number>', 'page size, capped by the API at 100', parsePositiveInteger)
+            .option(
+                '--page <number>',
+                describePaginationOption(definition.inputSchema, 'page', 'page number for one-page reads'),
+                parsePositiveInteger,
+            )
+            .option('--limit <number>', describePaginationOption(definition.inputSchema, 'limit', 'page size'), parsePositiveInteger)
             .option('--all', 'fetch every page in one JSON result');
     }
     if (pathParameter === undefined) {
@@ -849,7 +853,11 @@ async function resolveAgentCommandInput(
     try {
         result = agentJsonObjectSchema.safeParse(JSON.parse(rawText));
     } catch {
-        throw new CliExit('Command input must be a valid JSON object', 3, { code: 'CLI_INPUT_JSON_INVALID' });
+        // Malformed JSON gets the exact describe recovery so the caller can re-read the input shape.
+        throw new CliExit('Command input must be a valid JSON object', 3, {
+            code: 'CLI_INPUT_JSON_INVALID',
+            nextStep: describeCommandNextStep(definition),
+        });
     }
     assertRecoveryInputSha256(rawText, expectedSha256, 'Command input');
     if (!result.success) {
@@ -929,6 +937,42 @@ function resolveAgentCommandPath(definition: AgentCommandDefinition, pathId: str
     if (pathParameter === undefined) return definition.path;
     if (pathId === undefined) throw new CliExit(`Missing path identifier: ${pathParameter.name}`, 3, { code: 'CLI_PATH_ID_REQUIRED' });
     return definition.path.replace(`{${pathParameter.name}}`, encodeURIComponent(pathId));
+}
+
+/** Reads one numeric constraint (such as a limit's `maximum`) from a bundled property schema, if present. */
+function getSchemaNumericConstraint(
+    schema: AgentCommandDefinition['inputSchema'],
+    property: string,
+    constraint: string,
+): number | undefined {
+    const schemaObject = agentJsonObjectSchema.safeParse(schema);
+    if (!schemaObject.success) return undefined;
+    const properties = agentJsonObjectSchema.safeParse(schemaObject.data.properties);
+    if (!properties.success) return undefined;
+    const propertySchema = agentJsonObjectSchema.safeParse(properties.data[property]);
+    if (!propertySchema.success) return undefined;
+    const value = z.number().safeParse(propertySchema.data[constraint]);
+    return value.success ? value.data : undefined;
+}
+
+/** Composes a pagination option's help from its bundled property schema: default, lower bound, and cap when present. */
+function describePaginationOption(schema: AgentCommandDefinition['inputSchema'], property: string, baseLabel: string): string {
+    const facts: string[] = [];
+    const defaultValue = getSchemaNumericConstraint(schema, property, 'default');
+    if (defaultValue !== undefined) facts.push(`default ${defaultValue}`);
+    const minimum = getSchemaPropertyMinimum(schema, property);
+    if (minimum !== undefined) facts.push(`minimum ${minimum}`);
+    const maximum = getSchemaNumericConstraint(schema, property, 'maximum');
+    if (maximum !== undefined) facts.push(`max ${maximum}`);
+    return facts.length === 0 ? baseLabel : `${baseLabel} (${facts.join(', ')})`;
+}
+
+/** Resolves a property's inclusive integer lower bound from either `minimum` or `exclusiveMinimum`. */
+function getSchemaPropertyMinimum(schema: AgentCommandDefinition['inputSchema'], property: string): number | undefined {
+    const inclusive = getSchemaNumericConstraint(schema, property, 'minimum');
+    if (inclusive !== undefined) return inclusive;
+    const exclusive = getSchemaNumericConstraint(schema, property, 'exclusiveMinimum');
+    return exclusive === undefined ? undefined : exclusive + 1;
 }
 
 /** Parses a positive integer Commander option without accepting partial numeric strings. */

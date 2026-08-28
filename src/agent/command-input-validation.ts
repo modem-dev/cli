@@ -26,8 +26,45 @@ addFormats(ajv, {
     formats: ['date-time', 'email', 'uri', 'uuid'],
 });
 
+/** Semantic-search inputs kept in the bundled schema but not yet a supported public capability. */
+const UNAVAILABLE_SEMANTIC_SEARCH_FIELDS = ['embeddingSearch', 'minSimilarity'];
+
+/** Reads the declared property names of an object JSON Schema without asserting the schema's runtime shape. */
+const declaredPropertiesSchema = z.object({ properties: z.record(z.string(), z.unknown()).optional() });
+
+/** True only for the operation whose bundled schema carries the semantic-search fields (the topic-list schema). */
+function schemaDeclaresSemanticSearch(inputSchema: AgentCommandDefinition['inputSchema']): boolean {
+    const parsed = declaredPropertiesSchema.safeParse(inputSchema);
+    const properties = parsed.success ? parsed.data.properties : undefined;
+    if (properties === undefined) return false;
+    return UNAVAILABLE_SEMANTIC_SEARCH_FIELDS.some((field) => Object.hasOwn(properties, field));
+}
+
+/**
+ * Rejects semantic-search inputs locally, before authentication or any network access.
+ *
+ * The bundled topic-list schema still carries `embeddingSearch`, `minSimilarity`, and a `similarity` sort so the
+ * contract stays faithful to the OpenAPI document, but the capability is not yet supported, so these are refused
+ * with a stable unavailable-capability error rather than sent. The check is scoped to the operation whose schema
+ * declares these fields; every other command reaches its own schema-validation result.
+ */
+function assertSemanticSearchUnavailable(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): void {
+    if (input === undefined) return;
+    if (!schemaDeclaresSemanticSearch(definition.inputSchema)) return;
+    const unavailable = UNAVAILABLE_SEMANTIC_SEARCH_FIELDS.filter((field) => Object.hasOwn(input, field));
+    const sortByResult = z.string().safeParse(input.sortBy);
+    if (sortByResult.success && sortByResult.data === 'similarity') unavailable.push('sortBy=similarity');
+    if (unavailable.length === 0) return;
+    throw new CliExit(`Semantic search is not an available capability for ${definition.command}`, 3, {
+        code: 'CLI_CAPABILITY_UNAVAILABLE',
+        safeDetails: { capability: 'semantic_search', fields: unavailable },
+        nextStep: describeCommandNextStep(definition),
+    });
+}
+
 /** Validates command input against the exact JSON Schema bundled from the public OpenAPI document. */
 export function assertAgentCommandInput(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): void {
+    assertSemanticSearchUnavailable(definition, input);
     const validator = getCommandInputValidator(definition);
     const candidate = input ?? {};
     const schemaValid = validator(candidate);
@@ -51,8 +88,19 @@ function isOperationSemanticSchemaKeyword(keyword: string): boolean {
 function throwInputValidationFailure(definition: AgentCommandDefinition, fieldIssues: readonly CliFieldIssue[]): never {
     throw new CliExit(`Command input does not match the ${definition.command} schema`, 3, {
         code: 'CLI_INPUT_VALIDATION_FAILED',
-        fieldIssues,
+        fieldIssues: dedupeFieldIssues(fieldIssues),
         nextStep: describeCommandNextStep(definition),
+    });
+}
+
+/** Collapses identical validation issues so a caller sees each distinct problem once. */
+function dedupeFieldIssues(fieldIssues: readonly CliFieldIssue[]): readonly CliFieldIssue[] {
+    const seen = new Set<string>();
+    return fieldIssues.filter((issue) => {
+        const key = JSON.stringify(issue);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
     });
 }
 

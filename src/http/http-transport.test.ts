@@ -107,6 +107,27 @@ describe('HTTP transport', () => {
         expect(String(error)).not.toContain(secret);
     });
 
+    it('never marks a 501 as retryable or attaches retry guidance', () => {
+        let error: unknown;
+        try {
+            classifyApiResponse(
+                {
+                    status: 501,
+                    headers: new Headers({ 'Content-Type': 'application/json' }),
+                    rawText: '{"code":"NOT_IMPLEMENTED","message":"Not implemented"}',
+                    parsedBody: { code: 'NOT_IMPLEMENTED', message: 'Not implemented' },
+                },
+                { retryNextStep: { action: 'retry_request', argv: ['modem', 'topics', 'list'] } },
+            );
+        } catch (caught) {
+            error = caught;
+        }
+        const cliError = requireCliExit(error);
+        expect(cliError.retryable).toBeUndefined();
+        expect(cliError.nextStep).toBeUndefined();
+        expect(cliError.exitCode).toBe(1);
+    });
+
     it('omits opaque error bodies and carries only digest metadata', () => {
         let error: unknown;
         try {

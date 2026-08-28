@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { createModemCliCommand } from '../commands/api-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
-import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, type TestCliIo } from '../core/test-cli-io.ts';
+import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, TEST_CLI_HOME, type TestCliIo } from '../core/test-cli-io.ts';
 import { MAX_HTTP_RESPONSE_BODY_BYTES, type CliFetch } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
 import { writeBoundedCliFailure } from '../output/command-output.ts';
@@ -1004,6 +1004,112 @@ describe('Modem agent-first commands', () => {
             ]),
         ).rejects.toMatchObject({ code: 'CLI_PATH_PARAMETER_VALIDATION_FAILED' });
         expect(getRecoveryArtifactPaths(io)).toEqual([]);
+    });
+
+    it('rejects semantic search inputs with an unavailable-capability error before fetch', async () => {
+        const io = createAuthenticatedTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        for (const input of ['{"embeddingSearch":"billing"}', '{"minSimilarity":0.9}', '{"sortBy":"similarity"}']) {
+            await expect(command.parseAsync(['node', 'modem', 'topics', 'list', '--input', input])).rejects.toMatchObject({
+                code: 'CLI_CAPABILITY_UNAVAILABLE',
+                exitCode: 3,
+                safeDetails: { capability: 'semantic_search' },
+                nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'list'] },
+            } satisfies Partial<CliExit>);
+        }
+        expect(fetchCalls).toBe(0);
+    });
+
+    it('rejects semantic search before authentication, not after it', async () => {
+        // No credential is stored, so reaching authentication first would surface CLI_AUTH_REQUIRED instead.
+        const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'topics', 'list', '--input', '{"embeddingSearch":"billing"}']),
+        ).rejects.toMatchObject({ code: 'CLI_CAPABILITY_UNAVAILABLE', exitCode: 3 } satisfies Partial<CliExit>);
+    });
+
+    it('leaves semantic-search fields on other operations to their own schema validation', async () => {
+        const io = createAuthenticatedTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'companies', 'list', '--input', '{"embeddingSearch":"x"}']),
+        ).rejects.toMatchObject({
+            code: 'CLI_INPUT_VALIDATION_FAILED',
+            exitCode: 3,
+        } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
+    });
+
+    it('derives each paginated command page and limit help from its own bundled schema', () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        const readPaginationHelp = (resource: string): Record<string, string | undefined> => {
+            const listCommand = command.commands
+                .find((child) => child.name() === resource)
+                ?.commands.find((child) => child.name() === 'list');
+            const options = listCommand?.options ?? [];
+            return Object.fromEntries(options.map((option) => [option.long, option.description]));
+        };
+
+        // The caps and defaults differ per operation, so shared constants cannot produce both of these.
+        expect(readPaginationHelp('topics')).toMatchObject({
+            '--page': 'page number for one-page reads (default 1, minimum 1)',
+            '--limit': 'page size (default 10, minimum 1, max 100)',
+        });
+        expect(readPaginationHelp('companies')).toMatchObject({
+            '--page': 'page number for one-page reads (default 1, minimum 1)',
+            '--limit': 'page size (default 50, minimum 1, max 100)',
+        });
+    });
+
+    it('reports one field issue per distinct validation problem', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        let error: unknown;
+        try {
+            await command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'merge',
+                '--input',
+                '{"targetTopicId":"11111111-1111-4111-8111-111111111111","sourceTopicIds":["not-a-uuid"]}',
+            ]);
+        } catch (caught) {
+            error = caught;
+        }
+
+        // The bundled schema declares two identical uuid branches, so the format issue arrives twice.
+        expect(requireCliExit(error).fieldIssues).toEqual([
+            { path: '/sourceTopicIds/0', message: 'must match format "uuid"', code: 'format' },
+            { path: '/sourceTopicIds/0', message: 'must match a schema in anyOf', code: 'anyOf' },
+        ]);
+    });
+
+    it('gives malformed JSON input an exact describe recovery command', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await expect(
+            command.parseAsync(['node', 'modem', 'topics', 'update', '11111111-1111-4111-8111-111111111111', '--input', '{not json']),
+        ).rejects.toMatchObject({
+            code: 'CLI_INPUT_JSON_INVALID',
+            nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] },
+        } satisfies Partial<CliExit>);
     });
 
     it('rejects invalid nested query values locally with JSON Schema field issues', async () => {

@@ -379,6 +379,8 @@ function approximateFieldIssueBytes(issue: CliFieldIssue): number {
 
 /** Marks statuses where an idempotent or idempotency-keyed retry can reasonably recover. */
 function isRetryableHttpStatus(status: number): boolean {
+    // 501 Not Implemented is a permanent capability gap, never a transient failure, so it is never retried.
+    if (status === 501) return false;
     return status === 408 || status === 429 || status >= 500;
 }
 
