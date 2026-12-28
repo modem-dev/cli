@@ -42,7 +42,6 @@ import {
     parseDecodedJsonText,
     percentEncodedTextContainsKnownSecret,
     summarizeOpaqueBody,
-    type DecodedJsonValue,
     type OpaqueBodySummary,
 } from '../safety/secret-redaction.ts';
 
@@ -88,41 +87,8 @@ interface SafeDryRunBody extends Omit<OpaqueBodySummary, 'content_type'> {
     readonly kind: RawApiDryRunBodyKind;
 }
 
-/** Maximum request-derived values added to exact response redaction for one raw request. */
-const MAX_REQUEST_DERIVED_SECRET_COUNT = 128;
-
-/** Maximum total UTF-8 bytes of request-derived values added to response redaction. */
-const MAX_REQUEST_DERIVED_SECRET_BYTES = 32 * 1024;
-
-/** Maximum decoded JSON nodes inspected while collecting request-derived response secrets. */
-const MAX_REQUEST_SECRET_VISITED_NODES = 10_000;
-
-/** Shortest sensitive named value that can be safely replaced as a response substring. */
-const MIN_SAFE_RESPONSE_SECRET_CHARACTERS = 8;
-
-/** Shortest ordinary value considered distinctive enough for reflected-response redaction. */
-const MIN_ORDINARY_RESPONSE_SECRET_CHARACTERS = 12;
-
-/** Minimum Shannon entropy per character required before an ordinary value is treated as secret-like. */
-const MIN_ORDINARY_RESPONSE_SECRET_ENTROPY_BITS = 3;
-
-/** Maximum prefix length inspected while classifying ordinary candidate entropy. */
-const MAX_RESPONSE_SECRET_ENTROPY_SAMPLE_CHARACTERS = 256;
-
-/** Maximum percent-decoding passes used to recover a response-reflected path segment. */
-const MAX_RESPONSE_SECRET_PATH_DECODING_PASSES = 8;
-
-/** Whitespace-delimited opaque body values retained with their internal punctuation intact. */
-const OPAQUE_REQUEST_BODY_WHITESPACE_TOKEN_PATTERN = /\S+/gu;
-
-/** Structural separators used to recover opaque body values without surrounding syntax. */
-const OPAQUE_REQUEST_BODY_STRUCTURAL_TOKEN_PATTERN = /[^\s&=,;:"'{}()[\]<>]+/gu;
-
-type LiveResponseSecretSource = 'body' | 'form' | 'header' | 'opaque-body' | 'path' | 'query';
-
-type DerivedResponseSecretSource = Exclude<LiveResponseSecretSource, 'header'>;
-
-type RetainDerivedResponseSecret = (value: string, source: DerivedResponseSecretSource, sensitiveName: boolean) => void;
+/** Shortest sensitive header value redacted from responses; a shorter one would match unrelated response text. */
+const MIN_REDACTABLE_HEADER_VALUE_CHARACTERS = 8;
 
 interface ApiDryRunRequestPayload {
     method: string;
@@ -210,7 +176,7 @@ Examples:
                     ? await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256)
                     : execution.bodyFromManifest;
             applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
-            const requestSecrets = collectLiveResponseSecrets(headers, execution.header, session.secrets, requestUrl, body);
+            const requestSecrets = collectLiveResponseSecrets(headers, execution.header, session.secrets);
             // Read the session's secrets again after the request: a person's token may have rotated while it was sent.
             const responseSecrets = (): string[] => [...requestSecrets, ...session.secrets];
             let expectedOrganizationId = execution.expectedOrgId;
@@ -345,7 +311,7 @@ function classifyRawApiResponse(
     }
 }
 
-/** Detects direct and JSON-escaped reflections before a raw failure body can expose request secrets. */
+/** Detects direct and JSON-escaped reflections before a raw failure body can expose the credential or a sensitive header value. */
 function rawApiResponseContainsKnownSecret(response: CliHttpResponse, secrets: readonly string[]): boolean {
     const responseTexts = [response.rawText];
     if (response.rawBytes !== undefined) {
@@ -356,7 +322,7 @@ function rawApiResponseContainsKnownSecret(response: CliHttpResponse, secrets: r
     return responseTexts.some((responseText) => rawApiResponseTextContainsKnownSecret(responseText, secrets));
 }
 
-/** Checks one decoded representation for direct, JSON-decoded, or JSON-escaped request secrets. */
+/** Checks one decoded representation for direct, JSON-decoded, or JSON-escaped known secrets. */
 function rawApiResponseTextContainsKnownSecret(responseText: string, secrets: readonly string[]): boolean {
     if (secrets.some((secret) => secret.length > 0 && responseText.includes(secret))) return true;
     if (percentEncodedTextContainsKnownSecret(responseText, secrets)) return true;
@@ -555,9 +521,6 @@ function classifyRawApiDryRunBodyKind(headers: Headers): RawApiDryRunBodyKind {
     return 'other';
 }
 
-/** Conventional credential-bearing query parameter and body field names. Shared so the URL, the body, and the argv agree. */
-const SENSITIVE_NAME_PATTERN = /(?:api[_-]?key|authorization|credential|password|secret|token)/iu;
-
 /** Conventional credential-bearing header names. `cookie` only ever appears as a header. */
 const SENSITIVE_HEADER_NAME_PATTERN = /(?:api[_-]?key|authorization|cookie|credential|password|secret|token)/iu;
 
@@ -566,280 +529,34 @@ function isSensitiveHeaderName(name: string): boolean {
     return SENSITIVE_HEADER_NAME_PATTERN.test(name);
 }
 
-/** Collects a complete bounded set of secret-like request values or rejects the request before transport. */
+/**
+ * Collects the exact values redacted from a raw API response: the session's credentials and the values of
+ * credential-bearing request headers, each with its percent-encoded spellings.
+ *
+ * Repeated headers contribute both their combined value and each original entry. Paths, query values, and
+ * bodies are ordinary data and contribute nothing.
+ */
 function collectLiveResponseSecrets(
     headers: Headers,
     originalHeaderEntries: readonly string[],
     credentialSecrets: readonly string[],
-    requestUrl: URL,
-    body: string | undefined,
 ): string[] {
-    const secrets = new Set(credentialSecrets.flatMap((secret) => [secret, ...createPercentEncodedSecretVariants(secret)]));
-    for (const [name, value] of headers.entries()) {
-        if (!value || !isSensitiveHeaderName(name)) continue;
-        assertSafeSensitiveResponseSecret(value, 'header');
-        secrets.add(value);
-        for (const encodedValue of createPercentEncodedSecretVariants(value)) secrets.add(encodedValue);
-    }
-    for (const headerEntry of originalHeaderEntries) {
+    const originalHeaders = originalHeaderEntries.map((headerEntry): [string, string] => {
         const separatorIndex = headerEntry.indexOf(':');
-        const name = headerEntry.slice(0, separatorIndex).trim();
-        const value = headerEntry.slice(separatorIndex + 1).trim();
-        if (!value || !isSensitiveHeaderName(name)) continue;
-        assertSafeSensitiveResponseSecret(value, 'header');
-        secrets.add(value);
-        for (const encodedValue of createPercentEncodedSecretVariants(value)) secrets.add(encodedValue);
-    }
-    let retainedDerivedSecretBytes = 0;
-    let retainedDerivedSecretCount = 0;
-    const retainBoundedSecret = (value: string) => {
-        if (secrets.has(value)) return;
-        const valueBytes = Buffer.byteLength(value);
-        if (retainedDerivedSecretCount >= MAX_REQUEST_DERIVED_SECRET_COUNT) {
-            throw new CliExit('Raw API response-secret candidate count exceeded its safe limit; request was not sent', 3, {
-                code: 'CLI_API_RESPONSE_SECRET_COUNT_LIMIT',
-                safeDetails: { maximum_candidates: MAX_REQUEST_DERIVED_SECRET_COUNT },
-            });
-        }
-        if (retainedDerivedSecretBytes + valueBytes > MAX_REQUEST_DERIVED_SECRET_BYTES) {
-            throw new CliExit('Raw API response-secret candidate bytes exceeded their safe limit; request was not sent', 3, {
-                code: 'CLI_API_RESPONSE_SECRET_BYTES_LIMIT',
-                safeDetails: { maximum_bytes: MAX_REQUEST_DERIVED_SECRET_BYTES },
-            });
-        }
-        secrets.add(value);
-        retainedDerivedSecretCount += 1;
-        retainedDerivedSecretBytes += valueBytes;
-    };
-    const retainDerivedSecret: RetainDerivedResponseSecret = (value, source, sensitiveName) => {
-        if (!value) return;
-        if (sensitiveName) {
-            assertSafeSensitiveResponseSecret(value, source);
-        } else if (!shouldRetainOrdinaryResponseSecret(value, source)) {
-            return;
-        }
-        retainBoundedSecret(value);
-        for (const encodedValue of createPercentEncodedSecretVariants(value)) retainBoundedSecret(encodedValue);
-    };
-
-    for (const [name, value] of requestUrl.searchParams.entries()) {
-        const sensitiveName = SENSITIVE_NAME_PATTERN.test(name);
-        retainDerivedSecret(value, 'query', sensitiveName);
-    }
-    collectExactRequestQuerySecrets(requestUrl, retainDerivedSecret);
-    collectRequestPathSecrets(requestUrl, retainDerivedSecret);
-    if (body !== undefined) collectRequestBodySecrets(headers, body, retainDerivedSecret);
-    return [...secrets];
+        return [headerEntry.slice(0, separatorIndex).trim(), headerEntry.slice(separatorIndex + 1).trim()];
+    });
+    const sensitiveHeaderValues = [...headers.entries(), ...originalHeaders]
+        .filter(([name, value]) => isSensitiveHeaderName(name) && value.length >= MIN_REDACTABLE_HEADER_VALUE_CHARACTERS)
+        .map(([, value]) => value);
+    const secrets = [...credentialSecrets, ...sensitiveHeaderValues];
+    return [...new Set(secrets.flatMap((secret) => [secret, ...createPercentEncodedSecretVariants(secret)]))];
 }
 
-/** Returns canonical URI and form encodings that servers commonly use when reflecting request values. */
+/** Returns canonical URI and form encodings that servers commonly use when reflecting a secret. */
 function createPercentEncodedSecretVariants(value: string): string[] {
     const variants = new Set([encodeURIComponent(value), new URLSearchParams([['value', value]]).toString().slice('value='.length)]);
     variants.delete(value);
     return [...variants];
-}
-
-/** Retains the exact query-value spelling because URL parsing preserves non-canonical percent escapes. */
-function collectExactRequestQuerySecrets(requestUrl: URL, retainSecret: RetainDerivedResponseSecret): void {
-    for (const queryEntry of requestUrl.search.slice(1).split('&')) {
-        if (!queryEntry) continue;
-        const separatorIndex = queryEntry.indexOf('=');
-        const encodedName = separatorIndex === -1 ? queryEntry : queryEntry.slice(0, separatorIndex);
-        const encodedValue = separatorIndex === -1 ? '' : queryEntry.slice(separatorIndex + 1);
-        if (!encodedValue) continue;
-        let decodedName = encodedName;
-        try {
-            decodedName = decodeURIComponent(encodedName.replaceAll('+', ' '));
-        } catch {
-            // The URL can preserve malformed escapes. The encoded name still supports conservative sensitivity matching.
-        }
-        retainSecret(encodedValue, 'query', SENSITIVE_NAME_PATTERN.test(decodedName));
-    }
-}
-
-/** Rejects sensitive named values too short to redact without corrupting unrelated response text. */
-function assertSafeSensitiveResponseSecret(value: string, source: LiveResponseSecretSource): void {
-    if (value.length >= MIN_SAFE_RESPONSE_SECRET_CHARACTERS) return;
-    throw new CliExit('Raw API sensitive value is too short for safe response redaction; request was not sent', 3, {
-        code: 'CLI_API_RESPONSE_SECRET_TOO_SHORT',
-        safeDetails: { minimum_characters: MIN_SAFE_RESPONSE_SECRET_CHARACTERS, source },
-    });
-}
-
-/** Retains explicit path/opaque-body values by length and structured ordinary values only when distinctive. */
-function shouldRetainOrdinaryResponseSecret(value: string, source: DerivedResponseSecretSource): boolean {
-    if (value.length < MIN_ORDINARY_RESPONSE_SECRET_CHARACTERS) return false;
-    if (source === 'path' || source === 'opaque-body') return true;
-    return hasDistinctiveResponseSecretEntropy(value);
-}
-
-/** Reports whether an ordinary structured value has enough entropy for safe exact-substring redaction. */
-function hasDistinctiveResponseSecretEntropy(value: string): boolean {
-    const sampleLength = Math.min(value.length, MAX_RESPONSE_SECRET_ENTROPY_SAMPLE_CHARACTERS);
-    const characterCounts = new Map<string, number>();
-    for (let index = 0; index < sampleLength; index += 1) {
-        const character = value[index];
-        if (character !== undefined) characterCounts.set(character, (characterCounts.get(character) ?? 0) + 1);
-    }
-    let entropyBits = 0;
-    for (const count of characterCounts.values()) {
-        const probability = count / sampleLength;
-        entropyBits -= probability * Math.log2(probability);
-    }
-    return entropyBits >= MIN_ORDINARY_RESPONSE_SECRET_ENTROPY_BITS;
-}
-
-/** Retains encoded and safely decoded pathname segments that a server may reflect in its response. */
-function collectRequestPathSecrets(requestUrl: URL, retainSecret: RetainDerivedResponseSecret): void {
-    for (const encodedSegment of requestUrl.pathname.split('/')) {
-        if (!encodedSegment) continue;
-        retainSecret(encodedSegment, 'path', false);
-        let decodedSegment = encodedSegment;
-        for (let decodePass = 0; decodePass < MAX_RESPONSE_SECRET_PATH_DECODING_PASSES; decodePass += 1) {
-            let nextDecodedSegment: string;
-            try {
-                nextDecodedSegment = decodeURIComponent(decodedSegment);
-            } catch {
-                break;
-            }
-            if (nextDecodedSegment === decodedSegment) break;
-            retainSecret(nextDecodedSegment, 'path', false);
-            decodedSegment = nextDecodedSegment;
-        }
-    }
-}
-
-/** Dispatches request bodies to JSON, form, or bounded opaque-text candidate collection. */
-function collectRequestBodySecrets(headers: Headers, body: string, retainSecret: RetainDerivedResponseSecret): void {
-    const contentType = headers.get('Content-Type');
-    const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
-    if (mediaType === 'application/x-www-form-urlencoded') {
-        collectOpaqueRequestStringSecrets(body, retainSecret, 'form');
-        for (const [name, value] of new URLSearchParams(body).entries()) {
-            retainSecret(name, 'form', false);
-            retainSecret(value, 'form', SENSITIVE_NAME_PATTERN.test(name));
-        }
-        return;
-    }
-    collectDecodedRequestSecrets(body, retainSecret);
-}
-
-/** Retains one form or opaque body plus delimiter-separated tokens under the shared candidate limits. */
-function collectOpaqueRequestStringSecrets(body: string, retainSecret: RetainDerivedResponseSecret, source: 'form' | 'opaque-body'): void {
-    retainSecret(body, source, false);
-    for (const tokenPattern of [OPAQUE_REQUEST_BODY_WHITESPACE_TOKEN_PATTERN, OPAQUE_REQUEST_BODY_STRUCTURAL_TOKEN_PATTERN]) {
-        for (const tokenMatch of body.matchAll(tokenPattern)) {
-            const token = tokenMatch[0];
-            if (token !== body) retainSecret(token, source, false);
-        }
-    }
-}
-
-interface PendingRequestSecretValue {
-    readonly kind: 'value';
-    readonly sensitiveName: boolean;
-    readonly value: DecodedJsonValue;
-}
-
-interface PendingRequestSecretArray {
-    readonly kind: 'array';
-    readonly sensitiveName: boolean;
-    readonly values: Iterator<DecodedJsonValue>;
-}
-
-interface PendingRequestSecretObject {
-    readonly kind: 'object';
-    readonly entries: Iterator<[string, DecodedJsonValue]>;
-    readonly sensitiveName: boolean;
-}
-
-type PendingRequestSecretTraversal = PendingRequestSecretValue | PendingRequestSecretArray | PendingRequestSecretObject;
-
-/** Visits bounded decoded request JSON and retains values that an error response could safely reflect. */
-function collectDecodedRequestSecrets(body: string, retainSecret: RetainDerivedResponseSecret): void {
-    let decodedBody: DecodedJsonValue;
-    try {
-        decodedBody = parseDecodedJsonText(body);
-    } catch {
-        collectOpaqueRequestStringSecrets(body, retainSecret, 'opaque-body');
-        return;
-    }
-
-    const pendingValues: PendingRequestSecretTraversal[] = [{ kind: 'value', sensitiveName: false, value: decodedBody }];
-    let visitedNodes = 0;
-    while (pendingValues.length > 0) {
-        const pendingValue = pendingValues.pop();
-        if (pendingValue === undefined) continue;
-        if (pendingValue.kind === 'array') {
-            const nextValue = pendingValue.values.next();
-            if (nextValue.done) continue;
-            pendingValues.push(pendingValue, {
-                kind: 'value',
-                sensitiveName: pendingValue.sensitiveName,
-                value: nextValue.value,
-            });
-            continue;
-        }
-        if (pendingValue.kind === 'object') {
-            const nextEntry = pendingValue.entries.next();
-            if (nextEntry.done) continue;
-            const [name, value] = nextEntry.value;
-            pendingValues.push(pendingValue, {
-                kind: 'value',
-                sensitiveName: pendingValue.sensitiveName || SENSITIVE_NAME_PATTERN.test(name),
-                value,
-            });
-            continue;
-        }
-        if (visitedNodes >= MAX_REQUEST_SECRET_VISITED_NODES) {
-            throw new CliExit('Raw API response-secret traversal exceeded its safe limit; request was not sent', 3, {
-                code: 'CLI_API_RESPONSE_SECRET_TRAVERSAL_LIMIT',
-                safeDetails: { maximum_visited_nodes: MAX_REQUEST_SECRET_VISITED_NODES },
-            });
-        }
-        visitedNodes += 1;
-        const { sensitiveName, value } = pendingValue;
-        if (isDecodedRequestString(value)) {
-            retainSecret(value, 'body', sensitiveName);
-            continue;
-        }
-        if (isDecodedRequestArray(value)) {
-            pendingValues.push({ kind: 'array', sensitiveName, values: value[Symbol.iterator]() });
-            continue;
-        }
-        if (isDecodedRequestObject(value)) {
-            pendingValues.push({ kind: 'object', entries: Object.entries(value)[Symbol.iterator](), sensitiveName });
-            continue;
-        }
-        if (!sensitiveName) continue;
-        if (isDecodedRequestNonStringScalar(value)) {
-            throw new CliExit('Raw API sensitive JSON fields must contain strings; request was not sent', 3, {
-                code: 'CLI_API_RESPONSE_SECRET_NON_STRING',
-                safeDetails: { source: 'body' },
-            });
-        }
-    }
-}
-
-/** Narrows a decoded request JSON value to its string variant. */
-function isDecodedRequestString(value: DecodedJsonValue): value is string {
-    return Object.prototype.toString.call(value) === '[object String]';
-}
-
-/** Identifies decoded JSON scalars whose exact source spelling was lost during parsing. */
-function isDecodedRequestNonStringScalar(value: DecodedJsonValue): value is number | boolean | null {
-    const tag = Object.prototype.toString.call(value);
-    return tag === '[object Number]' || tag === '[object Boolean]' || tag === '[object Null]';
-}
-
-/** Narrows a decoded request JSON value to its array variant. */
-function isDecodedRequestArray(value: DecodedJsonValue): value is readonly DecodedJsonValue[] {
-    return Array.isArray(value);
-}
-
-/** Narrows a decoded request JSON value to its object variant. */
-function isDecodedRequestObject(value: DecodedJsonValue): value is { readonly [name: string]: DecodedJsonValue } {
-    return value !== null && Object(value) === value && !Array.isArray(value);
 }
 
 /** Identifies methods whose transport failure may hide an already-applied side effect. */

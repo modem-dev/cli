@@ -128,208 +128,145 @@ describe('Modem API command', () => {
         expect(io.stderr).toEqual([]);
     });
 
-    it('redacts reflected request query values and credentials from successful terminal output', async () => {
-        const querySecret = 'successful-query-reflection';
+    it('returns a resource whose id appears in the request path intact', async () => {
+        const topicId = '3f2b1c9e-8a47-4d1e-9c55-0b6a7e2f4d10';
+        const topic = { id: topicId, name: 'Slow exports', url: `https://app.modem.dev/topics/${topicId}` };
         const io = createAuthenticatedTestCliIo();
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async () =>
-                Response.json(
-                    { query_value: querySecret, credential_value: TEST_CLI_API_KEY },
-                    { headers: { 'Request-Id': `request-${querySecret}` } },
-                ),
+            fetchImplementation: async () => Response.json(topic),
         });
 
-        await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--query', `value=${querySecret}`, '--json']);
+        await command.parseAsync(['node', 'modem', 'api', 'GET', `/topics/${topicId}`, '--json']);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ query_value: '[REDACTED]', credential_value: '[REDACTED]' });
+        expect(JSON.parse(io.stdout.join(''))).toEqual(topic);
         expect(io.stderr).toEqual([]);
-        expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(querySecret);
-        expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(TEST_CLI_API_KEY);
     });
 
-    it('redacts a decoded request path segment reflected in successful terminal output', async () => {
-        const pathSecret = 'successful:path-reflection';
+    it('returns reflected query values intact even under a sensitive parameter name', async () => {
         const io = createAuthenticatedTestCliIo();
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async () =>
-                Response.json({ path_value: pathSecret }, { headers: { 'Request-Id': `request-${pathSecret}` } }),
+            fetchImplementation: async (input) => Response.json({ matched: [...new URL(String(input)).searchParams.values()] }),
         });
 
-        await command.parseAsync(['node', 'modem', 'api', 'GET', `/reflect/${encodeURIComponent(pathSecret)}`, '--json']);
-
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ path_value: '[REDACTED]' });
-        expect(io.stderr).toEqual([]);
-        expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(pathSecret);
-    });
-
-    it('redacts a low-entropy request path segment reflected in successful terminal output', async () => {
-        const pathSecret = 'a'.repeat(12);
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () =>
-                Response.json({ path_value: pathSecret }, { headers: { 'Request-Id': `request-${pathSecret}` } }),
-        });
-
-        await command.parseAsync(['node', 'modem', 'api', 'GET', `/reflect/${pathSecret}`, '--json']);
-
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ path_value: '[REDACTED]' });
-        expect(io.stderr).toEqual([]);
-        expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(pathSecret);
-    });
-
-    it('does not treat a 12-character low-entropy query value as a global response substring secret', async () => {
-        const queryValue = 'a'.repeat(12);
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () => Response.json({ status: 'active', data: queryValue }),
-        });
-
-        await command.parseAsync(['node', 'modem', 'api', 'GET', '/status', '--query', `q=${queryValue}`, '--json']);
-
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ status: 'active', data: queryValue });
-    });
-
-    it('rejects more than 128 response-secret candidates before fetching', async () => {
-        const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () => {
-                fetchCalls += 1;
-                return new Response();
-            },
-        });
-        const queryArguments = Array.from({ length: 129 }, (_, index) => [
+        await command.parseAsync([
+            'node',
+            'modem',
+            'api',
+            'GET',
+            '/topics',
             '--query',
-            `token_${index}=candidate-${index.toString().padStart(3, '0')}-response-secret`,
-        ]).flat();
+            'search=quarterly-export-timeouts',
+            '--query',
+            'page_token=a',
+            '--json',
+        ]);
 
-        await expect(command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', ...queryArguments])).rejects.toMatchObject({
-            code: 'CLI_API_RESPONSE_SECRET_COUNT_LIMIT',
-            safeDetails: { maximum_candidates: 128 },
-        });
-        expect(fetchCalls).toBe(0);
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ matched: ['quarterly-export-timeouts', 'a'] });
     });
 
-    it('bounds low-entropy path candidates before fetching', async () => {
+    it('returns created records that echo request body values intact', async () => {
+        const company = { domain: 'acme-industries.example', name: 'Acme Industries International' };
         const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async () => {
-                fetchCalls += 1;
-                return new Response();
-            },
+            fetchImplementation: async () => Response.json({ companies: [{ id: 'cmp_0', ...company }] }, { status: 201 }),
         });
-        const pathSegments = Array.from({ length: 129 }, (_, index) => index.toString(2).padStart(12, '0')).join('/');
 
-        await expect(command.parseAsync(['node', 'modem', 'api', 'GET', `/reflect/${pathSegments}`])).rejects.toMatchObject({
-            code: 'CLI_API_RESPONSE_SECRET_COUNT_LIMIT',
-            safeDetails: { maximum_candidates: 128 },
-        });
-        expect(fetchCalls).toBe(0);
+        await command.parseAsync([
+            'node',
+            'modem',
+            'api',
+            'POST',
+            '/companies',
+            '--data',
+            JSON.stringify({ companies: [company] }),
+            '--json',
+        ]);
+
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ companies: [{ id: 'cmp_0', ...company }] });
+        expect(io.stderr).toEqual([]);
     });
 
-    it('rejects response-secret candidate bytes beyond the safe limit before fetching', async () => {
+    it('preserves an HTTP failure body that echoes request values', async () => {
+        const failureBody = JSON.stringify({ message: 'No company matches acme-industries.example' });
         const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async () => {
-                fetchCalls += 1;
-                return new Response();
-            },
+            fetchImplementation: async () => new Response(failureBody, { status: 404, headers: { 'Content-Type': 'application/json' } }),
         });
-        const candidateAlphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-        const oversizedCandidate = Array.from(
-            { length: 33 * 1024 },
-            (_, index) => candidateAlphabet[index % candidateAlphabet.length],
-        ).join('');
 
-        await expect(
-            command.parseAsync(['node', 'modem', 'api', 'POST', '/reflect', '--data', JSON.stringify({ value: oversizedCandidate })]),
-        ).rejects.toMatchObject({
-            code: 'CLI_API_RESPONSE_SECRET_BYTES_LIMIT',
-            safeDetails: { maximum_bytes: 32 * 1024 },
-        });
-        expect(fetchCalls).toBe(0);
+        await expect(command.parseAsync(['node', 'modem', 'api', 'GET', '/companies/acme-industries.example'])).rejects.toMatchObject({
+            message: 'No company matches acme-industries.example',
+            outputAlreadyWritten: true,
+        } satisfies Partial<CliExit>);
+        expect(io.stdoutBytes.map((bytes) => Buffer.from(bytes).toString())).toEqual([failureBody]);
     });
 
-    it('bounds a low-entropy opaque body before fetching', async () => {
-        const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () => {
-                fetchCalls += 1;
-                return new Response();
-            },
-        });
-        const oversizedOpaqueBody = 'a'.repeat(32 * 1024 + 1);
-
-        await expect(
-            command.parseAsync([
-                'node',
-                'modem',
-                'api',
-                'POST',
-                '/reflect',
-                '--header',
-                'Content-Type: text/plain',
-                '--data',
-                oversizedOpaqueBody,
-            ]),
-        ).rejects.toMatchObject({
-            code: 'CLI_API_RESPONSE_SECRET_BYTES_LIMIT',
-            safeDetails: { maximum_bytes: 32 * 1024 },
-        });
-        expect(fetchCalls).toBe(0);
-    });
-
-    it('rejects incomplete response-secret traversal before fetching', async () => {
-        const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () => {
-                fetchCalls += 1;
-                return new Response();
-            },
-        });
-        const traversalExhaustingBody = JSON.stringify({
+    it('sends a large body with a sensitive-named numeric field unchanged', async () => {
+        const requestBody = JSON.stringify({
+            token: 12345678,
             records: Array.from({ length: 10_001 }, () => false),
-            password: 'later-sensitive-body-secret',
+            description: 'long description '.repeat(4096),
         });
-
-        await expect(
-            command.parseAsync(['node', 'modem', 'api', 'POST', '/reflect', '--data', traversalExhaustingBody]),
-        ).rejects.toMatchObject({
-            code: 'CLI_API_RESPONSE_SECRET_TRAVERSAL_LIMIT',
-            safeDetails: { maximum_visited_nodes: 10_000 },
-        });
-        expect(fetchCalls).toBe(0);
-    });
-
-    it('rejects short sensitive named values before fetching', async () => {
         const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
+        let sentBody: unknown;
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async () => {
-                fetchCalls += 1;
-                return new Response();
+            fetchImplementation: async (_input, init) => {
+                sentBody = init?.body;
+                return Response.json({ created: true });
             },
         });
 
-        await expect(command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--query', 'access_token=a'])).rejects.toMatchObject({
-            code: 'CLI_API_RESPONSE_SECRET_TOO_SHORT',
-            safeDetails: { minimum_characters: 8, source: 'query' },
+        await command.parseAsync(['node', 'modem', 'api', 'POST', '/records', '--data', requestBody]);
+
+        expect(sentBody).toBe(requestBody);
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ created: true });
+    });
+
+    it('redacts a reflected credential from successful terminal output', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async () => Response.json({ reflected_value: `Bearer ${TEST_CLI_API_KEY}` }),
         });
-        expect(fetchCalls).toBe(0);
+
+        await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--json']);
+
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ reflected_value: 'Bearer [REDACTED]' });
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('redacts a reflected sensitive header value from successful terminal output', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async (_input, init) => Response.json({ reflected_value: new Headers(init?.headers).get('X-Api-Key') }),
+        });
+
+        await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--header', 'X-Api-Key: caller-header-secret', '--json']);
+
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ reflected_value: '[REDACTED]' });
+        expect(io.stderr).toEqual([]);
+    });
+
+    it('sends a sensitive header value too short to redact and leaves the response intact', async () => {
+        const io = createAuthenticatedTestCliIo();
+        let sentHeader: string | null = null;
+        const command = createApiTestCommand({
+            io,
+            fetchImplementation: async (_input, init) => {
+                sentHeader = new Headers(init?.headers).get('X-Api-Key');
+                return Response.json({ status: 'active' });
+            },
+        });
+
+        await command.parseAsync(['node', 'modem', 'api', 'GET', '/status', '--header', 'X-Api-Key: a', '--json']);
+
+        expect(sentHeader).toBe('a');
+        expect(JSON.parse(io.stdout.join(''))).toEqual({ status: 'active' });
     });
 
     it('redacts a reflected credential-shaped custom request header from live API failures', async () => {
@@ -459,7 +396,7 @@ describe('Modem API command', () => {
         expect(io.stdout.join('')).toContain('\\u001b]52');
     });
 
-    it('fails closed when malformed JSON contains an escaped request secret', async () => {
+    it('fails closed when malformed JSON contains an escaped sensitive header value', async () => {
         const reflectedSecret = 'malformed-secret';
         const escapedSecret = [...reflectedSecret]
             .map((character) => `\\u${character.codePointAt(0)?.toString(16).padStart(4, '0')}`)
@@ -485,65 +422,23 @@ describe('Modem API command', () => {
         expect(io.stdout).toEqual([]);
     });
 
-    it('fails closed when an HTTP error reflects a percent-encoded sensitive query value', async () => {
-        const querySecret = 'query/value-reflection-secret';
+    it('fails closed when an HTTP error reflects lowercase percent escapes of a sensitive header value', async () => {
         const io = createAuthenticatedTestCliIo();
         const command = createApiTestCommand({
             io,
-            fetchImplementation: async (input) =>
-                new Response(`Rejected ${new URL(String(input)).search}`, { status: 400, headers: { 'Content-Type': 'text/plain' } }),
+            fetchImplementation: async () =>
+                new Response('Rejected header%2fvalue%2fsecret', {
+                    status: 400,
+                    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+                }),
         });
 
-        const error = await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--query', `access_token=${querySecret}`]).then(
-            () => undefined,
-            (cause: unknown) => cause,
-        );
-        expect(error).toBeInstanceOf(CliExit);
+        await expect(
+            command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--header', 'X-Api-Key: header/value/secret']),
+        ).rejects.toMatchObject({ status: 400, outputAlreadyWritten: false } satisfies Partial<CliExit>);
         expect(io.stdoutBytes).toEqual([]);
         expect(io.stdout).toEqual([]);
     });
-
-    it('fails closed when an HTTP error reflects exact lowercase escapes from a raw-path query', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async (input) =>
-                new Response(`Rejected ${new URL(String(input)).search}`, { status: 400, headers: { 'Content-Type': 'text/plain' } }),
-        });
-
-        const error = await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect?access_token=query%2fvalue%20secret']).then(
-            () => undefined,
-            (cause: unknown) => cause,
-        );
-        expect(error).toBeInstanceOf(CliExit);
-        expect(io.stdoutBytes).toEqual([]);
-        expect(io.stdout).toEqual([]);
-    });
-
-    it.each(['12345678', '9007199254740993', '1.234567890123456789', '1e400'])(
-        'rejects a sensitive numeric JSON value losslessly before transport: %s',
-        async (numericToken) => {
-            const requestBody = `{"token":${numericToken}}`;
-            const io = createAuthenticatedTestCliIo();
-            let fetchCalls = 0;
-            const command = createApiTestCommand({
-                io,
-                fetchImplementation: async () => {
-                    fetchCalls += 1;
-                    return new Response();
-                },
-            });
-
-            const error = await command.parseAsync(['node', 'modem', 'api', 'POST', '/reflect', '--data', requestBody]).then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-            expect(error).toMatchObject({ code: 'CLI_API_RESPONSE_SECRET_NON_STRING' });
-            expect(fetchCalls).toBe(0);
-            expect(io.stdoutBytes).toEqual([]);
-            expect(io.stdout).toEqual([]);
-        },
-    );
 
     it('does not mark an ambiguous non-idempotent mutation transport failure retryable', async () => {
         const io = createAuthenticatedTestCliIo();
@@ -563,145 +458,6 @@ describe('Modem API command', () => {
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
             error: { code: 'CLI_NETWORK_REQUEST_FAILED', retryable: false },
         });
-    });
-
-    it('redacts reflected raw query and unrecognized JSON body string values from API failures', async () => {
-        const querySecret = 'query-value-reflection';
-        const bodySecret = 'unrecognized-body-value';
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () =>
-                Response.json(
-                    {
-                        message: `Rejected ${querySecret} and ${bodySecret}`,
-                        reflected: { ordinary_field: bodySecret },
-                    },
-                    { status: 400, headers: { 'Request-Id': `request-${querySecret}-${bodySecret}` } },
-                ),
-        });
-
-        const error = await command
-            .parseAsync([
-                'node',
-                'modem',
-                'api',
-                'POST',
-                '/reflect',
-                '--query',
-                `value=${querySecret}`,
-                '--data',
-                JSON.stringify({ ordinary_field: bodySecret }),
-                '--json',
-            ])
-            .then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-
-        expect(error).toMatchObject({
-            message: 'Rejected [REDACTED] and [REDACTED]',
-            requestId: 'request-[REDACTED]-[REDACTED]',
-            safeDetails: { message: 'Rejected [REDACTED] and [REDACTED]', reflected: { ordinary_field: '[REDACTED]' } },
-        });
-        expect(JSON.stringify(error)).not.toContain(querySecret);
-        expect(JSON.stringify(error)).not.toContain(bodySecret);
-    });
-
-    it('redacts an individual form body value reflected in a structured API failure', async () => {
-        const formSecret = 'form:body-reflection-secret';
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () =>
-                Response.json(
-                    {
-                        code: 'FORM_REJECTED',
-                        message: `Rejected form value ${formSecret}`,
-                        data: { fieldErrors: { value: [`reflected ${formSecret}`] } },
-                    },
-                    { status: 400, headers: { 'Request-Id': `request-${formSecret}` } },
-                ),
-        });
-
-        const error = await command
-            .parseAsync([
-                'node',
-                'modem',
-                'api',
-                'POST',
-                '/reflect',
-                '--header',
-                'Content-Type: application/x-www-form-urlencoded',
-                '--data',
-                `value=${encodeURIComponent(formSecret)}&mode=active`,
-                '--json',
-            ])
-            .then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-
-        expect(error).toMatchObject({
-            message: 'Rejected form value [REDACTED]',
-            requestId: 'request-[REDACTED]',
-            fieldIssues: [expect.objectContaining({ message: 'reflected [REDACTED]' })],
-        });
-        expect(JSON.stringify(error)).not.toContain(formSecret);
-    });
-
-    it('redacts an individual opaque text body token reflected in successful terminal output', async () => {
-        const opaqueBodySecret = 'opaque:body/reflection+secret';
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () =>
-                Response.json({ body_value: opaqueBodySecret }, { headers: { 'Request-Id': `request-${opaqueBodySecret}` } }),
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/reflect',
-            '--header',
-            'Content-Type: text/plain',
-            '--data',
-            `label: ${opaqueBodySecret}\nmode: active`,
-            '--json',
-        ]);
-
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ body_value: '[REDACTED]' });
-        expect(io.stderr).toEqual([]);
-        expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(opaqueBodySecret);
-    });
-
-    it('redacts a low-entropy opaque body token reflected in successful terminal output', async () => {
-        const opaqueBodySecret = 'b'.repeat(12);
-        const io = createAuthenticatedTestCliIo();
-        const command = createApiTestCommand({
-            io,
-            fetchImplementation: async () =>
-                Response.json({ body_value: opaqueBodySecret }, { headers: { 'Request-Id': `request-${opaqueBodySecret}` } }),
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'api',
-            'POST',
-            '/reflect',
-            '--header',
-            'Content-Type: text/plain',
-            '--data',
-            `label: ${opaqueBodySecret}\nmode: active`,
-            '--json',
-        ]);
-
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ body_value: '[REDACTED]' });
-        expect(io.stderr).toEqual([]);
-        expect(`${io.stdout.join('')} ${io.stderr.join('')}`).not.toContain(opaqueBodySecret);
     });
 
     it('removes a partial raw output file when a streamed response crosses the 1 GiB cap', async () => {
@@ -1652,14 +1408,14 @@ describe('Modem API command', () => {
     });
 
     it.each([500, 429])('does not create recovery or retry actions for an unkeyed raw mutation returning %i', async (status) => {
-        const requestBody = '{"token":"unkeyed-retry-secret"}';
+        const requestBody = '{"name":"unkeyed topic"}';
         const io = createAuthenticatedTestCliIo();
         const originalFilePaths = [...io.files.keys()].sort();
         const command = createApiTestCommand({
             io,
             fetchImplementation: async () =>
                 Response.json(
-                    { message: 'request failed', token: 'unkeyed-retry-secret' },
+                    { message: 'request failed', reflected: TEST_CLI_API_KEY },
                     {
                         status,
                         headers: status === 429 ? { 'Retry-After': '3' } : undefined,

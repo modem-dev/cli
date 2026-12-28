@@ -98,6 +98,12 @@ The CLI was rebuilt around signing in as a person, with WorkOS Agent Registratio
   both scopes under `data.installations`.
 - `modem mcp uninstall` deletes `.mcp.json`, `.cursor/mcp.json` or `~/.codex/config.toml` when removing
   the Modem entry leaves nothing else in it; a file with other servers or keys is kept.
+- `modem api` returns IDs, query values and body content that a response repeats, instead of replacing them
+  with `[REDACTED]`. The only request values it redacts are the session credential and the values of
+  credential-bearing request headers such as `X-Api-Key`; one under 8 characters is sent but not redacted.
+  A request is no longer refused because one of its values cannot be redacted. Gone: `CLI_API_RESPONSE_SECRET_COUNT_LIMIT`,
+  `CLI_API_RESPONSE_SECRET_BYTES_LIMIT`, `CLI_API_RESPONSE_SECRET_TRAVERSAL_LIMIT`,
+  `CLI_API_RESPONSE_SECRET_TOO_SHORT` and `CLI_API_RESPONSE_SECRET_NON_STRING`.
 
 ### Changes since the unpublished preview of this release
 
