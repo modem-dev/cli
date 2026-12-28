@@ -1,6 +1,6 @@
-import { createModemCliCommand } from '../commands/api-command.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo } from '../core/test-cli-io.ts';
+import { createModemCliCommand } from '../program.ts';
 
 const TOPIC_ID = '11111111-1111-4111-8111-111111111111';
 const SECOND_TOPIC_ID = '22222222-2222-4222-8222-222222222222';
@@ -58,24 +58,43 @@ describe('topic dashboard commands', () => {
         expect(io.stderr).toEqual([]);
     });
 
-    it('pretty prints the standard topic URL envelope for an interactive stdout', async () => {
+    it('renders the topic URL as text for an interactive stdout and keeps the envelope behind --format pretty', async () => {
         const io = createTestCliIo({ stdoutIsTTY: true });
-        const command = createTopicDashboardTestCommand(io);
-        const envelope = {
-            protocol_version: '1',
-            ok: true,
-            data: {
-                topic_id: TOPIC_ID,
-                organization_slug: 'acme',
-                dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
-            },
-            meta: { operation_id: 'topics.url' },
-        };
+        await createTopicDashboardTestCommand(io).parseAsync(['node', 'modem', 'topics', 'url', TOPIC_ID, '--org', 'acme']);
 
-        await command.parseAsync(['node', 'modem', 'topics', 'url', TOPIC_ID, '--org', 'acme']);
-
-        expect(io.stdout.join('')).toBe(`${JSON.stringify(envelope, undefined, 2)}\n`);
+        expect(io.stdout.join('')).toBe(
+            `topic_id: ${TOPIC_ID}\norganization_slug: acme\ndashboard_url: https://app.modem.dev/acme/topics/${TOPIC_ID}\n`,
+        );
         expect(io.stderr).toEqual([]);
+
+        const prettyIo = createTestCliIo({ stdoutIsTTY: true });
+        await createTopicDashboardTestCommand(prettyIo).parseAsync([
+            'node',
+            'modem',
+            'topics',
+            'url',
+            TOPIC_ID,
+            '--org',
+            'acme',
+            '--format',
+            'pretty',
+        ]);
+        expect(prettyIo.stdout.join('')).toBe(
+            `${JSON.stringify(
+                {
+                    protocol_version: '1',
+                    ok: true,
+                    data: {
+                        topic_id: TOPIC_ID,
+                        organization_slug: 'acme',
+                        dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}`,
+                    },
+                    meta: { operation_id: 'topics.url' },
+                },
+                undefined,
+                2,
+            )}\n`,
+        );
     });
 
     it.each([

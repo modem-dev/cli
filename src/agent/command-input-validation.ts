@@ -9,7 +9,7 @@ import {
     type AgentJsonObject,
     type AgentJsonValue,
 } from './agent-command-invocation.ts';
-import { getAgentExactlyOneQueryFields, type AgentCommandDefinition } from './openapi-command-catalog.ts';
+import { getAgentExactlyOneQueryFields, TOPIC_ARCHIVE_OPERATION_ID, type AgentCommandDefinition } from './openapi-command-catalog.ts';
 
 const agentJsonArraySchema = z.array(agentJsonValueSchema);
 const validatorsByOperation = new Map<string, ValidateFunction>();
@@ -287,7 +287,7 @@ export function collectAgentOperationSemanticIssues(operationId: string, input: 
     }
 
     if (
-        (operationId === 'topics.update' || operationId === 'topics.bulkUpdate') &&
+        ['topics.update', 'topics.bulkUpdate', TOPIC_ARCHIVE_OPERATION_ID].includes(operationId) &&
         input.archivedReason !== undefined &&
         input.archived !== true
     ) {

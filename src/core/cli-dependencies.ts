@@ -1,5 +1,6 @@
 import type { CliFetch } from '../http/http-contracts.ts';
 import type { CliOutputFormat } from '../output/cli-output.ts';
+import type { CliClock } from './cli-clock.ts';
 import type { CliIo } from './cli-io.ts';
 
 /**
@@ -13,4 +14,6 @@ export interface CliCommandDependencies {
     readonly io: CliIo;
     readonly fetchImplementation: CliFetch;
     readonly usageErrorFormat?: CliOutputFormat;
+    /** Time source for polling and token refresh; production uses the system clock. */
+    readonly clock?: CliClock;
 }

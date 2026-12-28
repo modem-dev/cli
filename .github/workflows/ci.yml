@@ -3,6 +3,9 @@ name: CI
 on:
     push:
     pull_request:
+    # Weekly, so a change in a coding agent's CLI is noticed even when this repository is quiet.
+    schedule:
+        - cron: '17 6 * * 1'
 
 permissions:
     contents: read
@@ -32,8 +35,53 @@ jobs:
             - name: Typecheck
               run: pnpm typecheck
 
-            - name: Test
+            - name: Format and lint
+              run: pnpm lint:check
+
+            - name: Unit and contract tests
               run: pnpm test
+
+            - name: End-to-end tests (built CLI against a local fake server)
+              run: pnpm test:e2e
 
             - name: Verify packed package
               run: node scripts/verify-pack.mjs
+
+    # Runs the built CLI beside the real coding-agent CLIs, each in a throwaway HOME: what `modem mcp install`
+    # writes must be what the real tool reads. The tools are installed at their latest version on purpose,
+    # because drift in them is what this job exists to catch. No secret is used and nothing signs in.
+    #
+    # Covered here: Claude Code (`claude`) and Codex (`codex`), both installed from npm.
+    # Not covered here: Cursor (`cursor-agent`), which is distributed only through an install script and has
+    # no pinned package; its tests are skipped by name in this job and run wherever `cursor-agent` is on PATH.
+    hosts:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - name: Checkout
+              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+              with:
+                  run_install: false
+
+            - name: Setup Node.js
+              uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6
+              with:
+                  node-version-file: .node-version
+                  cache: pnpm
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Install the coding-agent CLIs
+              run: |
+                  npm install --global @anthropic-ai/claude-code @openai/codex
+                  claude --version
+                  codex --version
+
+            - name: Host conformance tests (real claude and codex, throwaway HOME)
+              run: pnpm test:hosts
+              env:
+                  MODEM_HOSTS_REQUIRED: claude,codex

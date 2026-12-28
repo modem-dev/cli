@@ -3,6 +3,7 @@ import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY } from '../core/test-cli-io.ts';
 import { MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
+import { createModemCliCommand } from '../program.ts';
 import {
     MAX_RAW_API_RECOVERY_PATH_BYTES,
     MAX_RAW_API_RECOVERY_QUERY_ENTRIES,
@@ -10,7 +11,6 @@ import {
 } from '../request/raw-api-recovery.ts';
 import { calculateRecoveryInputSha256 } from '../request/recovery-input.ts';
 import { MAX_API_REQUEST_HEADER_ENTRIES } from '../request/request-headers.ts';
-import { createModemCliCommand } from './api-command.ts';
 
 const apiDryRunPlanSchema = z
     .object({

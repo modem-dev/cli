@@ -1,4 +1,3 @@
-import { RedactedCredential } from '../auth/cli-config.ts';
 import {
     createApiRequestHeaders,
     MAX_API_REQUEST_HEADER_ENTRIES,
@@ -7,14 +6,13 @@ import {
 } from './request-headers.ts';
 
 describe('createApiRequestHeaders', () => {
-    it('sets the exact Bearer shape and preserves allowed repeated headers', () => {
-        const headers = createApiRequestHeaders(['Accept: application/json', 'X-Tag: one', 'X-Tag: two'], new RedactedCredential('secret'));
+    it('preserves allowed repeated headers', () => {
+        const headers = createApiRequestHeaders(['Accept: application/json', 'X-Tag: one', 'X-Tag: two']);
 
-        expect(headers.get('Authorization')).toBe('Bearer secret');
         expect(headers.get('X-Tag')).toBe('one, two');
     });
 
-    it('omits authorization when no credential is supplied', () => {
+    it('never adds authorization itself; the session fetch does', () => {
         const headers = createApiRequestHeaders(['Accept: application/json']);
 
         expect(headers.get('Accept')).toBe('application/json');
@@ -38,13 +36,11 @@ describe('createApiRequestHeaders', () => {
         'X-Test: bad\u007fvalue',
         'missing-colon',
     ])('rejects unsafe header %s', (header) => {
-        expect(() => createApiRequestHeaders([header], new RedactedCredential('secret'))).toThrow(/Header/u);
+        expect(() => createApiRequestHeaders([header])).toThrow(/Header/u);
     });
 
     it('does not reflect rejected header field values in errors', () => {
-        expect(() => createApiRequestHeaders(['X-Test: sensitive\u0001value'], new RedactedCredential('secret'))).toThrow(
-            /^Header contains an invalid value$/u,
-        );
+        expect(() => createApiRequestHeaders(['X-Test: sensitive\u0001value'])).toThrow(/^Header contains an invalid value$/u);
     });
 
     it.each([

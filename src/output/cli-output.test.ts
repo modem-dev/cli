@@ -45,7 +45,7 @@ describe('CLI output', () => {
         });
     });
 
-    it('writes the same standard success envelope prettily for an interactive stdout', () => {
+    it('renders success data as text for an interactive stdout and as the pretty envelope on request', () => {
         const io = createTestCliIo({ stdoutIsTTY: true });
         const envelope = {
             protocol_version: '1',
@@ -55,9 +55,12 @@ describe('CLI output', () => {
         };
 
         writeCliSuccess(io, envelope.data, envelope.meta);
-
-        expect(io.stdout.join('')).toBe(`${JSON.stringify(envelope, undefined, 2)}\n`);
+        expect(io.stdout.join('')).toBe('id: topic-1\n');
         expect(io.stderr).toEqual([]);
+
+        const prettyIo = createTestCliIo({ stdoutIsTTY: true });
+        writeCliSuccess(prettyIo, envelope.data, envelope.meta, 'pretty');
+        expect(prettyIo.stdout.join('')).toBe(`${JSON.stringify(envelope, undefined, 2)}\n`);
     });
 
     it('pretty prints JSON for a stdout TTY without informational stderr', () => {
@@ -142,29 +145,18 @@ describe('CLI output', () => {
         expect(io.stderr).toEqual([]);
     });
 
-    it('pretty prints a default failure for an interactive stdout without duplicating prose to stderr', () => {
+    it('writes a default failure for an interactive stdout as text on stderr and nothing on stdout', () => {
         const io = createTestCliIo({ stdoutIsTTY: true, stderrIsTTY: true });
-        writeCliFailure(io, new CliExit('resource missing', 4, { code: 'CLI_RESOURCE_NOT_FOUND' }));
-
-        expect(io.stdout.join('')).toBe(
-            `${JSON.stringify(
-                {
-                    protocol_version: '1',
-                    ok: false,
-                    data: null,
-                    error: {
-                        code: 'CLI_RESOURCE_NOT_FOUND',
-                        message: 'resource missing',
-                        retryable: false,
-                        details: {},
-                    },
-                    meta: {},
-                },
-                undefined,
-                2,
-            )}\n`,
+        writeCliFailure(
+            io,
+            new CliExit('resource missing', 4, {
+                code: 'CLI_RESOURCE_NOT_FOUND',
+                nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list'] },
+            }),
         );
-        expect(io.stderr).toEqual([]);
+
+        expect(io.stdout).toEqual([]);
+        expect(io.stderr.join('')).toBe('error: resource missing\n  code: CLI_RESOURCE_NOT_FOUND\n  next: modem commands list\n');
     });
 
     it('writes a structured JSON failure with argv-array recovery when requested', () => {

@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { MODEM_PRODUCTION_API_URL } from '../auth/cli-config.ts';
+import { MODEM_PRODUCTION_API_URL, resolveModemOrigins } from '../auth/cli-config.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import type { CliFetch } from '../http/http-contracts.ts';
@@ -16,6 +16,14 @@ import { adoptAgentCatalog, deriveAgentCatalog, type AgentCatalogProvenance, typ
 
 /** The unauthenticated public spec endpoint the remote command catalog is fetched from. */
 export const REMOTE_CATALOG_URL = new URL('openapi.json', MODEM_PRODUCTION_API_URL).toString();
+
+/**
+ * The spec this invocation's API serves. It follows `MODEM_API_URL`, so commands are generated from the
+ * same deployment requests go to; the cache records the URL and is ignored for any other.
+ */
+function resolveRemoteCatalogUrl(io: CliIo): string {
+    return new URL('openapi.json', resolveModemOrigins(io).apiUrl).toString();
+}
 /** How long a fetched spec serves without revalidation, matching the endpoint's `max-age`. */
 const REMOTE_CATALOG_FRESH_MS = 5 * 60 * 1000;
 /**
@@ -129,7 +137,7 @@ export async function primeAgentCommandCatalog(dependencies: RemoteCatalogDepend
         // since paying Ajv on every invocation would roughly double startup; a CLI upgrade drops that
         // claim and compiles again, at most for the few runs before the cache is next rewritten.
         if (!artifact.precompiled) precompileAgentCommandValidators(derived.definitions);
-        adoptAgentCatalog(derived.definitions, createRemoteCatalogProvenance(derived, artifact));
+        adoptAgentCatalog(derived, createRemoteCatalogProvenance(derived, artifact, resolveRemoteCatalogUrl(io)));
     } catch {
         // An invalid remote spec leaves the CLI without a catalog rather than crashing startup; back off
         // so every run in the failure window is not spent refetching the same bad artifact. The cache is
@@ -157,7 +165,7 @@ export async function primeAgentCommandCatalog(dependencies: RemoteCatalogDepend
  * discarded and fetched again on the first run past the 60-second backoff window.
  */
 async function recordCatalogFailure(dependencies: RemoteCatalogDependencies, cached: RemoteCatalogCacheEntry | undefined): Promise<void> {
-    const failureMetadata = cached?.metadata ?? { url: REMOTE_CATALOG_URL };
+    const failureMetadata = cached?.metadata ?? { url: resolveRemoteCatalogUrl(dependencies.io) };
     await writeCacheMetadata(dependencies, { ...failureMetadata, last_failure_at: nowIso(dependencies) });
 }
 
@@ -180,17 +188,21 @@ function adoptServableCachedCatalog(
     try {
         const derived = deriveAgentCatalog(fallback.text, 'Remote');
         if (!fallback.precompiled) precompileAgentCommandValidators(derived.definitions);
-        adoptAgentCatalog(derived.definitions, createRemoteCatalogProvenance(derived, fallback));
+        adoptAgentCatalog(derived, createRemoteCatalogProvenance(derived, fallback, resolveRemoteCatalogUrl(dependencies.io)));
     } catch {
         // Nothing left to fall back to; generated commands report the catalog as unavailable.
     }
 }
 
 /** Describes one adopted remote artifact, dropping an entity tag the cache or response never carried. */
-function createRemoteCatalogProvenance(derived: DerivedAgentCatalog, artifact: RemoteCatalogArtifact): AgentCatalogProvenance {
+function createRemoteCatalogProvenance(
+    derived: DerivedAgentCatalog,
+    artifact: RemoteCatalogArtifact,
+    catalogUrl: string,
+): AgentCatalogProvenance {
     const provenance: AgentCatalogProvenance = {
         source: 'remote_openapi',
-        artifact: REMOTE_CATALOG_URL,
+        artifact: catalogUrl,
         openapi_version: derived.openapiVersion,
         api_title: derived.apiTitle,
         api_version: derived.apiVersion,
@@ -225,7 +237,7 @@ async function adoptPinnedCatalogFile(dependencies: RemoteCatalogDependencies, p
     }
     const derived = deriveAgentCatalog(artifactText, 'Local');
     precompileAgentCommandValidators(derived.definitions);
-    adoptAgentCatalog(derived.definitions, {
+    adoptAgentCatalog(derived, {
         source: 'local_file',
         artifact: absolutePath,
         openapi_version: derived.openapiVersion,
@@ -262,7 +274,7 @@ async function fetchRemoteCatalogArtifact(
         // and the catalog resolver's whole contract is that nothing here escapes to fail the command.
         const headers = new Headers({ accept: 'application/json' });
         if (conditionalEtag !== undefined) headers.set('if-none-match', conditionalEtag);
-        response = await dependencies.fetchImplementation(REMOTE_CATALOG_URL, {
+        response = await dependencies.fetchImplementation(resolveRemoteCatalogUrl(dependencies.io), {
             headers,
             redirect: 'follow',
             signal: AbortSignal.timeout(REMOTE_CATALOG_TIMEOUT_MS),
@@ -371,7 +383,7 @@ async function readCatalogCache(dependencies: RemoteCatalogDependencies): Promis
         const metadataResult = cacheMetadataSchema.safeParse(
             JSON.parse(await dependencies.io.readFile(paths.metadataPath, { maxBytes: 64 * 1024 })),
         );
-        if (!metadataResult.success || metadataResult.data.url !== REMOTE_CATALOG_URL) return undefined;
+        if (!metadataResult.success || metadataResult.data.url !== resolveRemoteCatalogUrl(dependencies.io)) return undefined;
         metadata = metadataResult.data;
     } catch {
         return undefined;
@@ -405,7 +417,7 @@ async function writeCatalogCache(dependencies: RemoteCatalogDependencies, artifa
     const written = await writeCatalogCacheFile(dependencies, (paths) => ({ targetPath: paths.artifactPath, contents: artifact.text }));
     if (!written) return;
     const metadata: RemoteCatalogCacheMetadata = {
-        url: REMOTE_CATALOG_URL,
+        url: resolveRemoteCatalogUrl(dependencies.io),
         fetched_at: artifact.fetchedAt,
         sha256: digestSpecText(artifact.text),
         validated_by: MODEM_CLI_VERSION,

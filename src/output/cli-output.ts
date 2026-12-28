@@ -1,15 +1,21 @@
 import { spawn } from 'node:child_process';
-import { chmod, constants, lstat, mkdir, open, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, constants, lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { createInterface, type Interface } from 'node:readline';
 import { InvalidArgumentError, type Command, type OutputConfiguration } from 'commander';
 import { z } from 'zod';
+import { pinProfileInPayload, pinProfileInProse } from '../auth/profile-argv.ts';
+import { getActiveProfile } from '../auth/profile-context.ts';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliCommandResult, CliIo, CliRunCommandOptions } from '../core/cli-io.ts';
+import { readCliWarnings, type CliWarning } from '../core/cli-warnings.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { readBoundedUtf8Chunks, readUtf8FileWithLimit } from '../safety/bounded-text-input.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
+import { renderFailureText, renderGenericText } from './text-render.ts';
 
-const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl']);
-const cliProtocolValueSchema: z.ZodType<CliProtocolValue> = z.lazy(() =>
+const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl', 'text']);
+/** Any JSON value; the boundary schema for payloads that are rendered or carried without a narrower contract. */
+export const cliProtocolValueSchema: z.ZodType<CliProtocolValue> = z.lazy(() =>
     z.union([
         z.string(),
         z.number(),
@@ -20,11 +26,6 @@ const cliProtocolValueSchema: z.ZodType<CliProtocolValue> = z.lazy(() =>
     ]),
 );
 const cliProtocolObjectSchema = z.record(z.string(), z.union([cliProtocolValueSchema, z.undefined()]));
-
-/** Terminal control characters handled while reading a masked secret in raw mode. */
-const CANCEL = '\u0003';
-const END_OF_TRANSMISSION = '\u0004';
-const DELETE = '\u007F';
 
 /** Stable output format names accepted by commands that emit JSON. */
 export type CliOutputFormat = z.infer<typeof cliOutputFormatSchema>;
@@ -68,13 +69,31 @@ export interface CliFailureEnvelope {
     readonly next_steps?: readonly [CliNextStep];
 }
 
+/**
+ * The failure document as it leaves the CLI: this invocation's warnings attached, and every command it
+ * names (`next_steps[].argv`, any `*_argv` in `details`, a backticked command in the message) pinned to the
+ * active profile. Both the JSON envelope and the text a terminal shows are rendered from this.
+ */
+export function createOutgoingCliFailureEnvelope(io: CliIo, error: CliExit): CliFailureEnvelope {
+    const profile = getActiveProfile(io);
+    const envelope = pinProfileInPayload(createCliFailureEnvelope(error, readCliWarnings(io)), profile);
+    return { ...envelope, error: { ...envelope.error, message: pinProfileInProse(envelope.error.message, profile) } };
+}
+
+/** Adds this invocation's warnings to a result's metadata as `warnings`; metadata is unchanged when there are none. */
+export function withCliWarnings(io: CliIo, meta: Readonly<CliSuccessMeta>): Readonly<CliSuccessMeta> {
+    const warnings = readCliWarnings(io);
+    if (warnings.length === 0) return meta;
+    return { ...meta, warnings: warnings.map(({ code, message }) => ({ code, message })) };
+}
+
 /** Builds the complete success document before projection, hashing, or output-file handling. */
 export function createCliSuccessEnvelope<Data>(data: Data, meta: Readonly<CliSuccessMeta> = {}): CliSuccessEnvelope<Data | null> {
     return { protocol_version: '1', ok: true, data: data === undefined ? null : data, meta };
 }
 
 /** Builds the complete failure document before stream-specific output routing. */
-export function createCliFailureEnvelope(error: CliExit): CliFailureEnvelope {
+export function createCliFailureEnvelope(error: CliExit, warnings: readonly CliWarning[] = []): CliFailureEnvelope {
     const safeDetailsResult = cliProtocolObjectSchema.safeParse(error.safeDetails);
     const safeValueResult = cliProtocolValueSchema.safeParse(error.safeDetails);
     const details: CliProtocolObject = safeDetailsResult.success
@@ -91,6 +110,7 @@ export function createCliFailureEnvelope(error: CliExit): CliFailureEnvelope {
     if (error.status !== undefined) meta.status = error.status;
     if (error.requestId !== undefined) meta.request_id = error.requestId;
     if (error.retryAfter !== undefined) meta.retry_after = error.retryAfter;
+    if (warnings.length > 0) meta.warnings = warnings.map(({ code, message }) => ({ code, message }));
 
     const envelope: CliFailureEnvelope = {
         protocol_version: '1',
@@ -120,9 +140,20 @@ export function createCliResponseMeta(
     return responseMeta;
 }
 
+/** The line reader `promptLine` opened on stdin, kept so the entrypoint can release stdin when the command ends. */
+let promptLines: Interface | undefined;
+
+/** Releases stdin after prompting, so an interactive command does not keep the process alive. */
+export function closeProcessCliPrompts(): void {
+    promptLines?.close();
+    promptLines = undefined;
+    process.stdin.pause();
+}
+
 /** Creates the sole process-backed IO implementation and handles asynchronous stdout pipe closure. */
 export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
     let stdinPromise: Promise<string> | undefined;
+    let promptLineIterator: AsyncIterator<string> | undefined;
     for (const stream of [process.stdout, process.stderr]) {
         stream.on('error', (error: NodeJS.ErrnoException) => {
             if (error.code === 'EPIPE') {
@@ -154,8 +185,42 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             await mkdir(path, { recursive: true, mode: options?.mode });
             if (options?.mode !== undefined) await chmodDirectoryDescriptor(path, options.mode);
         },
-        promptSecret: (prompt) => readSecretFromTerminal(prompt),
+        createExclusiveFile: async (path, contents, options) => {
+            let handle;
+            try {
+                handle = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, options?.mode);
+            } catch (error) {
+                if (error instanceof Error && 'code' in error && error.code === 'EEXIST') return false;
+                throw error;
+            }
+            try {
+                await handle.writeFile(contents, 'utf8');
+            } finally {
+                await handle.close();
+            }
+            return true;
+        },
         readFile: (path, options) => readUtf8FileWithLimit(path, options),
+        onInterrupt: (handler) => {
+            process.on('SIGINT', handler);
+            return () => {
+                process.off('SIGINT', handler);
+            };
+        },
+        promptLine: async (question) => {
+            process.stderr.write(question);
+            promptLines ??= createInterface({ input: process.stdin, terminal: false });
+            promptLineIterator ??= promptLines[Symbol.asyncIterator]();
+            const next = await promptLineIterator.next();
+            return next.done === true ? undefined : next.value;
+        },
+        listDirectory: async (path) => {
+            try {
+                return await readdir(path);
+            } catch {
+                return undefined;
+            }
+        },
         readStdin: (options) => {
             stdinPromise ??=
                 options?.maxBytes === undefined ? readUnboundedProcessStdin() : readBoundedUtf8Chunks(process.stdin, options.maxBytes);
@@ -165,6 +230,7 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             await rm(path, { force: true });
         },
         removeDirectoryLink: (path) => removeDirectoryLink(path),
+        removeDirectory: (path) => rm(path, { recursive: true }),
         renameFile: (temporaryPath, path) => rename(temporaryPath, path),
         runCommand: (command, args, options) => runChildProcess(command, args, processIo.env, options),
         symlinkDirectory: async (target, path) => {
@@ -285,65 +351,12 @@ function runChildProcess(
     });
 }
 
-/** Reads one line from an interactive terminal without echoing it; raw mode is restored on every exit path, including Ctrl-C. */
-function readSecretFromTerminal(prompt: string): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const input = process.stdin;
-        if (!input.isTTY) {
-            reject(
-                new CliExit('A secret can only be entered from an interactive terminal', 3, {
-                    code: 'CLI_PROMPT_NOT_INTERACTIVE',
-                }),
-            );
-            return;
-        }
-
-        process.stderr.write(prompt);
-        const wasRaw = input.isRaw;
-        input.setRawMode(true);
-        input.resume();
-        input.setEncoding('utf8');
-
-        let value = '';
-        const finish = (settle: () => void) => {
-            input.off('data', onData);
-            input.setRawMode(wasRaw);
-            input.pause();
-            process.stderr.write('\n');
-            settle();
-        };
-        const onData = (chunk: string) => {
-            for (const character of chunk) {
-                switch (character) {
-                    case '\r':
-                    case '\n':
-                    case END_OF_TRANSMISSION:
-                        finish(() => resolve(value));
-                        return;
-                    case CANCEL:
-                        finish(() =>
-                            reject(new CliExit('Cancelled before any credential was stored', 3, { code: 'CLI_PROMPT_CANCELLED' })),
-                        );
-                        return;
-                    case DELETE:
-                    case '\b':
-                        value = value.slice(0, -1);
-                        break;
-                    default:
-                        // Ignore the remaining C0 control characters; they are never part of a pasted key.
-                        if (character >= ' ') value += character;
-                }
-            }
-        };
-        input.on('data', onData);
-    });
-}
-
 /** Writes command help and parser diagnostics through the shared output boundary. */
 export function createCommanderOutput(io: CliIo): OutputConfiguration {
     return {
-        writeOut: (text) => io.writeStdout(text),
-        writeErr: (text) => io.writeStderr(text),
+        // Help names commands to run next; under `--profile` or `MODEM_PROFILE` they name that profile.
+        writeOut: (text) => io.writeStdout(pinProfileInProse(text, getActiveProfile(io))),
+        writeErr: (text) => io.writeStderr(pinProfileInProse(text, getActiveProfile(io))),
         outputError: (text, write) => {
             write(io.stderrIsTTY ? renderTerminalSafeText(text, { preserveLineFeeds: true }) : text);
         },
@@ -382,7 +395,7 @@ async function chmodDirectoryDescriptor(directoryPath: string, mode: number): Pr
 
 /** Writes a successful native response body to stdout without informational stderr. */
 export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse, format: CliOutputFormat | undefined): void {
-    const pretty = format === 'pretty' || (format === undefined && io.stdoutIsTTY);
+    const pretty = format === 'pretty' || format === 'text' || (format === undefined && io.stdoutIsTTY);
     let body = response.rawText;
     if (pretty && response.parsedBody !== undefined && response.parsedBody !== null) {
         body = JSON.stringify(response.parsedBody, null, 2);
@@ -425,14 +438,45 @@ export function writeJsonPayload<Payload>(io: CliIo, payload: Payload, format: C
 
 /** Writes one standard success envelope, using compact JSON for pipes and pretty JSON for terminals. */
 export function writeCliSuccess<Data>(io: CliIo, data: Data, meta: Readonly<CliSuccessMeta> = {}, format?: CliOutputFormat): void {
-    const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
-    writeJsonPayload(io, createCliSuccessEnvelope(data, meta), effectiveFormat);
+    const effectiveFormat = resolveCliOutputFormat(io, format);
+    const pinned = pinProfileInPayload(data, getActiveProfile(io));
+    if (effectiveFormat === 'text') {
+        writeCliText(io, renderGenericText(toCliProtocolValue(pinned)));
+        return;
+    }
+    writeJsonPayload(io, createCliSuccessEnvelope(pinned, withCliWarnings(io, meta)), effectiveFormat);
+}
+
+/**
+ * The one rule that picks an output format: an explicit `--format`/`--json` wins; otherwise a terminal gets
+ * text for a person and anything else (a pipe, a file, an agent's capture) gets the JSON envelope.
+ */
+export function resolveCliOutputFormat(io: CliIo, format: CliOutputFormat | undefined): CliOutputFormat {
+    return format ?? (io.stdoutIsTTY ? 'text' : 'json');
+}
+
+/** Writes rendered text to stdout with terminal control sequences made inert and exactly one trailing newline. */
+export function writeCliText(io: CliIo, text: string): void {
+    if (text.length === 0) return;
+    io.writeStdout(`${renderTerminalSafeText(text, { preserveLineFeeds: true }).replace(/\n+$/u, '')}\n`);
+}
+
+/** Converts a payload to plain JSON values for generic rendering; anything JSON cannot carry renders as nothing. */
+export function toCliProtocolValue<Payload>(payload: Payload): CliProtocolValue | undefined {
+    if (payload === undefined) return undefined;
+    let decoded;
+    try {
+        decoded = JSON.parse(JSON.stringify(payload));
+    } catch {
+        return undefined;
+    }
+    return cliProtocolValueSchema.safeParse(decoded).data;
 }
 
 /** Validates the stable output format names accepted on the command line. */
 export function parseCliOutputFormat(value: string): CliOutputFormat {
     const result = cliOutputFormatSchema.safeParse(value);
-    if (!result.success) throw new InvalidArgumentError('format must be json, pretty, or jsonl');
+    if (!result.success) throw new InvalidArgumentError('format must be text, json, pretty, or jsonl');
     return result.data;
 }
 
@@ -454,13 +498,18 @@ export function detectCliOutputFormatArgv(argv: readonly string[]): CliOutputFor
 export function writeCliFailure(io: CliIo, error: CliExit, format?: CliOutputFormat): void {
     if (error.outputAlreadyWritten) return;
 
-    const payload = createCliFailureEnvelope(error);
+    const payload = createOutgoingCliFailureEnvelope(io, error);
     if (error.failureStream === 'stderr') {
         const serialized = JSON.stringify(payload);
         io.writeStderr(`${io.stderrIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
         return;
     }
-    const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
+    const effectiveFormat = resolveCliOutputFormat(io, format);
+    if (effectiveFormat === 'text') {
+        // A person reads the failure on stderr; stdout stays empty so a redirected result is never an error document.
+        io.writeStderr(`${renderTerminalSafeText(renderFailureText(payload), { preserveLineFeeds: true })}\n`);
+        return;
+    }
     const serialized = JSON.stringify(payload, undefined, effectiveFormat === 'pretty' ? 2 : undefined);
     io.writeStdout(`${io.stdoutIsTTY ? renderTerminalSafeText(serialized, { preserveLineFeeds: true }) : serialized}\n`);
 }

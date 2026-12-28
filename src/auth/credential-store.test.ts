@@ -10,7 +10,7 @@ describe('credential store', () => {
     it('round-trips exactly one api_key field through an atomic write', async () => {
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
 
-        await writeStoredCredential(io, TEST_CLI_API_KEY);
+        await writeStoredCredential(io, { api_key: TEST_CLI_API_KEY });
 
         expect(JSON.parse(io.files.get(TEST_CLI_CREDENTIAL_PATH) ?? '')).toEqual({ api_key: TEST_CLI_API_KEY });
         expect([...io.files.keys()]).toEqual([TEST_CLI_CREDENTIAL_PATH]);
@@ -33,7 +33,7 @@ describe('credential store', () => {
             },
         };
 
-        await writeStoredCredential(observedIo, TEST_CLI_API_KEY);
+        await writeStoredCredential(observedIo, { api_key: TEST_CLI_API_KEY });
 
         expect(directories).toEqual([{ path: `${TEST_CLI_HOME}/.modem`, mode: 0o700 }]);
         expect(writes).toHaveLength(1);
@@ -50,7 +50,7 @@ describe('credential store', () => {
         const credentialPath = path.join(credentialDirectory, 'credentials.json');
         await mkdir(credentialDirectory, { mode: 0o755 });
 
-        await writeStoredCredential(io, TEST_CLI_API_KEY);
+        await writeStoredCredential(io, { api_key: TEST_CLI_API_KEY });
         expect((await stat(credentialDirectory)).mode & 0o777).toBe(0o700);
         expect((await stat(credentialPath)).mode & 0o777).toBe(0o600);
         expect(await readdir(credentialDirectory)).toEqual(['credentials.json']);
@@ -68,7 +68,9 @@ describe('credential store', () => {
         const processIo = createProcessCliIo(() => undefined);
         const io = { ...processIo, env: { HOME: temporaryHome }, cwd: () => temporaryHome };
 
-        await expect(writeStoredCredential(io, TEST_CLI_API_KEY)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED' });
+        await expect(writeStoredCredential(io, { api_key: TEST_CLI_API_KEY })).rejects.toMatchObject({
+            code: 'CLI_CREDENTIAL_WRITE_FAILED',
+        });
         expect((await stat(unrelatedDirectory)).mode & 0o777).toBe(0o755);
         await expect(access(path.join(unrelatedDirectory, 'credentials.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     });
@@ -108,7 +110,7 @@ describe('credential store', () => {
         expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'unprotected' });
 
         // Login repairs it in place, so the reason is one the CLI offers executable recovery for.
-        await writeStoredCredential(io, TEST_CLI_API_KEY);
+        await writeStoredCredential(io, { api_key: TEST_CLI_API_KEY });
         expect((await stat(credentialPath)).mode & 0o777).toBe(0o600);
         expect(await readStoredCredential(io)).toEqual({ status: 'ok', credential: { api_key: TEST_CLI_API_KEY } });
     });
@@ -158,7 +160,7 @@ describe('credential store', () => {
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
 
         expect(await deleteStoredCredential(io)).toBe(false);
-        await writeStoredCredential(io, TEST_CLI_API_KEY);
+        await writeStoredCredential(io, { api_key: TEST_CLI_API_KEY });
         expect(await deleteStoredCredential(io)).toBe(true);
         expect(await readStoredCredential(io)).toEqual({ status: 'error', reason: 'missing' });
         expect(await deleteStoredCredential(io)).toBe(false);
@@ -210,7 +212,7 @@ describe('credential store', () => {
     ])('rejects an invalid API key (%s) before writing', async (invalidApiKey, _reason, expectedMessage) => {
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
 
-        await expect(writeStoredCredential(io, invalidApiKey)).rejects.toThrow(expectedMessage);
+        await expect(writeStoredCredential(io, { api_key: invalidApiKey })).rejects.toThrow(expectedMessage);
         expect(io.files.size).toBe(0);
     });
 
@@ -226,7 +228,9 @@ describe('credential store', () => {
             },
         };
 
-        await expect(writeStoredCredential(failingIo, TEST_CLI_API_KEY)).rejects.toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED' });
+        await expect(writeStoredCredential(failingIo, { api_key: TEST_CLI_API_KEY })).rejects.toMatchObject({
+            code: 'CLI_CREDENTIAL_WRITE_FAILED',
+        });
         expect(await readStoredCredential(io)).toEqual({ status: 'ok', credential: { api_key: 'modem_previous' } });
         expect([...io.files.keys()]).toEqual([TEST_CLI_CREDENTIAL_PATH]);
     });
@@ -239,7 +243,7 @@ describe('credential store', () => {
             },
         };
 
-        await expect(writeStoredCredential(io, TEST_CLI_API_KEY)).rejects.toMatchObject({
+        await expect(writeStoredCredential(io, { api_key: TEST_CLI_API_KEY })).rejects.toMatchObject({
             code: 'CLI_CREDENTIAL_WRITE_FAILED',
             safeDetails: { path: TEST_CLI_CREDENTIAL_PATH },
         });

@@ -1,46 +1,49 @@
-import { inspect } from 'node:util';
 import { CliExit } from '../core/cli-errors.ts';
 import { createTestCliIo, TEST_CLI_CREDENTIAL_PATH, TEST_CLI_HOME } from '../core/test-cli-io.ts';
-import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, resolveCliCredential } from './cli-config.ts';
+import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, resolveModemOrigins } from './cli-config.ts';
+import { resolveCliSession } from './cli-session.ts';
 
-describe('fixed production URLs', () => {
-    it('pins every API request and dashboard link to production', () => {
+describe('API and dashboard origins', () => {
+    it('defaults to production', () => {
         expect(MODEM_PRODUCTION_API_URL).toBe('https://api.modem.dev/v1/');
         expect(MODEM_PRODUCTION_DASHBOARD_URL).toBe('https://app.modem.dev/');
+        const origins = resolveModemOrigins(createTestCliIo());
+        expect(origins.apiUrl.toString()).toBe('https://api.modem.dev/v1/');
+        expect(origins.appUrl.toString()).toBe('https://app.modem.dev/');
+    });
+
+    it('accepts https overrides and plain http only on loopback, for local testing', () => {
+        const origins = resolveModemOrigins(
+            createTestCliIo({ env: { MODEM_API_URL: 'http://localhost:3000/api/v1', MODEM_APP_URL: 'http://127.0.0.1:3000/ignored' } }),
+        );
+        expect(origins.apiUrl.toString()).toBe('http://localhost:3000/api/v1/');
+        expect(origins.appUrl.toString()).toBe('http://127.0.0.1:3000/');
+    });
+
+    it.each([
+        ['MODEM_API_URL', 'http://api.example.com/v1'],
+        ['MODEM_APP_URL', 'https://user:pass@app.example.com'],
+        ['MODEM_APP_URL', 'https://app.example.com/?next=x'],
+        ['MODEM_API_URL', 'not a url'],
+    ])('refuses %s=%s', (variable, value) => {
+        expect(() => resolveModemOrigins(createTestCliIo({ env: { [variable]: value } }))).toThrow(
+            expect.objectContaining({ code: 'CLI_ORIGIN_OVERRIDE_INVALID', exitCode: 3 }),
+        );
     });
 });
 
-describe('resolveCliCredential', () => {
-    it('uses only the stored file credential and never reads an environment, flag file, or stdin credential', async () => {
+describe('stored credential failures', () => {
+    it('never reads a flag file or stdin credential', async () => {
         const io = createTestCliIo({
-            env: {
-                HOME: TEST_CLI_HOME,
-                MODEM_API_KEY: 'modem_environment',
-                MODEM_API_URL: 'https://environment.example/v1',
-            },
-            files: {
-                [TEST_CLI_CREDENTIAL_PATH]: JSON.stringify({ api_key: 'modem_stored' }),
-                'flag-key.txt': 'modem_flag',
-            },
+            env: { HOME: TEST_CLI_HOME, MODEM_API_KEY: 'modem_environment' },
+            files: { 'flag-key.txt': 'modem_flag' },
             stdin: 'modem_stdin',
         });
 
-        const credential = await resolveCliCredential(io);
+        const session = await resolveCliSession({ io, fetchImplementation: fetch });
 
-        expect(credential.reveal()).toBe('modem_stored');
+        expect(session.secrets).toEqual(['modem_environment']);
         expect(io.stdinReads.count).toBe(0);
-    });
-
-    it('keeps the stored secret redacted in strings and diagnostics', async () => {
-        const io = createTestCliIo({
-            env: { HOME: TEST_CLI_HOME },
-            files: { [TEST_CLI_CREDENTIAL_PATH]: JSON.stringify({ api_key: 'modem_stored' }) },
-        });
-
-        const credential = await resolveCliCredential(io);
-
-        expect(String(credential)).toBe('[REDACTED]');
-        expect(inspect(credential)).toBe('RedactedCredential([REDACTED])');
     });
 
     it.each([
@@ -54,13 +57,13 @@ describe('resolveCliCredential', () => {
         ],
     ])('directs the user to login when the stored credential is %s', async (_condition, contents, reason, message) => {
         const io = createTestCliIo({
-            env: { HOME: TEST_CLI_HOME, MODEM_API_KEY: 'modem_environment' },
+            env: { HOME: TEST_CLI_HOME },
             files: contents === undefined ? {} : { [TEST_CLI_CREDENTIAL_PATH]: contents },
         });
 
         let failure: CliExit | undefined;
         try {
-            await resolveCliCredential(io);
+            await resolveCliSession({ io, fetchImplementation: fetch });
         } catch (cause) {
             if (!(cause instanceof CliExit)) throw cause;
             failure = cause;
@@ -85,7 +88,7 @@ describe('resolveCliCredential', () => {
                 throw new Error('EACCES: permission denied');
             },
         };
-        await expect(resolveCliCredential(unreadableIo)).rejects.toMatchObject({
+        await expect(resolveCliSession({ io: unreadableIo, fetchImplementation: fetch })).rejects.toMatchObject({
             code: 'CLI_AUTH_REQUIRED',
             exitCode: 2,
             safeDetails: { reason: 'unreadable' },

@@ -1,11 +1,11 @@
 import { z } from 'zod';
-import { createModemCliCommand } from '../commands/api-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, TEST_CLI_HOME, type TestCliIo } from '../core/test-cli-io.ts';
 import { MAX_HTTP_RESPONSE_BODY_BYTES, type CliFetch } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
 import { writeBoundedCliFailure } from '../output/command-output.ts';
+import { createModemCliCommand } from '../program.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import {
     agentJsonObjectSchema as testAgentJsonObjectSchema,
@@ -13,6 +13,7 @@ import {
 } from './agent-command-invocation.ts';
 import { addAllPagesResponseBytes } from './agent-commands.ts';
 import { collectAgentOperationSemanticIssues } from './command-input-validation.ts';
+import { adoptCommittedSpecForTest, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
 
 interface CapturedRequest {
     readonly url: string;
@@ -53,6 +54,32 @@ function requireCliExit(cause: unknown): CliExit {
     if (cause instanceof CliExit) return cause;
     throw new Error('Expected command to throw CliExit', { cause });
 }
+
+/** Removes the dedicated archive operation, leaving the spec as it was before the API shipped that route. */
+const removeTopicArchiveOperation: TestSpecMutation = (document) => {
+    delete document.paths['/topics/{topicId}/archive'];
+};
+
+/** Restores the retired semantic-search inputs to the topic list, as an older cached or pinned spec still declares them. */
+const declareTopicSemanticSearch: TestSpecMutation = (document) => {
+    const topicsList = testSpecOperationSchema.parse(document.paths['/topics']?.get);
+    const sortBySchema = z.looseObject({ name: z.literal('sortBy'), schema: z.looseObject({ enum: z.array(z.string()) }) });
+    const parameters = (topicsList.parameters ?? []).map((parameter) => {
+        const sortBy = sortBySchema.safeParse(parameter);
+        if (!sortBy.success) return parameter;
+        return { ...sortBy.data, schema: { ...sortBy.data.schema, enum: [...sortBy.data.schema.enum, 'similarity'] } };
+    });
+    document.paths['/topics'] = {
+        get: {
+            ...topicsList,
+            parameters: [
+                ...parameters,
+                { in: 'query', name: 'embeddingSearch', schema: { type: 'string' } },
+                { in: 'query', name: 'minSimilarity', schema: { type: 'number' } },
+            ],
+        },
+    };
+};
 
 function getRecoveryArtifactPaths(io: TestCliIo): string[] {
     return [...io.files.keys()].filter((filePath) => filePath.includes('/modem/replay/'));
@@ -243,15 +270,20 @@ describe('Modem agent-first commands', () => {
                     }),
                 ),
             }),
-            z.object({ schema_version: z.string() }),
+            z.looseObject({ schema_version: z.string() }),
         );
         expect(rawOutput).toBe(`${JSON.stringify(JSON.parse(rawOutput))}\n`);
         expect(fetchCalls).toBe(0);
         // Level 2 carries only action-selection facts: action, summary, side-effect class, and capabilities.
+        const updateAction = listing.data.actions.find(({ action }) => action === 'update');
+        expect(updateAction).toMatchObject({ command: 'topics update', summary: 'Update topic', side_effect: 'mutation' });
+        expect(updateAction?.capabilities).toEqual(expect.arrayContaining(['dry_run', 'idempotency']));
+        // The dedicated archive operation is a generated action, and the one the unarchive shortcut runs through.
+        expect(updateAction?.capabilities).not.toContain('archive_shortcuts');
         expect(listing.data.actions).toContainEqual({
-            action: 'update',
-            command: 'topics update',
-            summary: 'Update topic',
+            action: 'archive',
+            command: 'topics archive',
+            summary: 'Archive topic',
             side_effect: 'mutation',
             capabilities: expect.arrayContaining(['dry_run', 'idempotency', 'archive_shortcuts']),
         });
@@ -262,18 +294,60 @@ describe('Modem agent-first commands', () => {
                 capabilities: expect.arrayContaining(['jq', 'pagination', 'jsonl', 'dashboard_url']),
             }),
         );
-        // Machine-readable topic shortcuts stay discoverable at level 2.
-        expect(listing.data.shortcuts).toContainEqual({
-            command: 'topics archive',
-            argv: ['modem', 'topics', 'archive', '<topicId>'],
-            canonical_operation_id: 'topics.update',
+        // Machine-readable topic shortcuts stay discoverable at level 2. `topics archive` is listed as an
+        // action above, so it is not repeated as a shortcut.
+        expect(listing.data.shortcuts).toEqual([
+            { command: 'topics unarchive', argv: ['modem', 'topics', 'unarchive', '<topicId>'], canonical_operation_id: 'topics.archive' },
+            { command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'], client_side: true },
+        ]);
+        // Nothing in the committed spec is left out, so the listing reports no excluded operations.
+        expect(listing.meta).not.toHaveProperty('excluded_operations');
+    });
+
+    it('advertises both archive shortcuts over topics update for a catalog that predates the archive operation', async () => {
+        adoptCommittedSpecForTest(removeTopicArchiveOperation);
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await command.parseAsync(['node', 'modem', 'commands', 'list', 'topics']);
+
+        const listing = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({
+                actions: z.array(z.object({ action: z.string().nullable(), capabilities: z.array(z.string()) })),
+                shortcuts: z.array(z.object({ command: z.string(), canonical_operation_id: z.string().optional() })),
+            }),
+        );
+        expect(listing.data.actions.map(({ action }) => action)).not.toContain('archive');
+        expect(listing.data.actions.find(({ action }) => action === 'update')?.capabilities).toContain('archive_shortcuts');
+        expect(listing.data.shortcuts).toEqual([
+            { command: 'topics archive', canonical_operation_id: 'topics.update' },
+            { command: 'topics unarchive', canonical_operation_id: 'topics.update' },
+            { command: 'topics url' },
+        ]);
+    });
+
+    it('reports spec operations it could not expose in discovery metadata, scoped to the listed resource', async () => {
+        adoptCommittedSpecForTest((document) => {
+            document.paths['/topics/{topicId}/unarchive'] = { post: createTestSpecOperation('topics.unarchive', 'Restore a topic') };
         });
-        expect(listing.data.shortcuts).toContainEqual({
-            command: 'topics url',
-            argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'],
-            client_side: true,
-        });
-        expect(listing.data.shortcuts).not.toContainEqual(expect.objectContaining({ command: 'topics open' }));
+        const excludedOperation = {
+            method: 'POST',
+            path: '/topics/{topicId}/unarchive',
+            operation_id: 'topics.unarchive',
+            command: 'topics unarchive',
+            reason: 'built_in_command',
+        };
+        const listMeta = async (arguments_: readonly string[]) => {
+            const io = createTestCliIo();
+            await createAgentTestCommand(io, async () => new Response()).parseAsync(['node', 'modem', 'commands', 'list', ...arguments_]);
+            return parseTestSuccess(io.stdout.join(''), z.unknown()).meta;
+        };
+
+        // The colliding operation costs nothing else: discovery still works and names what it left out.
+        expect(await listMeta([])).toMatchObject({ excluded_operations: [excludedOperation] });
+        expect(await listMeta(['topics'])).toMatchObject({ excluded_operations: [excludedOperation] });
+        expect(await listMeta(['people'])).not.toHaveProperty('excluded_operations');
     });
 
     it('omits the shortcuts key for a resource without shortcuts', async () => {
@@ -327,6 +401,29 @@ describe('Modem agent-first commands', () => {
         expect(description).not.toHaveProperty('examples');
         expect(description).not.toHaveProperty('capabilities');
         expect(description).not.toHaveProperty('method');
+    });
+
+    it('describes the archive command with the input it sends when none is given', async () => {
+        const io = createTestCliIo();
+        const command = createAgentTestCommand(io, async () => new Response());
+
+        await command.parseAsync(['node', 'modem', 'describe', 'topics', 'archive']);
+
+        const envelope = parseTestSuccess(
+            io.stdout.join(''),
+            z.object({
+                command: z.literal('topics archive'),
+                input_required: z.boolean(),
+                input_default: testAgentJsonObjectSchema,
+                input_schema: z.object({ properties: testAgentJsonObjectSchema, required: z.array(z.string()) }),
+            }),
+            z.object({ operation_id: z.string() }),
+        );
+        expect(envelope.meta.operation_id).toBe('topics.archive');
+        // The spec requires a body with `archived`; the CLI supplies it, so `--input` itself is optional.
+        expect(envelope.data.input_schema.required).toEqual(['archived']);
+        expect(envelope.data.input_required).toBe(false);
+        expect(envelope.data.input_default).toEqual({ archived: true });
     });
 
     it('describes JSONL as an implicit all-pages stream whose exit code proves completion', async () => {
@@ -895,6 +992,7 @@ describe('Modem agent-first commands', () => {
         ['people.bulkUpdate', { people: [{ personId: '123' }] }, 'empty_bulk_item'],
         ['topics.bulkUpdate', { topicIds: ['11111111-1111-4111-8111-111111111111'] }, 'empty_bulk_update'],
         ['topics.update', { archived: false, archivedReason: 'duplicate' }, 'archived_reason_requires_archive'],
+        ['topics.archive', { archived: false, archivedReason: 'duplicate' }, 'archived_reason_requires_archive'],
         ['identities.identify', { identifications: [{}] }, 'empty_identification'],
         ['identities.identify', { identifications: [{ company: { domains: [] } }] }, 'empty_identification'],
         ['groups.list', {}, 'exactly_one'],
@@ -923,7 +1021,7 @@ describe('Modem agent-first commands', () => {
         );
     });
 
-    it('supports topic archive and unarchive sugar through the canonical update operation', async () => {
+    it('archives and unarchives through the dedicated archive operation', async () => {
         const dryRunIo = createTestCliIo();
         const dryRunCommand = createAgentTestCommand(dryRunIo, async () => {
             throw new Error('dry-run must not fetch');
@@ -944,23 +1042,141 @@ describe('Modem agent-first commands', () => {
         ]);
 
         const dryRunOut = dryRunIo.stdout.join('');
-        const plan = parseTestSuccess(dryRunOut, z.object({ dry_run: z.literal(true), validation: z.object({ valid: z.literal(true) }) }));
-        // The archive sugar's resolved body, reason, and idempotency key never appear in the dry-run receipt.
+        const plan = parseTestSuccess(
+            dryRunOut,
+            z.object({ dry_run: z.literal(true), validation: z.object({ valid: z.literal(true) }) }),
+            z.object({ operation_id: z.string() }),
+        );
+        expect(plan.meta.operation_id).toBe('topics.archive');
+        // The archive command's resolved body, reason, and idempotency key never appear in the dry-run receipt.
         expect(plan.data).not.toHaveProperty('request');
         expect(dryRunOut).not.toContain('archivedReason');
         expect(dryRunOut).not.toContain('duplicate');
         expect(dryRunOut).not.toContain('idempotency-key');
         expect(plan.data).not.toHaveProperty('next_steps');
 
-        const liveIo = createAuthenticatedTestCliIo();
-        let capturedRequest: CapturedRequest | undefined;
-        const liveCommand = createAgentTestCommand(liveIo, async (input, init) => {
-            capturedRequest = { url: String(input), init };
-            return Response.json({ id: topicId, archivedAt: null });
+        const sendTopicCommand = async (arguments_: readonly string[]) => {
+            const io = createAuthenticatedTestCliIo();
+            let capturedRequest: CapturedRequest | undefined;
+            const command = createAgentTestCommand(io, async (input, init) => {
+                capturedRequest = { url: String(input), init };
+                return Response.json({ topicId, archived: true, archivedAt: null, archivedByUserId: null, archivedReason: null });
+            });
+            await command.parseAsync(['node', 'modem', 'topics', ...arguments_, '--format', 'json']);
+            return {
+                method: capturedRequest?.init?.method,
+                url: capturedRequest?.url,
+                body: capturedRequest?.init?.body,
+                idempotencyKey: new Headers(capturedRequest?.init?.headers).get('Idempotency-Key'),
+                operationId: parseTestSuccess(io.stdout.join(''), z.unknown(), z.object({ operation_id: z.string() })).meta.operation_id,
+            };
+        };
+        const archiveRequest = { method: 'POST', url: `https://api.modem.dev/v1/topics/${topicId}/archive`, operationId: 'topics.archive' };
+
+        // A bare archive sends the body the spec requires; the caller never has to spell it out.
+        expect(await sendTopicCommand(['archive', topicId])).toMatchObject({
+            ...archiveRequest,
+            body: '{"archived":true}',
+            idempotencyKey: expect.any(String),
         });
-        await liveCommand.parseAsync(['node', 'modem', 'topics', 'unarchive', topicId, '--format', 'json']);
-        expect(capturedRequest?.init?.body).toBe('{"archived":false}');
-        expect(new Headers(capturedRequest?.init?.headers).get('Idempotency-Key')).toBeTruthy();
+        expect(await sendTopicCommand(['archive', topicId, '--reason', 'duplicate'])).toMatchObject({
+            ...archiveRequest,
+            body: '{"archived":true,"archivedReason":"duplicate"}',
+        });
+        // As a generated command it also takes the operation's exact input, restoring included.
+        expect(await sendTopicCommand(['archive', topicId, '--input', '{"archived":false}'])).toMatchObject({
+            ...archiveRequest,
+            body: '{"archived":false}',
+        });
+        expect(await sendTopicCommand(['unarchive', topicId])).toMatchObject({
+            ...archiveRequest,
+            body: '{"archived":false}',
+            idempotencyKey: expect.any(String),
+        });
+    });
+
+    it('rejects an archive reason given both as --reason and inside --input', async () => {
+        const io = createAuthenticatedTestCliIo();
+        let fetchCalls = 0;
+        const command = createAgentTestCommand(io, async () => {
+            fetchCalls += 1;
+            return new Response();
+        });
+
+        await expect(
+            command.parseAsync([
+                'node',
+                'modem',
+                'topics',
+                'archive',
+                '11111111-1111-4111-8111-111111111111',
+                '--reason',
+                'duplicate',
+                '--input',
+                '{"archived":true}',
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_INPUT_CONFLICT', exitCode: 3 } satisfies Partial<CliExit>);
+        expect(fetchCalls).toBe(0);
+    });
+
+    it('points an unarchive retry at a command that accepts the preserved input', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const command = createAgentTestCommand(io, async () => {
+            throw new Error('socket closed after upload');
+        });
+        const topicId = '11111111-1111-4111-8111-111111111111';
+
+        let error: unknown;
+        try {
+            await command.parseAsync(['node', 'modem', 'topics', 'unarchive', topicId, '--format', 'json']);
+        } catch (caught) {
+            error = caught;
+        }
+
+        // `topics unarchive` takes no --input, so recovery runs through the archive command it is a shortcut over.
+        const cliError = requireCliExit(error);
+        expect(cliError).toMatchObject({ code: 'CLI_NETWORK_REQUEST_FAILED', nextStep: { action: 'retry_request' } });
+        const retryArgv = cliError.nextStep?.argv ?? [];
+        expect(retryArgv.slice(0, 4)).toEqual(['modem', 'topics', 'archive', topicId]);
+        expect(retryArgv[retryArgv.indexOf('--input') + 1]).toMatch(/^@/u);
+        expect(retryArgv[retryArgv.indexOf('--idempotency-key') + 1]).toBe(cliError.idempotencyKey);
+
+        // The preserved argv is one the CLI itself accepts: replaying it reaches the same archive route.
+        let replayedRequest: CapturedRequest | undefined;
+        const replayCommand = createAgentTestCommand(io, async (input, init) => {
+            replayedRequest = { url: String(input), init };
+            return Response.json({ topicId, archived: false, archivedAt: null, archivedByUserId: null, archivedReason: null });
+        });
+        await replayCommand.parseAsync(['node', ...retryArgv]);
+        expect(replayedRequest?.url).toBe(`https://api.modem.dev/v1/topics/${topicId}/archive`);
+        expect(replayedRequest?.init?.body).toBe('{"archived":false}');
+        expect(new Headers(replayedRequest?.init?.headers).get('Idempotency-Key')).toBe(cliError.idempotencyKey);
+    });
+
+    it('falls back to topics update for both archive shortcuts when the catalog predates the archive operation', async () => {
+        adoptCommittedSpecForTest(removeTopicArchiveOperation);
+        const topicId = '11111111-1111-4111-8111-111111111111';
+        const sendTopicCommand = async (arguments_: readonly string[]) => {
+            const io = createAuthenticatedTestCliIo();
+            let capturedRequest: CapturedRequest | undefined;
+            const command = createAgentTestCommand(io, async (input, init) => {
+                capturedRequest = { url: String(input), init };
+                return Response.json({ id: topicId, archivedAt: null });
+            });
+            await command.parseAsync(['node', 'modem', 'topics', ...arguments_, '--format', 'json']);
+            return { method: capturedRequest?.init?.method, url: capturedRequest?.url, body: capturedRequest?.init?.body };
+        };
+        const updateRequest = { method: 'PATCH', url: `https://api.modem.dev/v1/topics/${topicId}` };
+
+        expect(await sendTopicCommand(['archive', topicId, '--reason', 'duplicate'])).toEqual({
+            ...updateRequest,
+            body: '{"archived":true,"archivedReason":"duplicate"}',
+        });
+        expect(await sendTopicCommand(['unarchive', topicId])).toEqual({ ...updateRequest, body: '{"archived":false}' });
+        // Over `topics update` the shortcut stays archive-only: it does not take arbitrary update input.
+        await expect(sendTopicCommand(['archive', topicId, '--input', '{"priority":"high"}'])).rejects.toMatchObject({
+            code: 'commander.unknownOption',
+        });
     });
 
     it('validates positional path identifiers against their OpenAPI schemas before fetching', async () => {
@@ -1007,6 +1223,7 @@ describe('Modem agent-first commands', () => {
     });
 
     it('rejects semantic search inputs with an unavailable-capability error before fetch', async () => {
+        adoptCommittedSpecForTest(declareTopicSemanticSearch);
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
         const command = createAgentTestCommand(io, async () => {
@@ -1026,6 +1243,7 @@ describe('Modem agent-first commands', () => {
     });
 
     it('rejects semantic search before authentication, not after it', async () => {
+        adoptCommittedSpecForTest(declareTopicSemanticSearch);
         // No credential is stored, so reaching authentication first would surface CLI_AUTH_REQUIRED instead.
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
         const command = createAgentTestCommand(io, async () => new Response());
@@ -1076,6 +1294,32 @@ describe('Modem agent-first commands', () => {
     });
 
     it('reports one field issue per distinct validation problem', async () => {
+        // An older spec declared each topic id as two identical uuid branches, so one bad id fails both.
+        adoptCommittedSpecForTest((document) => {
+            const uuidBranches = {
+                anyOf: [
+                    { format: 'uuid', type: 'string' },
+                    { format: 'uuid', type: 'string' },
+                ],
+            };
+            document.paths['/topics/merge'] = {
+                post: {
+                    ...createTestSpecOperation('topics.merge', 'Merge topics'),
+                    requestBody: {
+                        required: true,
+                        content: {
+                            'application/json': {
+                                schema: {
+                                    type: 'object',
+                                    properties: { sourceTopicIds: { type: 'array', items: uuidBranches }, targetTopicId: uuidBranches },
+                                    required: ['sourceTopicIds', 'targetTopicId'],
+                                },
+                            },
+                        },
+                    },
+                },
+            };
+        });
         const io = createAuthenticatedTestCliIo();
         const command = createAgentTestCommand(io, async () => new Response());
 
@@ -1093,7 +1337,7 @@ describe('Modem agent-first commands', () => {
             error = caught;
         }
 
-        // The bundled schema declares two identical uuid branches, so the format issue arrives twice.
+        // Both branches report the same format issue; the caller sees it once.
         expect(requireCliExit(error).fieldIssues).toEqual([
             { path: '/sourceTopicIds/0', message: 'must match format "uuid"', code: 'format' },
             { path: '/sourceTopicIds/0', message: 'must match a schema in anyOf', code: 'anyOf' },
@@ -2711,6 +2955,9 @@ describe('Modem agent-first commands', () => {
             actions.length === 0 ? [resource] : actions.map((action) => `${resource} ${action}`),
         );
         expect(catalog).toEqual([
+            'automation-templates list-templates',
+            'automation-templates get-template',
+            'automations create-public',
             'channels list',
             'channels get',
             'companies list',
@@ -2725,6 +2972,7 @@ describe('Modem agent-first commands', () => {
             'companies add-people',
             'groups list',
             'identify',
+            'integrations list',
             'people list',
             'people create',
             'people bulk-update',
@@ -2734,11 +2982,14 @@ describe('Modem agent-first commands', () => {
             'people get-history',
             'people get-identities',
             'people get-source-stats',
+            'stories list',
+            'stories get',
             'topics list',
             'topics bulk-update',
             'topics merge',
             'topics get',
             'topics update',
+            'topics archive',
             'topics get-groups',
             'topics get-history',
             'topics get-people',

@@ -9,7 +9,7 @@ const COMMITTED_SPEC_PATH = path.resolve(import.meta.dirname, '../openapi/openap
 // exercise catalog resolution itself call `resetAgentCatalogForTesting` and install their own.
 const artifactText = readFileSync(COMMITTED_SPEC_PATH, 'utf8');
 const derived = deriveAgentCatalog(artifactText, 'Local');
-adoptAgentCatalog(derived.definitions, {
+adoptAgentCatalog(derived, {
     source: 'local_file',
     artifact: COMMITTED_SPEC_PATH,
     openapi_version: derived.openapiVersion,

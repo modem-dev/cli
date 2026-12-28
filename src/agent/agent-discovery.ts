@@ -1,22 +1,22 @@
 import type { Command } from 'commander';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
+import type { CliSuccessMeta } from '../output/cli-output.ts';
 import { writeBoundedCommandPayload } from '../output/command-output.ts';
-import { addJqOutputOption } from '../output/jq-output.ts';
+import { addCommandOutputOptions, type CommandOutputOptions } from '../output/output-options.ts';
 import { agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
 import { supportsDashboardUrl } from './agent-response.ts';
 import {
     findAgentCommandDefinition,
+    findTopicArchiveShortcutDefinition,
+    getAgentCatalogExclusions,
     getAgentCatalogProvenance,
     getAgentCatalogSchemaVersion,
     loadAgentCommandDefinitions,
+    TOPIC_ARCHIVE_OPERATION_ID,
+    type AgentCatalogExclusion,
     type AgentCommandDefinition,
 } from './openapi-command-catalog.ts';
-
-/** The only option both discovery commands accept: the shared jq projection over the standard envelope. */
-interface DiscoveryCommandOptions {
-    readonly jq?: string;
-}
 
 /** One client-side or canonical-backed shortcut advertised alongside a resource's generated actions. */
 interface AgentCommandShortcut {
@@ -26,24 +26,33 @@ interface AgentCommandShortcut {
     readonly client_side?: boolean;
 }
 
-/** Shortcuts that map to a generated operation or run entirely client-side, keyed by resource. */
-const shortcutsByResource = new Map<string, readonly AgentCommandShortcut[]>([
-    [
-        'topics',
-        [
-            { command: 'topics archive', argv: ['modem', 'topics', 'archive', '<topicId>'], canonical_operation_id: 'topics.update' },
-            { command: 'topics unarchive', argv: ['modem', 'topics', 'unarchive', '<topicId>'], canonical_operation_id: 'topics.update' },
-            { command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'], client_side: true },
-        ],
-    ],
-]);
-
-/** Operation ids that a canonical-backed shortcut targets, derived once so the table is the only source. */
-const canonicalShortcutOperationIds = new Set<string>();
-for (const shortcuts of shortcutsByResource.values()) {
-    for (const shortcut of shortcuts) {
-        if (shortcut.canonical_operation_id !== undefined) canonicalShortcutOperationIds.add(shortcut.canonical_operation_id);
+/**
+ * Lists the shortcuts registered beside one resource's generated actions under the active catalog.
+ *
+ * The topic archive shortcuts follow the same resolution registration uses, so discovery never advertises
+ * a shortcut that was not registered or names an operation it does not execute through. With the dedicated
+ * archive operation in the catalog, `topics archive` is a generated action rather than a shortcut.
+ */
+function listResourceShortcuts(resource: string): readonly AgentCommandShortcut[] {
+    if (resource !== 'topics') return [];
+    const shortcuts: AgentCommandShortcut[] = [];
+    const archiveOperationId = findTopicArchiveShortcutDefinition()?.operationId;
+    if (archiveOperationId !== undefined) {
+        if (archiveOperationId !== TOPIC_ARCHIVE_OPERATION_ID) {
+            shortcuts.push({
+                command: 'topics archive',
+                argv: ['modem', 'topics', 'archive', '<topicId>'],
+                canonical_operation_id: archiveOperationId,
+            });
+        }
+        shortcuts.push({
+            command: 'topics unarchive',
+            argv: ['modem', 'topics', 'unarchive', '<topicId>'],
+            canonical_operation_id: archiveOperationId,
+        });
     }
+    shortcuts.push({ command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'], client_side: true });
+    return shortcuts;
 }
 
 /**
@@ -55,26 +64,54 @@ for (const shortcuts of shortcutsByResource.values()) {
 export function registerAgentCommandDiscovery(program: Command, dependencies: CliCommandDependencies): void {
     const commands = program.command('commands').description('Discover generated agent-first commands');
     commands.action(() => commands.outputHelp());
-    addJqOutputOption(
-        commands.command('list').description('List generated agent-first commands as JSON').argument('[resource]', 'filter by resource'),
-    ).action(async (resource: string | undefined, options: DiscoveryCommandOptions) => {
+    addCommandOutputOptions(
+        commands.command('list').description('List generated agent-first commands').argument('[resource]', 'filter by resource'),
+    ).action(async (resource: string | undefined, options: CommandOutputOptions) => {
         await writeBoundedCommandPayload(dependencies.io, {
             payload: resource === undefined ? listResourceIndex() : listResourceActions(resource),
-            meta: { schema_version: getAgentCatalogSchemaVersion(), catalog_source: getAgentCatalogProvenance().source },
+            meta: createCommandListMeta(resource),
+            format: options.format,
             jq: options.jq,
         });
     });
 }
 
+/**
+ * Builds discovery metadata, reporting any spec operation the listing leaves out.
+ *
+ * An excluded operation exists in the API but has no generated command, so the listing alone would hide
+ * it. `excluded_operations` names each one and why; it is omitted when the catalog exposes everything.
+ * A resource listing reports only the operations that would have been that resource's commands.
+ */
+function createCommandListMeta(resource: string | undefined): CliSuccessMeta {
+    const meta: CliSuccessMeta = {
+        schema_version: getAgentCatalogSchemaVersion(),
+        catalog_source: getAgentCatalogProvenance().source,
+    };
+    const exclusions = getAgentCatalogExclusions().filter(
+        (exclusion) => resource === undefined || exclusion.command?.split(' ')[0] === resource,
+    );
+    if (exclusions.length > 0) meta.excluded_operations = exclusions.map(describeCatalogExclusion);
+    return meta;
+}
+
+/** Renders one excluded operation with the protocol's snake_case field names, omitting what it never had. */
+function describeCatalogExclusion(exclusion: AgentCatalogExclusion): AgentJsonObject {
+    const located = { method: exclusion.method, path: exclusion.path };
+    const identified = exclusion.operationId === undefined ? located : { ...located, operation_id: exclusion.operationId };
+    const named = exclusion.command === undefined ? identified : { ...identified, command: exclusion.command };
+    return { ...named, reason: exclusion.reason };
+}
+
 /** Registers exact JSON Schema discovery for one generated command. */
 export function registerAgentCommandDescription(program: Command, dependencies: CliCommandDependencies): void {
-    addJqOutputOption(
+    addCommandOutputOptions(
         program
             .command('describe')
             .description('Describe one command with input/output JSON Schema')
             .argument('<resource>', 'command resource')
             .argument('[action]', 'resource action; omit only for a single-operation root command'),
-    ).action(async (resource: string, action: string | undefined, options: DiscoveryCommandOptions) => {
+    ).action(async (resource: string, action: string | undefined, options: CommandOutputOptions) => {
         const definition = findAgentCommandDefinition(resource, action);
         if (definition === undefined) {
             const candidates = filterAgentCommandDefinitions(resource).map(({ command }) => command);
@@ -98,6 +135,7 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
                 schema_version: getAgentCatalogSchemaVersion(),
                 catalog_source: getAgentCatalogProvenance().source,
             },
+            format: options.format,
             jq: options.jq,
         });
     });
@@ -128,8 +166,8 @@ function listResourceActions(resource: string) {
         side_effect: definition.sideEffect,
         capabilities: getAgentCommandCapabilities(definition),
     }));
-    const shortcuts = shortcutsByResource.get(resource);
-    if (shortcuts === undefined) return { resource, actions };
+    const shortcuts = listResourceShortcuts(resource);
+    if (shortcuts.length === 0) return { resource, actions };
     return { resource, actions, shortcuts };
 }
 
@@ -148,9 +186,11 @@ function describeCommand(definition: AgentCommandDefinition): AgentJsonObject {
         input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
         output_schema: parseCatalogJsonValue(definition, definition.outputSchema),
     };
+    // When `--input` is optional because the CLI supplies one, the contract states exactly what is sent.
+    const inputContract = definition.defaultInput === undefined ? description : { ...description, input_default: definition.defaultInput };
     // Paginated reads accept `--format jsonl`; describe carries the stream contract so agents learn about
     // partial stdout and the exit-code check without a separate discovery call.
-    return definition.paginated ? { ...description, jsonl: createJsonlDiscoveryContract() } : description;
+    return definition.paginated ? { ...inputContract, jsonl: createJsonlDiscoveryContract() } : inputContract;
 }
 
 /**
@@ -158,8 +198,9 @@ function describeCommand(definition: AgentCommandDefinition): AgentJsonObject {
  *
  * A single-operation root command (identify, whoami) has no action, so its own help summary reads better
  * than a generic "Work with" label. This depends on the catalog invariant that a resource with an actionless
- * root definition has exactly that one definition, which `assertAgentResourceGroupingConsistent` enforces at
- * catalog construction — so the first-seen definition is always representative, regardless of iteration order.
+ * root definition has exactly that one definition, which catalog derivation guarantees by excluding whichever side
+ * of a root-and-actions clash loses the resource — so the first-seen definition is always representative, regardless
+ * of iteration order.
  */
 function resourceSummary(definition: AgentCommandDefinition): string {
     return definition.action === undefined ? definition.helpSummary : `Work with Modem ${definition.resource}`;
@@ -186,7 +227,7 @@ function getAgentCommandCapabilities(definition: AgentCommandDefinition): readon
         ...(definition.sideEffect === 'mutation' ? ['dry_run', 'idempotency'] : []),
         ...(definition.paginated ? ['pagination', 'all_pages', 'jsonl'] : []),
         ...(supportsDashboardUrl(definition) ? ['dashboard_url'] : []),
-        ...(canonicalShortcutOperationIds.has(definition.operationId) ? ['archive_shortcuts'] : []),
+        ...(findTopicArchiveShortcutDefinition()?.operationId === definition.operationId ? ['archive_shortcuts'] : []),
     ];
 }
 

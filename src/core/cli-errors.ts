@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /** Exit codes form the stable command-line contract for local and HTTP failures. */
-export type CliExitCode = 1 | 2 | 3 | 4 | 5;
+export type CliExitCode = 1 | 2 | 3 | 4 | 5 | 6;
 
 /** One machine-readable field issue from local or server-side validation. */
 export interface CliFieldIssue {
@@ -19,7 +19,14 @@ type CliNextStepAction =
     | 'verify_identity'
     | 'retry_request'
     | 'replay_request'
-    | 'inspect_skill_status';
+    | 'inspect_skill_status'
+    | 'resume'
+    | 'confirm'
+    | 'check_status'
+    | 'list_tools'
+    | 'list_profiles'
+    | 'show_profile'
+    | 'sign_out';
 
 /** One safe executable recovery action represented without shell quoting ambiguity. */
 export interface CliNextStep {
@@ -52,7 +59,7 @@ interface CliExitDetails {
 export interface AppliedLocalStateDetails {
     readonly local_state_outcome: 'applied';
     readonly credential_state?: 'absent' | 'stored';
-    readonly skill_state?: 'linked';
+    readonly skill_state?: 'linked' | 'copied';
     readonly path?: string;
 }
 
@@ -243,6 +250,8 @@ function defaultCliErrorCode(exitCode: CliExitCode): string {
             return 'CLI_RESOURCE_NOT_FOUND';
         case 5:
             return 'CLI_RATE_LIMITED';
+        case 6:
+            return 'CLI_PENDING';
     }
 }
 

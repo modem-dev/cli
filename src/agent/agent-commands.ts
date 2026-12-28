@@ -1,7 +1,9 @@
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
-import { MODEM_PRODUCTION_API_URL, resolveCliCredential, type RedactedCredential } from '../auth/cli-config.ts';
+import { resolveModemOrigins } from '../auth/cli-config.ts';
+import { resolveCliSession, type CliSession } from '../auth/cli-session.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
+import { registerIntegrationConnectCommand, renderIntegrationListPayload } from '../commands/integrations-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, replaceCliFailureNextStep, routeJsonlStreamFailure, type CliNextStep } from '../core/cli-errors.ts';
 import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../http/http-transport.ts';
@@ -50,14 +52,17 @@ import {
 } from './agent-response.ts';
 import { assertAgentCommandInput, assertAgentCommandPathParameter } from './command-input-validation.ts';
 import {
-    findAgentCommandDefinition,
+    findTopicArchiveShortcutDefinition,
     isAgentCatalogAvailable,
     loadAgentCommandDefinitions,
+    TOPIC_ARCHIVE_OPERATION_ID,
     type AgentCommandDefinition,
 } from './openapi-command-catalog.ts';
 import { registerTopicDashboardCommands, resolveTopicDashboardLocation } from './topic-dashboard-command.ts';
 
 /** Maximum total response bytes retained while following every pagination page. */
+/** The list operation whose rows `integrations connect` and onboarding act on. */
+const INTEGRATIONS_LIST_OPERATION_ID = 'integrations.list';
 export const MAX_ALL_PAGES_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 const positiveIntegerSchema = z.coerce.number().int().positive();
@@ -85,6 +90,8 @@ interface TopicArchiveInput {
     archived: true;
     archivedReason?: string;
 }
+
+const topicArchiveReasonOptionSchema = z.string().optional();
 
 interface ResolvedAgentCommandInput {
     readonly value: AgentJsonObject;
@@ -123,8 +130,11 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
     // `topics url` is the exception worth keeping: it derives a dashboard link locally from arguments
     // alone, so the skill promises it works offline, and dropping it with the catalog would break that
     // promise exactly when the network the catalog needs is the thing that is missing.
+    // `integrations connect` is kept for the same reason: it is hand-written over the list endpoint, so it
+    // does not need the catalog to know how to call it.
     if (!isAgentCatalogAvailable()) {
         registerTopicDashboardCommands(createResourceCommand(program, 'topics'), dependencies);
+        registerIntegrationConnectCommand(createResourceCommand(program, 'integrations'), dependencies);
         return;
     }
 
@@ -140,15 +150,18 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
             resourceCommand = createResourceCommand(program, definition.resource);
             resourceCommands.set(definition.resource, resourceCommand);
         }
-        registerAgentEndpointCommand(resourceCommand, definition, dependencies);
+        const command = registerAgentEndpointCommand(resourceCommand, definition, dependencies);
+        if (definition.operationId === TOPIC_ARCHIVE_OPERATION_ID) addTopicArchiveReasonOption(command);
     }
 
+    registerIntegrationConnectCommand(resourceCommands.get('integrations') ?? createResourceCommand(program, 'integrations'), dependencies);
+
     const topicsCommand = resourceCommands.get('topics');
-    const topicUpdateDefinition = findAgentCommandDefinition('topics', 'update');
+    const topicArchiveShortcutDefinition = findTopicArchiveShortcutDefinition();
     if (topicsCommand !== undefined) {
         registerTopicDashboardCommands(topicsCommand, dependencies);
-        if (topicUpdateDefinition !== undefined) {
-            registerTopicArchiveCommands(topicsCommand, topicUpdateDefinition, dependencies);
+        if (topicArchiveShortcutDefinition !== undefined) {
+            registerTopicArchiveShortcuts(topicsCommand, topicArchiveShortcutDefinition, dependencies);
         }
     }
 }
@@ -180,12 +193,12 @@ function addMutationOptions(command: Command): Command {
         .option('--dry-run', 'validate the request offline and print a non-sensitive validation receipt');
 }
 
-/** Registers one generated endpoint beneath either the root command or a resource command. */
+/** Registers one generated endpoint beneath either the root command or a resource command, returning it for sugar. */
 function registerAgentEndpointCommand(
     parentCommand: Command,
     definition: AgentCommandDefinition,
     dependencies: CliCommandDependencies,
-): void {
+): Command {
     const commandName = definition.action ?? definition.resource;
     const command = parentCommand.command(commandName).description(definition.description).summary(definition.helpSummary);
     if (definition.pathParameters.length > 1) {
@@ -204,7 +217,8 @@ function registerAgentEndpointCommand(
                 ? 'schema-known JSON object (@file or - accepted; see modem describe) for query input'
                 : 'schema-known JSON object (@file or - accepted; see modem describe) for the request body';
         if (definition.inputRequired) command.requiredOption('--input <value>', `${inputDescription} (required)`);
-        else command.option('--input <value>', inputDescription);
+        else if (definition.defaultInput === undefined) command.option('--input <value>', inputDescription);
+        else command.option('--input <value>', `${inputDescription} (default: ${JSON.stringify(definition.defaultInput)})`);
         command.option('--input-sha256 <digest>', 'require resolved input bytes to match SHA-256');
     }
 
@@ -235,41 +249,79 @@ function registerAgentEndpointCommand(
             await executeAgentEndpointCommand(definition, pathId, options, dependencies);
         });
     }
+    return command;
 }
 
-/** Registers archive and unarchive sugar backed by the canonical `topics update` operation. */
-function registerTopicArchiveCommands(
+/**
+ * Adds the `--reason` shorthand to the generated `topics archive` command.
+ *
+ * `topics archive <topicId> --reason <reason>` predates the dedicated archive operation, when the command
+ * was hand-written over `topics update`. The generated command that replaced it keeps the same spelling:
+ * the shorthand is rewritten into the `--input` the operation takes before the command runs.
+ */
+function addTopicArchiveReasonOption(archiveCommand: Command): void {
+    archiveCommand
+        .option('--reason <reason>', 'archive reason; shorthand for --input \'{"archived":true,"archivedReason":"<reason>"}\'')
+        .hook('preAction', (actionCommand) => {
+            const reason = topicArchiveReasonOptionSchema.parse(actionCommand.getOptionValue('reason'));
+            if (reason === undefined) return;
+            if (actionCommand.getOptionValue('input') !== undefined) {
+                throw new CliExit('--reason cannot be combined with --input; put archivedReason in the input object', 3, {
+                    code: 'CLI_INPUT_CONFLICT',
+                });
+            }
+            actionCommand.setOptionValue('input', JSON.stringify(createTopicArchiveInput(reason)));
+        });
+}
+
+/** Builds the archive request body both topic archive spellings send. */
+function createTopicArchiveInput(reason: string | undefined): TopicArchiveInput {
+    const input: TopicArchiveInput = { archived: true };
+    if (reason !== undefined) input.archivedReason = reason;
+    return input;
+}
+
+/**
+ * Registers the hand-written topic archive shortcuts over the operation that carries archive state.
+ *
+ * With the dedicated archive operation in the catalog, `topics archive` is already its generated command,
+ * so only `topics unarchive` is added here: the same operation with `archived: false`. A catalog from
+ * before that operation existed has neither, and both are registered over `topics update` instead.
+ */
+function registerTopicArchiveShortcuts(
     topicsCommand: Command,
-    updateDefinition: AgentCommandDefinition,
+    shortcutDefinition: AgentCommandDefinition,
     dependencies: CliCommandDependencies,
 ): void {
-    const archiveCommand = addMutationOptions(
-        addSharedCommandOptions(topicsCommand.command('archive').description('Archive a topic through topics update'), 'json or pretty'),
-    )
-        .argument('<topicId>', 'topicId path identifier')
-        .option('--reason <reason>', 'optional archive reason')
-        .action(async (topicId: string, options: TopicArchiveOptions) => {
-            const input: TopicArchiveInput = { archived: true };
-            if (options.reason !== undefined) input.archivedReason = options.reason;
-            await executeAgentEndpointCommand(updateDefinition, topicId, { ...options, input: JSON.stringify(input) }, dependencies);
-        });
-    archiveCommand.addHelpText('after', '\nCanonical equivalent:\n  modem topics update <topicId> --input \'{"archived":true}\'\n');
+    const canonicalCommand = `modem ${shortcutDefinition.command} <topicId> --input`;
+    if (shortcutDefinition.operationId !== TOPIC_ARCHIVE_OPERATION_ID) {
+        addMutationOptions(
+            addSharedCommandOptions(
+                topicsCommand.command('archive').description(`Archive a topic through ${shortcutDefinition.command}`),
+                'json or pretty',
+            ),
+        )
+            .argument('<topicId>', 'topicId path identifier')
+            .option('--reason <reason>', 'optional archive reason')
+            .action(async (topicId: string, options: TopicArchiveOptions) => {
+                const input = JSON.stringify(createTopicArchiveInput(options.reason));
+                await executeAgentEndpointCommand(shortcutDefinition, topicId, { ...options, input }, dependencies);
+            })
+            .addHelpText('after', `\nCanonical equivalent:\n  ${canonicalCommand} '{"archived":true}'\n`);
+    }
 
     addMutationOptions(
         addSharedCommandOptions(
-            topicsCommand.command('unarchive').description('Unarchive a topic through topics update'),
+            topicsCommand.command('unarchive').description(`Unarchive a topic through ${shortcutDefinition.command}`),
             'json or pretty',
         ),
     )
         .argument('<topicId>', 'topicId path identifier')
         .action(async (topicId: string, options: AgentCommandOptions) => {
-            await executeAgentEndpointCommand(
-                updateDefinition,
-                topicId,
-                { ...options, input: JSON.stringify({ archived: false }) },
-                dependencies,
-            );
-        });
+            const input = JSON.stringify({ archived: false });
+            await executeAgentEndpointCommand(shortcutDefinition, topicId, { ...options, input }, dependencies);
+        })
+        .addHelpText('after', `\nCanonical equivalent:\n  ${canonicalCommand} '{"archived":false}'\n`);
 }
 
 /** Executes one generated resource command through schema validation, shared transport, and bounded output. */
@@ -300,10 +352,10 @@ async function executeAgentEndpointCommand(
 
     // Every output refusal this command can decide locally happens here, before any request is sent.
     await assertCommandOutputWritable(dependencies.io, options.outputFile);
-    const credential = await resolveCliCredential(dependencies.io);
+    const session = await resolveCliSession(dependencies);
     let executionOptions = options;
     if (definition.sideEffect === 'mutation') {
-        const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential);
+        const identity = await resolveCredentialOrganization(session);
         assertExpectedOrganizationId(options.expectedOrgId, identity.organization.id);
         executionOptions = { ...options, expectedOrgId: identity.organization.id };
     }
@@ -312,7 +364,7 @@ async function executeAgentEndpointCommand(
             ? await createRecoveryInputReference(dependencies.io, resolvedInput.originalSource, resolvedInput.rawText)
             : undefined;
     if (definition.paginated && (executionOptions.all || executionOptions.format === 'jsonl')) {
-        await executeAllPages(definition, requestPath, input, executionOptions, credential, dependencies);
+        await executeAllPages(definition, requestPath, input, executionOptions, session, dependencies);
         return;
     }
 
@@ -324,7 +376,7 @@ async function executeAgentEndpointCommand(
             requestPath,
             input,
             executionOptions,
-            credential,
+            session,
             dependencies,
             recoveryInput,
         );
@@ -430,7 +482,7 @@ async function executeAllPages(
     requestPath: string,
     input: AgentJsonObject | undefined,
     options: AgentCommandOptions,
-    credential: RedactedCredential,
+    session: CliSession,
     dependencies: CliCommandDependencies,
 ): Promise<void> {
     let nextPage = 1;
@@ -450,7 +502,7 @@ async function executeAllPages(
                 requestPath,
                 { ...(input ?? {}), page: nextPage },
                 options,
-                credential,
+                session,
                 dependencies,
             );
             assertAgentResponseJsonWithinBudget(getDecodedAgentResponseBody(response));
@@ -549,12 +601,11 @@ async function sendClassifiedAgentRequest(
     requestPath: string,
     input: AgentJsonObject | undefined,
     options: AgentCommandOptions,
-    credential: RedactedCredential,
+    session: CliSession,
     dependencies: CliCommandDependencies,
     recoveryInput?: RecoveryInputReference,
 ): Promise<AgentRequestOutcome> {
-    const apiKey = credential.reveal();
-    const request = createAgentRequestPlan(definition, requestPath, input, options, apiKey);
+    const request = createAgentRequestPlan(definition, requestPath, input, options, session.apiUrl);
     const idempotencyKey = request.headers.get('Idempotency-Key') ?? undefined;
     const canRetryRead =
         definition.sideEffect === 'none' &&
@@ -576,17 +627,17 @@ async function sendClassifiedAgentRequest(
     };
     if (request.body !== undefined) requestInit.body = request.body;
     let mutationRequest: IdempotentMutationRequest = {
-        fetchImplementation: dependencies.fetchImplementation,
+        fetchImplementation: session.fetch,
         url: request.url,
         init: requestInit,
-        secrets: [apiKey],
+        secrets: session.secrets,
     };
     if (idempotencyKey !== undefined) mutationRequest = { ...mutationRequest, idempotencyKey };
     if (retryStep !== undefined) mutationRequest = { ...mutationRequest, retryStep };
     const response =
         definition.sideEffect === 'mutation'
             ? await executeIdempotentMutation(mutationRequest)
-            : await sendClassifiedAgentReadRequest(dependencies, request, requestInit, apiKey, retryStep);
+            : await sendClassifiedAgentReadRequest(session, request, requestInit, retryStep);
 
     if (idempotencyKey === undefined) return { response };
     return { response, idempotencyKey };
@@ -594,22 +645,21 @@ async function sendClassifiedAgentRequest(
 
 /** Sends a generated read and attaches retry only when its exact argv contains no caller-supplied input. */
 async function sendClassifiedAgentReadRequest(
-    dependencies: CliCommandDependencies,
+    session: CliSession,
     request: AgentRequestPlan,
     requestInit: RequestInit,
-    apiKey: string,
     retryStep: CliNextStep | undefined,
 ): Promise<CliHttpResponse> {
     let response: CliHttpResponse;
     try {
-        response = await sendApiRequest(dependencies.fetchImplementation, request.url, requestInit, {
+        response = await sendApiRequest(session.fetch, request.url, requestInit, {
             retryableTransportFailure: true,
         });
     } catch (cause) {
         if (!(cause instanceof CliExit) || cause.retryable !== true || retryStep === undefined) throw cause;
         throw replaceCliFailureNextStep(cause, retryStep);
     }
-    return classifyApiResponse(response, { secrets: [apiKey], retryNextStep: retryStep });
+    return classifyApiResponse(response, { secrets: session.secrets, retryNextStep: retryStep });
 }
 
 /** Emits a no-network validation receipt: proof the request is valid, carrying none of its resolved values. */
@@ -625,7 +675,13 @@ async function writeAgentDryRun(
     // constructed and discard it. Construction runs with idempotency disabled so no key is minted, and the
     // receipt exposes no resolved input, resource IDs, headers, request body, or idempotency key.
     assertApiIdempotencyControls(definition.method, options.idempotencyKey, options.idempotency ?? true);
-    createAgentRequestPlan(definition, requestPath, input, { ...options, idempotency: false, idempotencyKey: undefined }, undefined);
+    createAgentRequestPlan(
+        definition,
+        requestPath,
+        input,
+        { ...options, idempotency: false, idempotencyKey: undefined },
+        resolveModemOrigins(dependencies.io).apiUrl,
+    );
     await writeBoundedCommandPayload(dependencies.io, {
         payload: {
             dry_run: true,
@@ -650,12 +706,12 @@ function createAgentRequestPlan(
     requestPath: string,
     input: AgentJsonObject | undefined,
     options: AgentCommandOptions,
-    apiKey: string | undefined,
+    apiUrl: URL,
 ): AgentRequestPlan {
     const queryEntries = definition.inputDestination === 'query' && input !== undefined ? serializeAgentQueryInput(input) : [];
-    const url = resolveApiRequestUrl(new URL(MODEM_PRODUCTION_API_URL), requestPath, queryEntries);
+    const url = resolveApiRequestUrl(apiUrl, requestPath, queryEntries);
+    // Authentication headers are added by the session's fetch, never planned here, so a dry run cannot carry them.
     const headers = new Headers({ Accept: 'application/json' });
-    if (apiKey !== undefined) headers.set('Authorization', `Bearer ${apiKey}`);
     const body = definition.inputDestination === 'body' && input !== undefined ? JSON.stringify(input) : undefined;
     if (body !== undefined) headers.set('Content-Type', 'application/json');
     applyApiIdempotencyKey(headers, definition.method, options.idempotencyKey, options.idempotency ?? true);
@@ -706,6 +762,8 @@ async function writeAgentCommandResponse(
             format: options.format,
             outputFile: options.outputFile,
             jq: options.jq,
+            // The one generated list with a purpose-built text form: onboarding reads it to see what is connected.
+            renderText: definition.operationId === INTEGRATIONS_LIST_OPERATION_ID ? renderIntegrationListPayload : undefined,
             itemCount: responseItems.length,
             pagination: {
                 totalCount: envelope.totalCount,
@@ -849,7 +907,9 @@ async function resolveAgentCommandInput(
         if (expectedSha256 !== undefined) {
             throw new CliExit('--input-sha256 requires --input', 3, { code: 'CLI_INPUT_REQUIRED' });
         }
-        return undefined;
+        if (definition.defaultInput === undefined) return undefined;
+        const defaultText = JSON.stringify(definition.defaultInput);
+        return { value: definition.defaultInput, rawText: defaultText, originalSource: defaultText };
     }
 
     let rawText: string;

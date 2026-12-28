@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -27,8 +27,6 @@ function readPackageManifest() {
 /** Runs the built bootstrap with a deterministic HTTP failure injected before its module loads. */
 function runBuiltRawApiFailure(body: Uint8Array, apiKey = 'modem_process_test_key', contentType = 'application/json') {
     const home = mkdtempSync(path.join(tmpdir(), 'modem-process-test-'));
-    mkdirSync(path.join(home, '.modem'));
-    writeFileSync(path.join(home, '.modem', 'credentials.json'), JSON.stringify({ api_key: apiKey }), { mode: 0o600 });
     const bootstrapScript = `
 globalThis.fetch = async () => new Response(Uint8Array.from(${JSON.stringify([...body])}), {
   status: 500,
@@ -40,7 +38,7 @@ await import(${JSON.stringify(pathToFileURL(builtExecutablePath).href)});
     try {
         return spawnSync(process.execPath, ['--input-type=module', '--eval', bootstrapScript], {
             cwd: packageRoot,
-            env: { HOME: home },
+            env: { HOME: home, MODEM_API_KEY: apiKey },
         });
     } finally {
         rmSync(home, { recursive: true, force: true });

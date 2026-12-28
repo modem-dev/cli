@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { loadAgentCommandDefinitions } from './agent/openapi-command-catalog.ts';
-import { createModemCliCommand } from './commands/api-command.ts';
 import { createProcessCliIo } from './output/cli-output.ts';
+import { createModemCliCommand } from './program.ts';
 
 interface ModemBinResult {
     readonly exitCode: number;
@@ -45,6 +45,11 @@ const automaticArtifactSchema = z.object({
     automatic: z.literal(true),
 });
 const exitCodeSchema = z.number();
+const discoveryIndexSchema = z.object({
+    ok: z.literal(true),
+    data: z.object({ resources: z.array(z.object({ resource: z.string(), actions: z.array(z.string()) })) }),
+    meta: z.looseObject({ catalog_source: z.literal('local_file') }),
+});
 
 describe('modem bin', () => {
     it('runs the actual bin help without an API key', async () => {
@@ -56,8 +61,8 @@ describe('modem bin', () => {
         expect(result.stdout).toContain(
             'Machine-readable discovery (preferred for agents and scripts):\n' +
                 '  modem commands list\n' +
-                '  modem commands list <resource>\n' +
-                '  modem describe <resource> <action>',
+                '  modem describe <resource> <action>\n' +
+                '  modem mcp tools',
         );
         expect(result.stdout).toContain('auth');
         expect(result.stdout).not.toMatch(/^\s+artifact(?:\s|$)/mu);
@@ -165,6 +170,22 @@ describe('modem bin', () => {
         expect(result.stdout).not.toContain('--jq');
         expect(result.stdout).toMatch(/do\s+not\s+commit\s+blindly/u);
         expect(result.stderr).toBe('');
+    });
+
+    it('lists and describes commands against the committed snapshot of the live spec', async () => {
+        // Regression: the live spec gained `POST /topics/{topicId}/archive`, which collided with the
+        // hand-written `topics archive` shortcut and failed both of these with CLI_CATALOG_INVALID.
+        const listResult = await runModemBin(['commands', 'list']);
+        const listing = discoveryIndexSchema.parse(JSON.parse(listResult.stdout));
+        expect(listResult.exitCode).toBe(0);
+        expect(listing.meta).not.toHaveProperty('excluded_operations');
+        expect(listing.data.resources.find(({ resource }) => resource === 'topics')?.actions).toEqual(
+            expect.arrayContaining(['list', 'update', 'archive']),
+        );
+
+        const describeResult = await runModemBin(['describe', 'topics', 'list']);
+        expect(describeResult.exitCode).toBe(0);
+        expect(JSON.parse(describeResult.stdout)).toMatchObject({ ok: true, data: { command: 'topics list' } });
     });
 
     it('advertises commands list from the commands group help', async () => {
@@ -438,18 +459,15 @@ describe('modem bin', () => {
 
     it('creates secure real output files and refuses existing files and symlinks with injected fetch', async () => {
         const temporaryDirectory = await mkdtemp(path.join(tmpdir(), 'modem-cli-output-'));
-        const credentialDirectory = path.join(temporaryDirectory, '.modem');
         const freshPath = path.join(temporaryDirectory, 'fresh.json');
         const existingPath = path.join(temporaryDirectory, 'existing.json');
         const symlinkPath = path.join(temporaryDirectory, 'linked.json');
         const originalHome = process.env.HOME;
-        await mkdir(credentialDirectory);
-        await writeFile(path.join(credentialDirectory, 'credentials.json'), JSON.stringify({ api_key: 'modem_test_key' }), {
-            mode: 0o600,
-        });
+        const originalApiKey = process.env.MODEM_API_KEY;
         await writeFile(existingPath, 'keep-me');
         await symlink(existingPath, symlinkPath);
         process.env.HOME = temporaryDirectory;
+        process.env.MODEM_API_KEY = 'modem_test_key';
 
         const stdout: string[] = [];
         const stderr: string[] = [];
@@ -493,6 +511,8 @@ describe('modem bin', () => {
         } finally {
             if (originalHome === undefined) delete process.env.HOME;
             else process.env.HOME = originalHome;
+            if (originalApiKey === undefined) delete process.env.MODEM_API_KEY;
+            else process.env.MODEM_API_KEY = originalApiKey;
             await rm(temporaryDirectory, { recursive: true, force: true });
         }
     });

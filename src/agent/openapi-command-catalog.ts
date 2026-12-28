@@ -6,9 +6,24 @@ const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 const MAX_COMMAND_HELP_SUMMARY_LENGTH = 100;
 /** Root command names the CLI registers itself, which a catalog resource can never also claim. */
 const RESERVED_ROOT_COMMAND_NAMES: ReadonlySet<string> = new Set(['api', 'auth', 'commands', 'describe', 'help', 'skill']);
-/** Hand-written sub-commands registered after a resource's generated actions, keyed by resource. */
-const RESERVED_RESOURCE_ACTION_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-    ['topics', new Set(['archive', 'unarchive', 'url'])],
+/** The dedicated archive operation, which the generated `topics archive` command and the unarchive shortcut execute through. */
+export const TOPIC_ARCHIVE_OPERATION_ID = 'topics.archive';
+/**
+ * Hand-written sub-command names, keyed by resource, each mapped to the one operation allowed to claim it.
+ *
+ * A name mapped to `undefined` belongs to a hand-written command outright. A name mapped to an operation id is
+ * one the CLI registers itself only until the spec carries that operation; any other claimant is excluded.
+ */
+const BUILT_IN_RESOURCE_ACTION_OPERATION_IDS: ReadonlyMap<string, ReadonlyMap<string, string | undefined>> = new Map([
+    [
+        'topics',
+        new Map([
+            ['archive', TOPIC_ARCHIVE_OPERATION_ID],
+            ['unarchive', undefined],
+            ['url', undefined],
+        ]),
+    ],
+    ['integrations', new Map([['connect', undefined]])],
 ]);
 /** Command tokens Commander registers unambiguously: lowercase kebab-case words, no option or argument syntax. */
 const COMMAND_TOKEN_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -54,6 +69,10 @@ const openApiOperationSchema = z.object({
         }),
     ),
 });
+/** Reads the operation id off an operation that failed the full schema, so its exclusion can still name it. */
+const openApiOperationIdSchema = z.object({ operationId: z.string().min(1) });
+/** Reads the declared property names of an object JSON Schema without asserting anything else about it. */
+const declaredSchemaPropertiesSchema = z.object({ properties: z.record(z.string(), z.unknown()) });
 
 /** HTTP methods represented by the public OpenAPI command catalog. */
 export type AgentCommandMethod = z.infer<typeof httpMethodSchema>;
@@ -70,6 +89,11 @@ export interface AgentCommandExample {
     readonly argv: readonly string[];
 }
 
+/** Input the CLI sends for a command when the caller supplies none. */
+export interface AgentCommandDefaultInput {
+    readonly [field: string]: string | number | boolean;
+}
+
 /** Mechanical OpenAPI command descriptor plus the small curated CLI overlay. */
 export interface AgentCommandDefinition {
     readonly resource: string;
@@ -84,6 +108,8 @@ export interface AgentCommandDefinition {
     readonly pathParameters: readonly AgentPathParameter[];
     readonly inputDestination: 'query' | 'body' | 'none';
     readonly inputRequired: boolean;
+    /** Sent when the caller passes no `--input`; its presence is what makes a spec-required body optional here. */
+    readonly defaultInput?: AgentCommandDefaultInput;
     readonly inputSchema: unknown;
     readonly outputSchema: unknown;
     readonly sideEffect: 'none' | 'mutation';
@@ -117,9 +143,41 @@ export type AgentCatalogProvenance =
           readonly fetched_at: string;
       });
 
+/**
+ * Why one spec operation produced no generated command.
+ *
+ * - `operation_invalid`: the operation object is not a usable OpenAPI operation.
+ * - `command_name_unusable`: no resource or action token it derives can be registered as a command name.
+ * - `built_in_command`: its derived name belongs to a command the CLI registers itself.
+ * - `command_name_conflict`: another operation derives the same command name.
+ * - `resource_shape_conflict`: its resource would be both a single root command and a group of actions.
+ * - `path_parameters_unsupported`: it has more path parameters than a command binds, or one with an unusable name.
+ * - `input_constraint_mismatch`: it no longer has the query parameters a hand-written CLI constraint needs.
+ */
+export type AgentCatalogExclusionReason =
+    | 'operation_invalid'
+    | 'command_name_unusable'
+    | 'built_in_command'
+    | 'command_name_conflict'
+    | 'resource_shape_conflict'
+    | 'path_parameters_unsupported'
+    | 'input_constraint_mismatch';
+
+/** One spec operation left out of the generated command set. It stays reachable through `modem api`. */
+export interface AgentCatalogExclusion {
+    readonly method: AgentCommandMethod;
+    readonly path: string;
+    readonly operationId?: string;
+    /** The command name the operation derived, when it derived one. */
+    readonly command?: string;
+    readonly reason: AgentCatalogExclusionReason;
+}
+
 /** One catalog derived from a spec artifact, before a provenance source is attached. */
 export interface DerivedAgentCatalog {
     readonly definitions: readonly AgentCommandDefinition[];
+    /** Operations the spec carries that this CLI cannot expose as generated commands, in document order. */
+    readonly exclusions: readonly AgentCatalogExclusion[];
     readonly openapiVersion: string;
     readonly apiTitle: string;
     readonly apiVersion: string;
@@ -129,7 +187,30 @@ export interface DerivedAgentCatalog {
 interface CommandOverlay {
     readonly argv?: readonly string[];
     readonly examples?: readonly AgentCommandExample[];
+    readonly defaultInput?: AgentCommandDefaultInput;
 }
+
+/** Where one spec operation sits in the document, kept so an exclusion can still name it. */
+interface AgentCatalogOperationSource {
+    readonly method: AgentCommandMethod;
+    readonly path: string;
+    readonly operationId?: string;
+}
+
+/** One spec operation a definition was built for, kept with what conflict resolution needs to know. */
+interface BuiltAgentCatalogOperation extends AgentCatalogOperationSource {
+    readonly definition: AgentCommandDefinition;
+    /** True when the command name was assigned by hand in the overlay rather than derived from the spec. */
+    readonly curatedName: boolean;
+}
+
+/** One spec operation no definition could be built for, and why. */
+interface UnbuiltAgentCatalogOperation extends AgentCatalogOperationSource {
+    readonly definition?: undefined;
+    readonly unbuiltReason: AgentCatalogExclusionReason;
+}
+
+type AgentCatalogOperation = BuiltAgentCatalogOperation | UnbuiltAgentCatalogOperation;
 
 interface ExactlyOneQueryConstraint {
     readonly fields: readonly [string, string];
@@ -200,6 +281,11 @@ const COMMAND_OVERLAY = {
     'topics.getTopicPersons': {
         argv: ['topics', 'get-people'],
     },
+    'topics.archive': {
+        // The spec requires a body because one route both archives and restores. The command is named for
+        // archiving, so a bare `modem topics archive <topicId>` archives, as it did before the route existed.
+        defaultInput: { archived: true },
+    },
     'topics.update': {
         examples: [
             {
@@ -238,6 +324,7 @@ const COMMAND_OVERLAY = {
 const commandOverlayByOperationId = new Map<string, CommandOverlay>(Object.entries(COMMAND_OVERLAY));
 
 let cachedAgentCommandDefinitions: readonly AgentCommandDefinition[] | undefined;
+let cachedAgentCatalogExclusions: readonly AgentCatalogExclusion[] = [];
 let cachedAgentCatalogProvenance: AgentCatalogProvenance | undefined;
 
 /** True once a catalog has been adopted, so registration and routing can tell absence from a bad command. */
@@ -261,12 +348,14 @@ export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[]
 }
 
 /**
- * Parses and validates one OpenAPI artifact and derives the full command catalog from it.
+ * Parses one OpenAPI artifact and derives the command catalog from it.
  *
- * Every catalog source shares this path, so a remote spec, a cached copy, and a pinned local file
- * pass identical checks: the document schema, per-operation schemas, the load-time catalog invariants, and the
- * registration invariants command construction depends on. Deriving is therefore a complete accept
- * or reject decision — a spec that survives it cannot fail later while building the command tree.
+ * Every catalog source shares this path, so a remote spec, a cached copy, and a pinned local file pass
+ * identical checks. The artifact as a whole is rejected only when it is not a usable OpenAPI document or
+ * yields no command at all. Anything wrong with a single operation — a name the CLI already uses, a
+ * shape a command cannot bind — excludes that operation and records why, because the spec changes
+ * without a CLI release and one new endpoint must not take every other command down with it. What is
+ * returned is still safe to register as it stands: no definition can fail while the command tree is built.
  */
 export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote' | 'Local'): DerivedAgentCatalog {
     let parsedJson: unknown;
@@ -291,26 +380,42 @@ export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote'
         });
     }
 
-    const definitions: AgentCommandDefinition[] = [];
+    const operations: AgentCatalogOperation[] = [];
     for (const [pathname, pathItem] of Object.entries(documentResult.data.paths)) {
         for (const [rawMethod, rawOperation] of Object.entries(pathItem)) {
             const methodResult = httpMethodSchema.safeParse(rawMethod.toUpperCase());
             if (!methodResult.success) continue;
+            const source = { method: methodResult.data, path: pathname };
             const operationResult = openApiOperationSchema.safeParse(rawOperation);
-            if (!operationResult.success) {
-                throw new CliExit(`${artifactLabel} OpenAPI operation is invalid: ${rawMethod.toUpperCase()} ${pathname}`, 1, {
-                    code: 'CLI_CATALOG_INVALID',
-                });
+            if (operationResult.success) {
+                operations.push(readAgentCatalogOperation(source, operationResult.data));
+                continue;
             }
-            definitions.push(createAgentCommandDefinition(pathname, methodResult.data, operationResult.data));
+            const operationIdResult = openApiOperationIdSchema.safeParse(rawOperation);
+            const unreadable = { ...source, unbuiltReason: 'operation_invalid' } as const;
+            operations.push(operationIdResult.success ? { ...unreadable, operationId: operationIdResult.data.operationId } : unreadable);
         }
     }
-    assertAgentInputConstraintsCovered(definitions);
-    assertAgentResourceGroupingConsistent(definitions);
-    assertAgentCommandRegistrationSafe(definitions);
+
+    const exclusionReasons = resolveAgentCatalogExclusions(operations);
+    const definitions: AgentCommandDefinition[] = [];
+    const exclusions: AgentCatalogExclusion[] = [];
+    for (const operation of operations) {
+        const reason = exclusionReasons.get(operation);
+        if (reason === undefined && operation.definition !== undefined) definitions.push(operation.definition);
+        else if (reason !== undefined) exclusions.push(createAgentCatalogExclusion(operation, reason));
+    }
+    // A document that parses yet yields nothing is a broken artifact, not a quiet API: adopting it would
+    // replace a working cached catalog with an empty command tree.
+    if (definitions.length === 0) {
+        throw new CliExit(`${artifactLabel} OpenAPI command catalog defines no usable operations`, 1, {
+            code: 'CLI_CATALOG_INVALID',
+        });
+    }
 
     return {
         definitions,
+        exclusions,
         openapiVersion: documentResult.data.openapi,
         apiTitle: documentResult.data.info.title,
         apiVersion: documentResult.data.info.version,
@@ -324,15 +429,26 @@ export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote'
  * The remote catalog resolver calls this before any command is registered; afterwards every sync
  * accessor serves the installed catalog, so one invocation never mixes two catalog versions.
  */
-export function adoptAgentCatalog(definitions: readonly AgentCommandDefinition[], provenance: AgentCatalogProvenance): void {
-    cachedAgentCommandDefinitions = definitions;
+export function adoptAgentCatalog(
+    catalog: Pick<DerivedAgentCatalog, 'definitions' | 'exclusions'>,
+    provenance: AgentCatalogProvenance,
+): void {
+    cachedAgentCommandDefinitions = catalog.definitions;
+    cachedAgentCatalogExclusions = catalog.exclusions;
     cachedAgentCatalogProvenance = provenance;
 }
 
 /** Clears the process-level catalog memo so tests can exercise both catalog sources. */
 export function resetAgentCatalogForTesting(): void {
     cachedAgentCommandDefinitions = undefined;
+    cachedAgentCatalogExclusions = [];
     cachedAgentCatalogProvenance = undefined;
+}
+
+/** Returns the operations the active spec carries that this CLI could not expose as generated commands. */
+export function getAgentCatalogExclusions(): readonly AgentCatalogExclusion[] {
+    loadAgentCommandDefinitions();
+    return cachedAgentCatalogExclusions;
 }
 
 /** Returns compact provenance for the exact spec artifact this process derived commands from. */
@@ -362,21 +478,60 @@ export function findAgentCommandDefinition(resource: string, action?: string): A
     return loadAgentCommandDefinitions().find((definition) => definition.resource === resource && definition.action === action);
 }
 
-/** Combines one OpenAPI operation with stable CLI naming and examples. */
+/**
+ * Finds the operation the hand-written topic archive shortcuts execute through.
+ *
+ * That is the dedicated archive operation whenever the active catalog carries it. A catalog from before
+ * that route existed (an older cached or pinned spec) falls back to `topics update`, which accepts the
+ * same `archived` and `archivedReason` fields, so the shortcuts keep working against either.
+ */
+export function findTopicArchiveShortcutDefinition(): AgentCommandDefinition | undefined {
+    return findAgentCommandDefinition('topics', 'archive') ?? findAgentCommandDefinition('topics', 'update');
+}
+
+/**
+ * Builds the definition for one well-formed spec operation, or records why it has none.
+ *
+ * Nothing here throws: an operation this CLI cannot name or constrain is that operation's problem alone.
+ */
+function readAgentCatalogOperation(
+    location: Pick<AgentCatalogOperationSource, 'method' | 'path'>,
+    operation: z.infer<typeof openApiOperationSchema>,
+): AgentCatalogOperation {
+    const source = { ...location, operationId: operation.operationId };
+    const pathname = location.path;
+    const curatedArgv = commandOverlayByOperationId.get(operation.operationId)?.argv;
+    const commandArgv = curatedArgv ?? deriveCommandArgv(operation.operationId, pathname);
+    const resource = commandArgv[0];
+    if (resource === undefined) return { ...source, unbuiltReason: 'command_name_unusable' };
+    const exactlyOneFields = getAgentExactlyOneQueryFields(operation.operationId);
+    if (exactlyOneFields !== undefined && findUnusableExactlyOneQueryField(operation.parameters ?? [], exactlyOneFields) !== undefined) {
+        return { ...source, unbuiltReason: 'input_constraint_mismatch' };
+    }
+    return {
+        ...source,
+        definition: createAgentCommandDefinition(pathname, location.method, operation, resource, commandArgv),
+        curatedName: curatedArgv !== undefined,
+    };
+}
+
+/** Describes one excluded operation for discovery, naming the command it would have been when it derived one. */
+function createAgentCatalogExclusion(operation: AgentCatalogOperation, reason: AgentCatalogExclusionReason): AgentCatalogExclusion {
+    const located = { method: operation.method, path: operation.path };
+    const identified = operation.operationId === undefined ? located : { ...located, operationId: operation.operationId };
+    const named = operation.definition === undefined ? identified : { ...identified, command: operation.definition.command };
+    return { ...named, reason };
+}
+
+/** Combines one OpenAPI operation with its already-resolved CLI command name and curated overlay. */
 function createAgentCommandDefinition(
     pathname: string,
     method: AgentCommandMethod,
     operation: z.infer<typeof openApiOperationSchema>,
+    resource: string,
+    commandArgv: readonly string[],
 ): AgentCommandDefinition {
     const overlay = commandOverlayByOperationId.get(operation.operationId);
-    const commandArgv = overlay?.argv ?? deriveCommandArgv(operation.operationId, pathname);
-    const resource = commandArgv[0];
-    if (resource === undefined) {
-        throw new CliExit(`OpenAPI operation has no CLI resource: ${operation.operationId}`, 1, {
-            code: 'CLI_CATALOG_INVALID',
-        });
-    }
-
     const pathParameters = (operation.parameters ?? [])
         .filter((parameter) => parameter.in === 'path')
         .map((parameter) => ({ name: parameter.name, schema: parameter.schema }));
@@ -386,10 +541,13 @@ function createAgentCommandDefinition(
     const inputDestination = requestSchema !== undefined ? 'body' : queryParameters.length > 0 ? 'query' : 'none';
     const queryInputSchema = createAgentQueryInputSchema(operation.operationId, operationParameters);
     const inputSchema = requestSchema ?? queryInputSchema;
+    // A curated default only stands in for a request body: it is what the CLI sends when the caller passes none.
+    const defaultInput = inputDestination === 'body' ? overlay?.defaultInput : undefined;
     const inputRequired =
-        operation.requestBody?.required === true ||
-        queryParameters.some((parameter) => parameter.required === true) ||
-        getAgentExactlyOneQueryFields(operation.operationId) !== undefined;
+        defaultInput === undefined &&
+        (operation.requestBody?.required === true ||
+            queryParameters.some((parameter) => parameter.required === true) ||
+            getAgentExactlyOneQueryFields(operation.operationId) !== undefined);
     const outputSchema = operation.responses['200']?.content?.['application/json']?.schema ?? null;
     const outputSchemaResult = unknownRecordSchema.safeParse(outputSchema);
     const sideEffect = method === 'GET' ? 'none' : 'mutation';
@@ -398,7 +556,6 @@ function createAgentCommandDefinition(
 
     const definition = {
         resource,
-        action: commandArgv[1],
         command: commandArgv.join(' '),
         argv: ['modem', ...commandArgv, ...pathParameters.map(({ name }) => `<${name}>`), ...(inputRequired ? ['--input', '<json>'] : [])],
         operationId: operation.operationId,
@@ -416,9 +573,9 @@ function createAgentCommandDefinition(
         paginated: outputSchemaResult.success && isPaginatedOperation(queryParameters, outputSchemaResult.data),
         examples: overlay?.examples ?? [],
     } satisfies AgentCommandDefinition;
-    if (definition.action !== undefined) return definition;
-    const { action: _omittedAction, ...definitionWithoutAction } = definition;
-    return definitionWithoutAction;
+    const action = commandArgv[1];
+    const namedDefinition = action === undefined ? definition : { ...definition, action };
+    return defaultInput === undefined ? namedDefinition : { ...namedDefinition, defaultInput };
 }
 
 /**
@@ -488,105 +645,124 @@ export function createAgentQueryInputSchema(operationId: string, operationParame
     return required.length === 0 ? { ...schema, oneOf } : { ...schema, required, oneOf };
 }
 
-/** Fails catalog construction when a constrained field is missing, duplicated, or no longer a query parameter. */
+/** Fails schema construction when a constrained field is missing, duplicated, or no longer a query parameter. */
 function assertExactlyOneQueryParameters(
     operationId: string,
     operationParameters: readonly AgentOpenApiParameter[],
     fields: readonly [string, string],
 ): void {
-    for (const field of fields) {
+    const field = findUnusableExactlyOneQueryField(operationParameters, fields);
+    if (field === undefined) return;
+    throw new CliExit(
+        `CLI exactly-one query constraint is invalid for ${operationId}: ${field} must appear exactly once as a query parameter`,
+        1,
+        { code: 'CLI_CATALOG_INVALID' },
+    );
+}
+
+/** Returns the first constrained field that does not appear exactly once as a query parameter, if any. */
+function findUnusableExactlyOneQueryField(
+    operationParameters: readonly AgentOpenApiParameter[],
+    fields: readonly [string, string],
+): string | undefined {
+    return fields.find((field) => {
         const matches = operationParameters.filter((parameter) => parameter.name === field);
-        if (matches.length === 1 && matches[0]?.in === 'query') continue;
-        throw new CliExit(
-            `CLI exactly-one query constraint is invalid for ${operationId}: ${field} must appear exactly once as a query parameter`,
-            1,
-            { code: 'CLI_CATALOG_INVALID' },
-        );
-    }
-}
-
-/** Fails catalog construction if an operation targeted by a CLI input constraint disappears. */
-function assertAgentInputConstraintsCovered(definitions: readonly AgentCommandDefinition[]): void {
-    for (const operationId of exactlyOneQueryConstraintByOperationId.keys()) {
-        if (definitions.some((definition) => definition.operationId === operationId)) continue;
-        throw new CliExit(`CLI input constraint operation is missing from the catalog: ${operationId}`, 1, {
-            code: 'CLI_CATALOG_INVALID',
-        });
-    }
-}
-
-/**
- * Fails catalog construction when a resource mixes an actionless root command with sub-actions.
- *
- * Discovery treats an actionless definition (identify, whoami) as a single-operation root: its own help
- * summary becomes the resource summary, and it contributes no action name. That is only well-defined when
- * such a resource has exactly one definition. Enforcing it here turns the invariant discovery relies on into
- * a build-time failure rather than an order-dependent, silently misleading resource summary.
- */
-function assertAgentResourceGroupingConsistent(definitions: readonly AgentCommandDefinition[]): void {
-    const definitionCountByResource = new Map<string, number>();
-    for (const definition of definitions) {
-        definitionCountByResource.set(definition.resource, (definitionCountByResource.get(definition.resource) ?? 0) + 1);
-    }
-    for (const definition of definitions) {
-        if (definition.action === undefined && (definitionCountByResource.get(definition.resource) ?? 0) > 1) {
-            throw new CliExit(`CLI resource mixes a root command with sub-actions: ${definition.resource}`, 1, {
-                code: 'CLI_CATALOG_INVALID',
-            });
-        }
-    }
-}
-
-/**
- * Fails catalog construction on anything the CLI command tree cannot register.
- *
- * `registerAgentCommands` feeds these definitions straight to Commander, which throws on a duplicate
- * command name, and the CLI adds its own root commands and per-resource sugar around them. Checking the
- * invariants here — before adoption — means a remote spec that would break startup is rejected like
- * any other invalid spec and the resolver degrades to its cached copy, instead of the spec being
- * adopted and then taking the whole CLI down when commands are built.
- */
-function assertAgentCommandRegistrationSafe(definitions: readonly AgentCommandDefinition[]): void {
-    const seenCommands = new Set<string>();
-    for (const definition of definitions) {
-        assertAgentCommandToken(definition.resource, definition.operationId);
-        if (definition.action !== undefined) assertAgentCommandToken(definition.action, definition.operationId);
-        if (RESERVED_ROOT_COMMAND_NAMES.has(definition.resource)) {
-            throw new CliExit(`CLI resource collides with a built-in command: ${definition.resource}`, 1, {
-                code: 'CLI_CATALOG_INVALID',
-            });
-        }
-        if (definition.action !== undefined && RESERVED_RESOURCE_ACTION_NAMES.get(definition.resource)?.has(definition.action) === true) {
-            throw new CliExit(`CLI action collides with a built-in ${definition.resource} command: ${definition.action}`, 1, {
-                code: 'CLI_CATALOG_INVALID',
-            });
-        }
-        if (seenCommands.has(definition.command)) {
-            throw new CliExit(`CLI command name is claimed by more than one operation: ${definition.command}`, 1, {
-                code: 'CLI_CATALOG_INVALID',
-            });
-        }
-        seenCommands.add(definition.command);
-        if (definition.pathParameters.length > MAX_COMMAND_PATH_PARAMETERS) {
-            throw new CliExit(`CLI command has unsupported multiple path parameters: ${definition.command}`, 1, {
-                code: 'CLI_CATALOG_INVALID',
-            });
-        }
-        for (const pathParameter of definition.pathParameters) {
-            if (PATH_PARAMETER_NAME_PATTERN.test(pathParameter.name)) continue;
-            throw new CliExit(`CLI path parameter name is unusable as an argument: ${definition.command} ${pathParameter.name}`, 1, {
-                code: 'CLI_CATALOG_INVALID',
-            });
-        }
-    }
-}
-
-/** Rejects a derived command token that Commander would read as an option, argument list, or empty name. */
-function assertAgentCommandToken(token: string, operationId: string): void {
-    if (COMMAND_TOKEN_PATTERN.test(token)) return;
-    throw new CliExit(`CLI command token is not a safe command name: ${operationId} -> ${token}`, 1, {
-        code: 'CLI_CATALOG_INVALID',
+        return matches.length !== 1 || matches[0]?.in !== 'query';
     });
+}
+
+/**
+ * Decides which operations produce no generated command, and why.
+ *
+ * `registerAgentCommands` feeds the surviving definitions straight to Commander, which throws on a duplicate
+ * command name, and the CLI adds its own root commands and per-resource sugar around them. Resolving every
+ * such clash here, before adoption, is what keeps a spec from being adopted and then taking the whole CLI
+ * down while commands are built. The rules run in order, each over what the previous one left:
+ *
+ * 1. An operation that cannot be a command on its own — no definition, an unregistrable token, a name the
+ *    CLI registers itself, path parameters a command cannot bind — is excluded.
+ * 2. A command name claimed by several operations goes to the one whose name was curated by hand; with no
+ *    single curated claimant none of them gets it, so a request can never be silently rerouted.
+ * 3. A resource is either one root command or a group of actions. Given both, a curated root keeps the
+ *    resource and its actions are excluded; a derived root is excluded and the actions stay.
+ *
+ * Names assigned by hand always win because they are the ones documented and scripted against; the excluded
+ * operation is new to the CLI and stays reachable through `modem api`.
+ */
+function resolveAgentCatalogExclusions(
+    operations: readonly AgentCatalogOperation[],
+): ReadonlyMap<AgentCatalogOperation, AgentCatalogExclusionReason> {
+    const exclusionReasons = new Map<AgentCatalogOperation, AgentCatalogExclusionReason>();
+    const builtOperations: BuiltAgentCatalogOperation[] = [];
+    for (const operation of operations) {
+        if (operation.definition === undefined) {
+            exclusionReasons.set(operation, operation.unbuiltReason);
+            continue;
+        }
+        const reason = findUnregistrableCommandReason(operation.definition);
+        if (reason === undefined) builtOperations.push(operation);
+        else exclusionReasons.set(operation, reason);
+    }
+
+    const claimantsByCommand = new Map<string, BuiltAgentCatalogOperation[]>();
+    for (const operation of builtOperations) {
+        const claimants = claimantsByCommand.get(operation.definition.command) ?? [];
+        claimants.push(operation);
+        claimantsByCommand.set(operation.definition.command, claimants);
+    }
+    for (const claimants of claimantsByCommand.values()) {
+        if (claimants.length === 1) continue;
+        const curatedClaimants = claimants.filter((claimant) => claimant.curatedName);
+        const owner = curatedClaimants.length === 1 ? curatedClaimants[0] : undefined;
+        for (const claimant of claimants) {
+            if (claimant !== owner) exclusionReasons.set(claimant, 'command_name_conflict');
+        }
+    }
+
+    const uniquelyNamedOperations = builtOperations.filter((operation) => !exclusionReasons.has(operation));
+    const rootByResource = new Map<string, BuiltAgentCatalogOperation>();
+    const resourcesWithActions = new Set<string>();
+    for (const operation of uniquelyNamedOperations) {
+        if (operation.definition.action === undefined) rootByResource.set(operation.definition.resource, operation);
+        else resourcesWithActions.add(operation.definition.resource);
+    }
+    for (const operation of uniquelyNamedOperations) {
+        const root = rootByResource.get(operation.definition.resource);
+        if (root === undefined || !resourcesWithActions.has(operation.definition.resource)) continue;
+        // Discovery reads a root command's own summary as its resource summary, which is only well defined
+        // when that root is the resource's single definition.
+        const losesResource = root.curatedName ? operation !== root : operation === root;
+        if (losesResource) exclusionReasons.set(operation, 'resource_shape_conflict');
+    }
+    return exclusionReasons;
+}
+
+/** Returns why one definition cannot be registered as a command regardless of what else the spec carries. */
+function findUnregistrableCommandReason(definition: AgentCommandDefinition): AgentCatalogExclusionReason | undefined {
+    const tokens = definition.action === undefined ? [definition.resource] : [definition.resource, definition.action];
+    if (!tokens.every((token) => COMMAND_TOKEN_PATTERN.test(token))) return 'command_name_unusable';
+    if (RESERVED_ROOT_COMMAND_NAMES.has(definition.resource)) return 'built_in_command';
+    if (definition.action !== undefined && isBuiltInResourceAction(definition, definition.action)) return 'built_in_command';
+    if (definition.pathParameters.length > MAX_COMMAND_PATH_PARAMETERS) return 'path_parameters_unsupported';
+    if (!definition.pathParameters.every(({ name }) => PATH_PARAMETER_NAME_PATTERN.test(name))) return 'path_parameters_unsupported';
+    return undefined;
+}
+
+/**
+ * True when a hand-written sub-command owns this action name and the definition is not the operation it wraps.
+ *
+ * The wrapped operation must also be one the hand-written sugar can drive: `topics archive` sends a body
+ * carrying `archived`. An operation that reuses the id with another contract is a different operation
+ * as far as the CLI is concerned, so the name stays with the hand-written command.
+ */
+function isBuiltInResourceAction(definition: AgentCommandDefinition, action: string): boolean {
+    const builtInActions = BUILT_IN_RESOURCE_ACTION_OPERATION_IDS.get(definition.resource);
+    if (builtInActions === undefined || !builtInActions.has(action)) return false;
+    if (builtInActions.get(action) !== definition.operationId) return true;
+    if (definition.defaultInput === undefined) return true;
+    const declaredProperties = declaredSchemaPropertiesSchema.safeParse(definition.inputSchema);
+    if (!declaredProperties.success) return true;
+    return !Object.keys(definition.defaultInput).every((field) => Object.hasOwn(declaredProperties.data.properties, field));
 }
 
 /** Detects the uniform public list envelope and page controls without a manual endpoint list. */

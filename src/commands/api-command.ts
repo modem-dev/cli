@@ -1,8 +1,8 @@
 import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
-import { registerAgentCommands } from '../agent/agent-commands.ts';
-import { MODEM_PRODUCTION_API_URL, resolveCliCredential } from '../auth/cli-config.ts';
+import { resolveModemOrigins } from '../auth/cli-config.ts';
+import { resolveCliSession } from '../auth/cli-session.ts';
 import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, markCliFailureOutputWritten, type CliNextStep } from '../core/cli-errors.ts';
@@ -17,7 +17,6 @@ import { applyApiIdempotencyKey, assertApiIdempotencyControls } from '../http/id
 import { createAppliedMutationOutputFailure, sendIdempotentMutation } from '../http/mutation-executor.ts';
 import {
     applyJsonFormatAlias,
-    createCommanderOutput,
     parseCliOutputFormat,
     writeRawCliResponseBody,
     writeJsonPayload,
@@ -46,8 +45,6 @@ import {
     type DecodedJsonValue,
     type OpaqueBodySummary,
 } from '../safety/secret-redaction.ts';
-import { registerAuthCommands } from './auth-command.ts';
-import { registerSkillCommand } from './skill-command.ts';
 
 const methodSchema = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 export { MODEM_CLI_VERSION };
@@ -146,42 +143,8 @@ interface ApiDryRunPayload {
     readonly request: ApiDryRunRequestPayload;
 }
 
-/** Builds the Modem command tree without parsing process arguments or catching failures. */
-export function createModemCliCommand(dependencies: CliCommandDependencies): Command {
-    const commanderOutput = createCommanderOutput(dependencies.io);
-    const program = new Command()
-        .name('modem')
-        .description('Query and update Modem with agent-friendly resource commands')
-        .version(MODEM_CLI_VERSION)
-        .showHelpAfterError(dependencies.usageErrorFormat === undefined)
-        .exitOverride()
-        .configureOutput({
-            ...commanderOutput,
-            writeErr: () => undefined,
-        })
-        .addHelpText(
-            'after',
-            `
-Machine-readable discovery (preferred for agents and scripts):
-  modem commands list
-  modem commands list <resource>
-  modem describe <resource> <action>
-
-Examples:
-  modem auth login
-  modem topics list --input '{"search":"billing","priorities":["high"]}'
-  modem companies create --input '{"companies":[{"domain":"acme.example","name":"Acme"}]}'
-  modem topics url <topicId> --org <orgSlug>
-  modem topics update <topicId> --input '{"priority":"high"}'
-  modem api GET /topics --query limit=10
-`,
-        );
-    program.action(() => program.outputHelp());
-
-    registerAuthCommands(program, dependencies);
-    registerSkillCommand(program, dependencies);
-    registerAgentCommands(program, dependencies);
-
+/** Registers `modem api`, the raw authenticated request passthrough. */
+export function registerApiCommand(program: Command, dependencies: CliCommandDependencies): void {
     program
         .command('api')
         .description('Send an authenticated API request')
@@ -237,19 +200,22 @@ Examples:
             }
             // Same rule as the generated commands: refuse a doomed output destination before the request is sent.
             await assertCommandOutputWritable(dependencies.io, options.outputFile);
-            const credential = await resolveCliCredential(dependencies.io);
+            const session = await resolveCliSession(dependencies);
             const isMutation = isMutationMethod(execution.method);
-            const requestUrl = resolveApiRequestUrl(new URL(MODEM_PRODUCTION_API_URL), execution.path, execution.query);
-            const headers = createApiRequestHeaders(execution.header, credential);
+            const requestUrl = resolveApiRequestUrl(session.apiUrl, execution.path, execution.query);
+            // The session's fetch adds Authorization, a reserved request header.
+            const headers = createApiRequestHeaders(execution.header);
             const body =
                 execution.bodyFromManifest === undefined
                     ? await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256)
                     : execution.bodyFromManifest;
             applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
-            const responseSecrets = collectLiveResponseSecrets(headers, execution.header, credential.reveal(), requestUrl, body);
+            const requestSecrets = collectLiveResponseSecrets(headers, execution.header, session.secrets, requestUrl, body);
+            // Read the session's secrets again after the request: a person's token may have rotated while it was sent.
+            const responseSecrets = (): string[] => [...requestSecrets, ...session.secrets];
             let expectedOrganizationId = execution.expectedOrgId;
             if (isMutation) {
-                const identity = await resolveCredentialOrganization(dependencies.fetchImplementation, credential);
+                const identity = await resolveCredentialOrganization(session);
                 assertExpectedOrganizationId(expectedOrganizationId, identity.organization.id);
                 expectedOrganizationId = identity.organization.id;
             }
@@ -303,28 +269,32 @@ Examples:
                 if (!isMutation) {
                     rawResponse =
                         streamedOutput === undefined
-                            ? await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
+                            ? await sendApiRequest(session.fetch, requestUrl, requestInit, {
                                   retryableTransportFailure: true,
                               })
-                            : await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit, {
+                            : await sendApiRequest(session.fetch, requestUrl, requestInit, {
                                   successfulBodyWriter: streamedOutput.write,
                                   maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
                                   retryableTransportFailure: true,
                               });
-                    classificationOptions = { secrets: responseSecrets };
+                    classificationOptions = { secrets: responseSecrets() };
                 } else if (idempotencyKey === undefined) {
-                    rawResponse = await sendApiRequest(dependencies.fetchImplementation, requestUrl, requestInit);
-                    classificationOptions = { secrets: responseSecrets, allowRetry: false };
+                    rawResponse = await sendApiRequest(session.fetch, requestUrl, requestInit);
+                    classificationOptions = { secrets: responseSecrets(), allowRetry: false };
                 } else {
                     rawResponse = await sendIdempotentMutation({
-                        fetchImplementation: dependencies.fetchImplementation,
+                        fetchImplementation: session.fetch,
                         url: requestUrl,
                         init: requestInit,
-                        secrets: responseSecrets,
+                        secrets: requestSecrets,
                         idempotencyKey,
                         retryStep,
                     });
-                    classificationOptions = { secrets: responseSecrets, idempotencyKey, retryNextStep: retryStep };
+                    classificationOptions = {
+                        secrets: responseSecrets(),
+                        idempotencyKey,
+                        retryNextStep: retryStep,
+                    };
                 }
                 response = classifyRawApiResponse(rawResponse, classificationOptions, dependencies.io);
             } catch (cause) {
@@ -357,7 +327,6 @@ Examples:
         });
 
     suppressHelpSubcommands(program);
-    return program;
 }
 
 /** Preserves a raw API HTTP failure body on stdout while retaining its classified process exit. */
@@ -498,11 +467,11 @@ async function writeApiDryRun(
     options: ApiCommandOptions,
     dependencies: CliCommandDependencies,
 ): Promise<void> {
-    const requestUrl = resolveApiRequestUrl(new URL(MODEM_PRODUCTION_API_URL), execution.path, execution.query);
+    const apiRootUrl = resolveModemOrigins(dependencies.io).apiUrl;
+    const requestUrl = resolveApiRequestUrl(apiRootUrl, execution.path, execution.query);
     const headers = createApiRequestHeaders(execution.header);
     const body = await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256);
     const safeBody = createSafeDryRunBody(headers, body);
-    const apiRootUrl = new URL(MODEM_PRODUCTION_API_URL);
     const requestPathname = requestUrl.pathname.slice(apiRootUrl.pathname.length);
     const request: ApiDryRunRequestPayload = {
         method: execution.method,
@@ -601,11 +570,11 @@ function isSensitiveHeaderName(name: string): boolean {
 function collectLiveResponseSecrets(
     headers: Headers,
     originalHeaderEntries: readonly string[],
-    storedCredential: string,
+    credentialSecrets: readonly string[],
     requestUrl: URL,
     body: string | undefined,
 ): string[] {
-    const secrets = new Set([storedCredential, ...createPercentEncodedSecretVariants(storedCredential)]);
+    const secrets = new Set(credentialSecrets.flatMap((secret) => [secret, ...createPercentEncodedSecretVariants(secret)]));
     for (const [name, value] of headers.entries()) {
         if (!value || !isSensitiveHeaderName(name)) continue;
         assertSafeSensitiveResponseSecret(value, 'header');

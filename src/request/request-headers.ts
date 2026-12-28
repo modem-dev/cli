@@ -1,4 +1,3 @@
-import type { RedactedCredential } from '../auth/cli-config.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import { isValidHttpHeaderValue } from '../http/http-header-value.ts';
 
@@ -25,8 +24,8 @@ const FORBIDDEN_HEADERS = new Set([
     'idempotency-key',
 ]);
 
-/** Parses repeated user headers while protecting transport fields, adding authentication when supplied. */
-export function createApiRequestHeaders(entries: readonly string[], credential?: RedactedCredential): Headers {
+/** Parses repeated user headers while protecting transport and authentication fields. */
+export function createApiRequestHeaders(entries: readonly string[]): Headers {
     assertApiRequestHeaderLimits(entries);
     const headers = new Headers();
     for (const entry of entries) {
@@ -53,7 +52,6 @@ export function createApiRequestHeaders(entries: readonly string[], credential?:
             throw new CliExit('Header name or value is invalid', 3);
         }
     }
-    if (credential !== undefined) headers.set('Authorization', `Bearer ${credential.reveal()}`);
     return headers;
 }
 

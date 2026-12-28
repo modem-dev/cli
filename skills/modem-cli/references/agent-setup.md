@@ -1,0 +1,112 @@
+# Set up Modem from a coding agent
+
+Modem is a CRM for software teams. It gathers customer conversations from chat, support tools and
+issue trackers into topics, companies and people. This guide takes you, a coding agent, from an
+installed `modem` CLI to a working setup. A person must approve the sign-in and each integration in
+a browser; you relay links and wait.
+
+## Rules
+
+- Run every command with `--json`. The result is one JSON envelope on stdout: `ok`, `data`, and on
+  failure `error.code`, `error.message` and `next_steps[].argv` (the exact command to run next).
+- Exit codes: 0 success, 1 runtime failure, 2 sign-in needed, 3 usage or refused, 4 not found,
+  5 rate limited, 6 still waiting on a person or a long run (re-run `next_steps[0].argv`).
+- Never ask the person for a password, token or API key, and never read or print anything under
+  `~/.modem/` (the sign-in; a named profile's is in `~/.modem/profiles/<name>/`). Sign-in happens
+  in their browser.
+- A printed link, or exit 0 from a `--no-wait` command, is not evidence that the person finished.
+  Only `modem status`, `modem auth status` and `modem integrations list` are evidence.
+- Check before you act: every step below is safe to repeat.
+
+## 1. See where setup stands
+
+    modem status --json
+
+`data.ready` is true when sign-in, organization and at least one integration are in place.
+`data.next_steps` lists what is left, in order. Skip any step below that is already done.
+
+## 2. Sign in and pick the organization
+
+Sign-in is WorkOS Agent Registration (https://api.modem.dev/auth.md); you never see a password or a
+token. Ask the person for the email they sign in to Modem with, then:
+
+    modem auth login --email <email> --no-wait --json
+
+Give the person `data.verification_url`. On that page they sign in to Modem (creating an
+organization if they have none), pick the organization you will act in, and approve. The page then
+shows a code like `BCDF-GHJK`. Ask them to read it back to you, then finish:
+
+    modem auth login --resume --code <code> --json
+
+Exit 0 with `data.status: "signed_in"` means done: `data.organization` is the organization they
+picked, and every later command acts in it. Exit 6 (`CLI_LOGIN_PENDING`) means not yet, and
+`error.details.waiting_for` says why: `approval` (they have not approved; ask them to, then run
+the same command again), `organization_selection` (they must open the link again and pick an
+organization), or `code` (the link lapsed and a new one is in `error.details.verification_url`:
+relay it and ask for the new code). `CLI_LOGIN_CODE_INVALID` means the code did not match: ask
+again. A link lasts five minutes; after that, `modem auth login --resume --json` without a code
+prints a new one. `CLI_LOGIN_EXPIRED`, `CLI_LOGIN_DENIED` or `CLI_LOGIN_ALREADY_CLAIMED` means
+start over from the first command. `CLI_SIGN_IN_RATE_LIMITED` means wait
+`error.details.retry_after_seconds`. A person at a terminal can run `modem auth login`, which asks
+for the email and the code itself.
+
+## 3. Work in another organization (only when asked)
+
+    modem org switch --no-wait --json
+
+This is a new sign-in for the same email: relay the link the same way, and the person picks the other
+organization on the page. Finish it with `modem auth login --resume --code <code> --json`. The stored
+sign-in keeps working until the new one is complete, and is revoked once it is.
+
+## 4. Connect an integration
+
+    modem integrations list --json
+
+Each row has `slug`, `state` (`connected`, `not-connected`, `available`, `locked`) and, when it can be
+connected, `connectUrl`. Ask the person which source of customer conversations to connect, then:
+
+    modem integrations connect <slug> --no-wait --json
+
+Give them `data.connect_url`. Only an organization admin can connect; if `data.warning` says the
+person is not one, the link has to go to an admin. Then wait for Modem to report the connection:
+
+    modem integrations connect <slug> --no-open --timeout 300 --json
+
+Exit 0 with `data.status: "connected"` means done. Exit 6 (`CLI_INTEGRATION_CONNECT_PENDING`) means
+not yet: run it again, or report it as pending and move on. A `locked` integration needs a plan
+upgrade and cannot be connected from here.
+
+## 5. Install the Modem skill and MCP server for yourself (optional, reversible)
+
+    modem skill install --scope project --host <agents|claude|codex|cursor|gemini> --json
+    modem mcp install --host <claude|cursor|codex> --scope <project|user> --json
+
+The skill is a copy of documentation bundled with the CLI; after the CLI is upgraded, `modem status` says
+when the copy is outdated, and the same command updates it. `mcp install` writes only the server URL
+into the host's configuration, never a credential; the host signs in on first use. For Claude Code
+at user scope it runs `claude mcp add` for you and reports the command in `data.ran_argv`. If it
+answers `state: "manual"`, nothing was run: run `data.manual_argv` instead. If it answers
+`state: "unconfirmed"`, run `data.manual_argv` to check before saying it is registered. Undo with
+`modem skill uninstall --scope <scope> --host <host>` and
+`modem mcp uninstall --host <host> --scope <scope>`, with the scope you installed at. Codex has user
+scope only. Ask before changing a repository the person shares with others.
+
+## 6. Confirm and use it
+
+    modem status --json
+    modem ask "What are customers asking about this week?" --json
+
+`modem ask` sends one question to the Modem agent and waits for the answer (it spends agent
+credits). `modem commands list` and `modem mcp tools` list everything else you can do.
+
+## Non-interactive environments (CI)
+
+Set `MODEM_API_KEY` to an organization API key. No sign-in or organization step applies; an API
+key is bound to one organization. The CLI never stores an API key on disk.
+
+## What the CLI reports about setup
+
+The setup commands above each send Modem one small event (which step ran, the CLI version, the OS,
+which coding agent, an integration slug) so Modem can see where setup stalls. No command input or
+output, names or paths are sent. The CLI says so once on stderr. `MODEM_TELEMETRY=0` or
+`DO_NOT_TRACK=1` turns it off; with `MODEM_API_KEY` it is always off.

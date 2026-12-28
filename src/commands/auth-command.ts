@@ -1,217 +1,231 @@
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
-import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, RedactedCredential } from '../auth/cli-config.ts';
-import { deleteStoredCredential, resolveCredentialFilePath, writeStoredCredential } from '../auth/credential-store.ts';
+import { LOGIN_RESUME_ARGV } from '../auth/agent-claim.ts';
+import { revokeAgentIdentity } from '../auth/agent-registration.ts';
+import { MODEM_API_KEY_ENVIRONMENT_VARIABLE, PersonCliSession, resolveCliSession } from '../auth/cli-session.ts';
+import { deletePendingLogin, deleteStoredCredential, readStoredCredential } from '../auth/credential-store.ts';
+import { readSignedInIdentity, resolveCredentialOrganization } from '../auth/organization-binding.ts';
+import { renderIdentityText, renderPendingSignInText, signInWithAgentRegistration, type SignInRequest } from '../auth/sign-in.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, createAppliedLocalStateOutputFailure, createAuthenticationNextStep, type CliNextStep } from '../core/cli-errors.ts';
-import type { CliIo } from '../core/cli-io.ts';
-import { classifyApiResponse, sendApiRequest } from '../http/http-transport.ts';
-import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat } from '../output/cli-output.ts';
-import { writeBoundedCommandPayload } from '../output/command-output.ts';
-import { addJqOutputOption } from '../output/jq-output.ts';
-import { createApiRequestHeaders } from '../request/request-headers.ts';
+import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
+import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
 
-/** A browser handler that has not returned this quickly is wedged; the printed URL covers the user. */
-const BROWSER_OPEN_TIMEOUT_MS = 5_000;
-/** Production dashboard page where an interactive CLI login creates its API key. */
-const CLI_LOGIN_URL = new URL('/org/settings/api-keys?create=cli', MODEM_PRODUCTION_DASHBOARD_URL).toString();
-/** Production dashboard page where a user can revoke API keys after logging out locally. */
-const API_KEYS_REVOKE_URL = new URL('/org/settings/api-keys', MODEM_PRODUCTION_DASHBOARD_URL).toString();
-/** Fixed production identity endpoint used to reject a pasted key before it reaches disk. */
-const WHOAMI_URL = new URL('whoami', MODEM_PRODUCTION_API_URL).toString();
-
-/** `GET /v1/whoami` — the non-secret identity echo the CLI verifies a credential against. */
-const whoamiResponseSchema = z.object({
-    organization: z.object({ id: z.string(), name: z.string(), slug: z.string() }),
-});
-
-interface AuthLoginOptions {
+/** The options `auth login` and `org switch` share. */
+export interface SignInCommandOptions extends CommandOutputOptions {
     readonly open: boolean;
-    readonly format?: CliOutputFormat;
-    readonly jq?: string;
+    readonly wait: boolean;
+    readonly email?: string;
 }
 
-interface AuthLogoutOptions {
-    readonly format?: CliOutputFormat;
-    readonly jq?: string;
+interface AuthLoginOptions extends SignInCommandOptions {
+    readonly resume?: boolean;
+    readonly force?: boolean;
+    readonly code?: string;
 }
 
-/** Registers interactive file-backed login and local-only logout commands. */
+/** Why a sign-in could not finish, for a person reading the failure. */
+const PENDING_MESSAGES = {
+    code: 'The sign-in is waiting for the code the page shows; open the link, approve, then resume with the code',
+    approval: 'The sign-in has not been approved yet; approve it on the page, then resume with the code',
+    organization_selection: 'The sign-in needs an organization; open the link again, pick one, then resume with the code',
+} as const;
+
+/** What logout did. */
+interface LogoutPayload {
+    /** Whether a stored credential was present and removed. */
+    readonly removed: boolean;
+    /** Whether AuthKit ended the registration. A sign-in is only deleted once it has. */
+    readonly revoked?: boolean;
+    /**
+     * The removed file held an org API key from CLI 0.2.x. Deleting the file does not revoke the key; that is
+     * done in the dashboard.
+     */
+    readonly api_key_still_valid?: boolean;
+    /** `MODEM_API_KEY` is still set, so later commands keep authenticating with it. */
+    readonly environment_api_key_active?: boolean;
+}
+
+/** Registers person sign-in, sign-in status, and logout. */
 export function registerAuthCommands(program: Command, dependencies: CliCommandDependencies): void {
-    const authCommand = program.command('auth').description('Manage the stored Modem credential');
+    const authCommand = program.command('auth').description('Sign in to Modem, check the sign-in, or sign out');
     authCommand.action(() => authCommand.outputHelp());
 
-    addJqOutputOption(
-        authCommand
-            .command('login')
-            .description('Create an API key in the dashboard, then verify and store it')
-            .option('--no-open', 'print the login URL instead of opening a browser')
-            .option('--format <format>', 'json or pretty', parseCliOutputFormat)
-            .option('--json', 'alias for --format json')
-            .hook('preAction', applyAuthOutputFormat),
+    addCommandOutputOptions(
+        addSignInOptions(
+            authCommand
+                .command('login')
+                .description('Sign in through the browser: the person approves on the Modem page and reads back a code'),
+            'finish with --resume --code',
+        )
+            .option('--resume', 'finish the sign-in waiting for its code instead of starting a new one')
+            .option('--code <code>', 'the code the sign-in page showed (with --resume, or to skip the prompt)')
+            .option('--force', 'start a new sign-in even when one is already stored')
+            .addHelpText(
+                'after',
+                `
+The link is written to stderr before the command waits. The person opens it, signs in to Modem
+(creating an organization if they have none), picks the organization the CLI acts in, approves,
+and reads back the code the page shows. An agent that cannot type into a prompt uses the split form:
+  modem auth login --email <email> --no-wait --json    # returns verification_url and resume_argv
+  modem auth login --resume --code <code> --json        # finishes the sign-in with the code
+A link lasts five minutes; --resume without a code after that prints a new one.
+`,
+            ),
     ).action(async (options: AuthLoginOptions) => {
-        await executeAuthLogin(options, dependencies);
+        await executeSignIn(
+            {
+                resume: options.resume === true,
+                wait: options.wait,
+                open: options.open,
+                force: options.force === true,
+                email: options.email,
+                code: options.code,
+            },
+            'auth.login',
+            options,
+            dependencies,
+        );
     });
 
-    addJqOutputOption(
-        authCommand
-            .command('logout')
-            .description('Delete the locally stored Modem credential')
-            .option('--format <format>', 'json or pretty', parseCliOutputFormat)
-            .option('--json', 'alias for --format json')
-            .hook('preAction', applyAuthOutputFormat),
-    ).action(async (options: AuthLogoutOptions) => {
+    addCommandOutputOptions(
+        authCommand.command('status').description('Show who is signed in and which organization requests act in'),
+    ).action(async (options: CommandOutputOptions) => {
+        await executeAuthStatus(options, dependencies);
+    });
+
+    addCommandOutputOptions(
+        authCommand.command('logout').description('End the stored sign-in on the server and delete it from this machine'),
+    ).action(async (options: CommandOutputOptions) => {
         await executeAuthLogout(options, dependencies);
     });
 }
 
-/** Applies auth output aliases and rejects the record-stream format these commands cannot emit. */
-function applyAuthOutputFormat(actionCommand: Command): void {
-    if (actionCommand.getOptionValue('format') === 'jsonl') {
-        throw new CliExit('Auth commands do not emit JSONL', 3, {
-            code: 'CLI_JSONL_REQUIRES_RECORDS',
-        });
-    }
-    applyJsonFormatAlias(actionCommand);
+/** Adds the email, browser and wait options a sign-in takes. */
+export function addSignInOptions(command: Command, noWaitNote: string): Command {
+    return command
+        .option('--email <email>', 'the email you sign in to Modem with (asked for at a terminal)')
+        .option('--no-open', 'print the sign-in link instead of also opening a browser')
+        .option('--no-wait', `return the link immediately instead of asking for the code; ${noWaitNote}`);
 }
 
-/** Opens the key-creation page, collects one masked paste, verifies it, then atomically replaces the stored credential. */
-async function executeAuthLogin(options: AuthLoginOptions, dependencies: CliCommandDependencies): Promise<void> {
-    const { io } = dependencies;
-    const retryLoginStep = createRetryLoginStep(options);
-    if (!io.stdinIsTTY) {
-        throw new CliExit('`modem auth login` needs an interactive terminal', 3, {
-            code: 'CLI_LOGIN_NOT_INTERACTIVE',
+/** Signs in, or reports the sign-in as pending: exit 0 when that was asked for (`--no-wait`), exit 6 when it could not finish. */
+export async function executeSignIn(
+    request: SignInRequest,
+    operationId: string,
+    options: CommandOutputOptions,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    const outcome = await signInWithAgentRegistration(dependencies, request);
+    if (outcome.status === 'pending' && outcome.unfinished === true) {
+        throw new CliExit(PENDING_MESSAGES[outcome.waiting_for], 6, {
+            code: 'CLI_LOGIN_PENDING',
+            retryable: true,
+            safeDetails: { verification_url: outcome.verification_url, expires_at: outcome.expires_at, waiting_for: outcome.waiting_for },
+            nextStep: { action: 'resume', argv: LOGIN_RESUME_ARGV },
         });
     }
-    const credentialPath = resolveCredentialFilePath(io);
-
-    await announceLoginUrl(io, options.open);
-    const apiKey = (await io.promptSecret('Paste your Modem API key: ')).trim();
-    if (!apiKey) {
-        throw new CliExit('No API key was entered; nothing was stored', 3, {
-            code: 'CLI_LOGIN_NO_KEY',
-            nextStep: retryLoginStep,
-        });
-    }
-
-    const identity = await verifyPastedCredential(apiKey, retryLoginStep, dependencies);
-    await writeStoredCredential(io, apiKey);
     try {
-        await writeLoginResult(io, {
-            credentialPath,
-            identity,
-            format: options.format,
-            jq: options.jq,
-        });
+        if (outcome.status === 'pending') {
+            await writeCommandResult(dependencies.io, { operationId, payload: outcome, renderText: renderPendingSignInText }, options);
+        } else {
+            await writeCommandResult(dependencies.io, { operationId, payload: outcome, renderText: renderIdentityText }, options);
+        }
     } catch (cause) {
-        throw createAppliedLocalStateOutputFailure(cause, {
-            local_state_outcome: 'applied',
-            credential_state: 'stored',
-        });
+        if (outcome.status === 'pending') throw cause;
+        throw createAppliedLocalStateOutputFailure(cause, { local_state_outcome: 'applied', credential_state: 'stored' });
     }
 }
 
-/** Opens the fixed production login page unless `--no-open` asks for a printable URL only. */
-async function announceLoginUrl(io: CliIo, open: boolean): Promise<void> {
-    if (!open) {
-        io.writeStderr(`Visit this URL to create a Modem API key:\n${CLI_LOGIN_URL}\n`);
+/** Reports who is signed in and the organization requests act in. */
+async function executeAuthStatus(options: CommandOutputOptions, dependencies: CliCommandDependencies): Promise<void> {
+    const session = await resolveCliSession(dependencies);
+    if (session instanceof PersonCliSession) {
+        const identity = await readSignedInIdentity(session);
+        await writeCommandResult(
+            dependencies.io,
+            {
+                operationId: 'auth.status',
+                payload: { credential: { kind: 'person', source: session.source }, ...identity },
+                renderText: renderIdentityText,
+            },
+            options,
+        );
         return;
     }
-    const opened = await openInBrowser(io, CLI_LOGIN_URL);
-    io.writeStderr(
-        opened
-            ? `Opening ${CLI_LOGIN_URL} in your browser.\nIf it did not open, visit that URL.\n`
-            : `Could not open a browser. Visit this URL to create a Modem API key:\n${CLI_LOGIN_URL}\n`,
-    );
-}
-
-/** Verifies a pasted credential against the fixed production `GET /v1/whoami`; failures never expose or persist it. */
-async function verifyPastedCredential(
-    apiKey: string,
-    retryLoginStep: CliNextStep,
-    dependencies: CliCommandDependencies,
-): Promise<z.infer<typeof whoamiResponseSchema>> {
-    const credential = new RedactedCredential(apiKey);
-    const response = classifyApiResponse(
-        await sendApiRequest(
-            dependencies.fetchImplementation,
-            new URL(WHOAMI_URL),
-            {
-                method: 'GET',
-                headers: createApiRequestHeaders([], credential),
-            },
-            { retryableTransportFailure: true },
-        ),
+    const identity = await resolveCredentialOrganization(session);
+    await writeCommandResult(
+        dependencies.io,
         {
-            secrets: [apiKey],
-            nextStep: retryLoginStep,
+            operationId: 'auth.status',
+            payload: {
+                credential: { kind: 'api_key', source: session.source },
+                person: null,
+                organization: identity.organization,
+                role: null,
+            },
+            renderText: (payload) =>
+                `Authenticated with an org API key (${MODEM_API_KEY_ENVIRONMENT_VARIABLE})\nOrganization: ${payload.organization.name} (${payload.organization.slug})`,
         },
+        options,
     );
-
-    const parsed = whoamiResponseSchema.safeParse(response.parsedBody);
-    if (!parsed.success) {
-        throw new CliExit('The Modem API returned an unrecognized identity response; nothing was stored', 1, {
-            code: 'CLI_LOGIN_VERIFY_UNEXPECTED_RESPONSE',
-            nextStep: retryLoginStep,
-        });
-    }
-    return parsed.data;
 }
 
-/** Preserves noninteractive and output behavior when suggesting a login retry. */
-function createRetryLoginStep(options: AuthLoginOptions): CliNextStep {
-    return createAuthenticationNextStep([
-        ...(options.open ? [] : ['--no-open']),
-        ...(options.format === undefined ? [] : ['--format', options.format]),
-    ]);
-}
-
-/** Reports the verified organization and credential path without rendering the API key. */
-function writeLoginResult(
-    io: CliIo,
-    result: {
-        credentialPath: string;
-        identity: z.infer<typeof whoamiResponseSchema>;
-        format?: CliOutputFormat;
-        jq?: string;
-    },
-): Promise<void> {
-    return writeBoundedCommandPayload(io, {
-        payload: { organization: result.identity.organization, credential_path: result.credentialPath },
-        meta: { operation_id: 'auth.login' },
-        format: result.format,
-        jq: result.jq,
-    });
-}
-
-/** Deletes only the local credential file and always points revocation at the production dashboard. */
-async function executeAuthLogout(options: AuthLogoutOptions, dependencies: CliCommandDependencies): Promise<void> {
+/**
+ * Revokes a person's registration at the AuthKit issuer that made it, then deletes the stored sign-in and any
+ * pending one. The sign-in is deleted only once AuthKit answers 200; when it cannot be reached the command
+ * fails and keeps the sign-in, so it can be retried rather than left alive on the server with no local trace.
+ */
+async function executeAuthLogout(options: CommandOutputOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
-    const removed = await deleteStoredCredential(io);
+    const stored = await readStoredCredential(io);
+    let payload: LogoutPayload;
+    if (stored.status === 'ok' && 'person' in stored.credential) {
+        const person = stored.credential.person;
+        try {
+            await revokeAgentIdentity(dependencies.fetchImplementation, person.authkit, person.refresh_token);
+        } catch (cause) {
+            throw new CliExit('The sign-in could not be revoked, so it was kept on this machine; try `modem auth logout` again', 1, {
+                code: 'CLI_SIGN_OUT_FAILED',
+                retryable: true,
+                nextStep: { action: 'sign_out', argv: ['modem', 'auth', 'logout'] },
+                cause,
+            });
+        }
+        payload = { removed: await deleteStoredCredential(io), revoked: true };
+    } else {
+        payload = { removed: await deleteStoredCredential(io) };
+        if (payload.removed && stored.status === 'ok' && 'api_key' in stored.credential)
+            payload = { ...payload, api_key_still_valid: true };
+    }
+    await deletePendingLogin(io);
+    if (io.env[MODEM_API_KEY_ENVIRONMENT_VARIABLE]?.trim()) payload = { ...payload, environment_api_key_active: true };
     try {
-        await writeBoundedCommandPayload(io, {
-            payload: { removed, revoke_url: API_KEYS_REVOKE_URL },
-            meta: { operation_id: 'auth.logout' },
-            format: options.format,
-            jq: options.jq,
-        });
+        await writeCommandResult(io, { operationId: 'auth.logout', payload, renderText: renderLogoutText }, options);
     } catch (cause) {
-        throw createAppliedLocalStateOutputFailure(cause, {
-            local_state_outcome: 'applied',
-            credential_state: 'absent',
-        });
+        throw createAppliedLocalStateOutputFailure(cause, { local_state_outcome: 'applied', credential_state: 'absent' });
     }
 }
 
-/** Opens a URL with the platform's default handler. Returns false when no handler is available. */
-async function openInBrowser(io: CliIo, url: string): Promise<boolean> {
-    const opener =
-        io.platform === 'darwin'
-            ? { command: 'open', args: [url] }
-            : io.platform === 'win32'
-              ? { command: 'cmd', args: ['/c', 'start', '', url] }
-              : { command: 'xdg-open', args: [url] };
-    const result = await io.runCommand(opener.command, opener.args, { timeoutMs: BROWSER_OPEN_TIMEOUT_MS });
-    return result.code === 0;
+function renderLogoutText(payload: LogoutPayload): string {
+    const lines = [
+        payload.revoked === true
+            ? 'Signed out; the sign-in was revoked and removed from this machine.'
+            : payload.removed
+              ? 'Signed out; the stored credential was removed from this machine.'
+              : 'No stored sign-in was found.',
+    ];
+    if (payload.api_key_still_valid === true) {
+        lines.push('The removed file held an API key, which is still valid; revoke it in the dashboard if it is no longer needed.');
+    }
+    if (payload.environment_api_key_active === true) {
+        lines.push(`${MODEM_API_KEY_ENVIRONMENT_VARIABLE} is still set, so commands keep authenticating with that key.`);
+    }
+    return lines.join('\n');
+}
+
+/** Parses a wait limit in whole seconds. */
+export function parseTimeoutSeconds(value: string): number {
+    const parsed = z.coerce.number().int().positive().max(86_400).safeParse(value);
+    if (!parsed.success) throw new InvalidArgumentError('must be a whole number of seconds between 1 and 86400');
+    return parsed.data;
 }

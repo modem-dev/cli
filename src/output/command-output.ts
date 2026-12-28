@@ -3,6 +3,8 @@ import { constants, link, lstat, open, unlink, type FileHandle } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
+import { createArgvPinner, pinProfileInPayload, type ArgvPinner } from '../auth/profile-argv.ts';
+import { getActiveProfile } from '../auth/profile-context.ts';
 import { CliExit, markCliFailureOutputExternalization, preserveCliFailureRecovery, routeJsonlStreamFailure } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-transport.ts';
@@ -10,15 +12,20 @@ import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions }
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import {
     createCliResponseMeta,
-    createCliFailureEnvelope,
+    createOutgoingCliFailureEnvelope,
     createCliSuccessEnvelope,
+    resolveCliOutputFormat,
+    toCliProtocolValue,
     writeCliFailure,
     writeCliSuccess,
+    writeCliText,
+    withCliWarnings,
     type CliSuccessMeta,
     type CliFailureEnvelope,
     type CliOutputFormat,
 } from './cli-output.ts';
 import { projectCliSuccessWithJq } from './jq-output.ts';
+import { renderGenericText } from './text-render.ts';
 
 const DEFAULT_OUTPUT_BUDGET_BYTES = 40_000;
 const positiveIntegerSchema = z.coerce.number().int().positive();
@@ -48,6 +55,12 @@ export interface CommandPayloadOptions<Payload, JsonLine = Payload> {
         readonly complete: boolean;
     };
     readonly jsonLines?: readonly JsonLine[];
+    /** Renders the payload for a person when the output format is text; omitted, the generic renderer is used. */
+    /**
+     * Renders the payload as text. It receives the payload with its commands already pinned to the active
+     * profile, and the pinner for any command it composes itself.
+     */
+    readonly renderText?: (payload: Payload, pin: ArgvPinner) => string;
 }
 
 /** Receipt returned when output is deliberately written outside agent context. */
@@ -71,8 +84,8 @@ async function externalizeCliFailureEnvelope(
     envelope: CliFailureEnvelope,
     format?: CliOutputFormat,
 ): Promise<CliOutputReceipt | undefined> {
-    const effectiveFormat = format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
-    const serialized = JSON.stringify(envelope, undefined, effectiveFormat === 'pretty' ? 2 : undefined);
+    const effectiveFormat = resolveCliOutputFormat(io, format);
+    const serialized = JSON.stringify(envelope, undefined, effectiveFormat === 'json' ? undefined : 2);
     const byteCount = Buffer.byteLength(serialized);
     const outputBudget = parseOutputBudget(io.env.MODEM_OUTPUT_BUDGET_BYTES);
     if (byteCount <= outputBudget) return undefined;
@@ -94,8 +107,10 @@ async function externalizeCliFailureEnvelope(
 /** Attempts one bounded failure artifact while leaving final stream emission to the caller. */
 export async function prepareBoundedCliFailure(io: CliIo, error: CliExit, format?: CliOutputFormat): Promise<CliExit> {
     if (error.outputAlreadyWritten || error.outputExternalizationOutcome !== undefined) return error;
+    // A text failure is a few stderr lines for a person; only the JSON envelope can outgrow the output budget.
+    if (error.failureStream !== 'stderr' && resolveCliOutputFormat(io, format) === 'text') return error;
     try {
-        const artifact = await externalizeCliFailureEnvelope(io, createCliFailureEnvelope(error), format);
+        const artifact = await externalizeCliFailureEnvelope(io, createOutgoingCliFailureEnvelope(io, error), format);
         return artifact === undefined ? error : createExternalizedCliFailure(error, artifact);
     } catch (cause) {
         const outputFailure =
@@ -286,10 +301,36 @@ function writeRawOutputReceipt(io: CliIo, outputPath: string, byteCount: number,
 /** Writes one payload inline, to an explicit file, or to a deterministic cache artifact when it exceeds budget. */
 export async function writeBoundedCommandPayload<Payload, JsonLine = Payload>(
     io: CliIo,
-    options: CommandPayloadOptions<Payload, JsonLine>,
+    unpinnedOptions: CommandPayloadOptions<Payload, JsonLine>,
 ): Promise<void> {
-    const effectiveFormat = options.format ?? (io.stdoutIsTTY ? 'pretty' : 'json');
-    const responseMeta = options.response === undefined ? { ...options.meta } : createCliResponseMeta(options.response, options.meta);
+    // Every command a result names is pinned to the active profile here, once, before the result is rendered
+    // as text or JSON, so what is printed can be run as printed.
+    // Native output is another program's bytes, passed through untouched.
+    const options =
+        unpinnedOptions.native === true || unpinnedOptions.rawContents !== undefined
+            ? unpinnedOptions
+            : { ...unpinnedOptions, payload: pinProfileInPayload(unpinnedOptions.payload, getActiveProfile(io)) };
+    const requestedFormat = resolveCliOutputFormat(io, options.format);
+    // Text is a rendering of the envelope's data for a person. Projection, files, native output and artifacts
+    // are byte contracts, so they keep the JSON form whatever the terminal is.
+    const rendersText =
+        requestedFormat === 'text' &&
+        options.jq === undefined &&
+        options.outputFile === undefined &&
+        options.native !== true &&
+        options.rawContents === undefined;
+    if (rendersText) {
+        writeCliText(
+            io,
+            options.renderText?.(options.payload, createArgvPinner(io)) ?? renderGenericText(toCliProtocolValue(options.payload)),
+        );
+        return;
+    }
+    const effectiveFormat = requestedFormat === 'text' ? 'pretty' : requestedFormat;
+    const responseMeta = withCliWarnings(
+        io,
+        options.response === undefined ? { ...options.meta } : createCliResponseMeta(options.response, options.meta),
+    );
     const envelopeOutput = options.native !== true && effectiveFormat !== 'jsonl';
     const successEnvelope = envelopeOutput ? createCliSuccessEnvelope(options.payload, responseMeta) : undefined;
     const outputPayload = successEnvelope ?? options.payload;

@@ -1,15 +1,17 @@
 import type { Command } from 'commander';
 import {
     adoptAgentCatalog,
+    getAgentCatalogExclusions,
     getAgentCatalogProvenance,
     loadAgentCommandDefinitions,
     resetAgentCatalogForTesting,
+    type AgentCatalogExclusion,
     type AgentCatalogProvenance,
     type AgentCommandDefinition,
 } from './agent/openapi-command-catalog.ts';
 import { createCanonicalHelpArgv, createUnknownCommandError, resolveCliCommandRoute } from './command-routing.ts';
-import { createModemCliCommand } from './commands/api-command.ts';
 import { createTestCliIo } from './core/test-cli-io.ts';
+import { createModemCliCommand } from './program.ts';
 
 /** Builds the real command tree against the catalog currently installed in this process. */
 function createRoutingTestProgram(): Command {
@@ -21,13 +23,15 @@ describe('CLI command routing', () => {
     // catalog is captured first and reinstalled afterwards; every other suite in this file's process
     // registration order would otherwise inherit an empty catalog.
     let installedDefinitions: readonly AgentCommandDefinition[];
+    let installedExclusions: readonly AgentCatalogExclusion[];
     let installedProvenance: AgentCatalogProvenance;
     beforeAll(() => {
         installedDefinitions = loadAgentCommandDefinitions();
+        installedExclusions = getAgentCatalogExclusions();
         installedProvenance = getAgentCatalogProvenance();
     });
     afterEach(() => {
-        adoptAgentCatalog(installedDefinitions, installedProvenance);
+        adoptAgentCatalog({ definitions: installedDefinitions, exclusions: installedExclusions }, installedProvenance);
     });
 
     it('resolves a nested command path without interpreting its options or positionals', () => {

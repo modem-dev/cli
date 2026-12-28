@@ -10,7 +10,13 @@ import { createTestCliIo, TEST_CLI_HOME } from '../core/test-cli-io.ts';
 import type { CliFetch } from '../http/http-contracts.ts';
 import { createProcessCliIo } from '../output/cli-output.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
-import { getAgentCatalogProvenance, loadAgentCommandDefinitions, resetAgentCatalogForTesting } from './openapi-command-catalog.ts';
+import {
+    getAgentCatalogExclusions,
+    getAgentCatalogProvenance,
+    loadAgentCommandDefinitions,
+    resetAgentCatalogForTesting,
+    type AgentCatalogExclusionReason,
+} from './openapi-command-catalog.ts';
 import { primeAgentCommandCatalog, REMOTE_CATALOG_URL } from './remote-catalog.ts';
 
 const bundledOpenApiPath = path.resolve(import.meta.dirname, '../../openapi/openapi.json');
@@ -307,9 +313,8 @@ describe('remote command catalog resolution', () => {
     });
 
     it('adopts no catalog when both the fetched spec and the cached one fail validation', async () => {
-        const cachedSpecText = createRemoteSpecText((document) => {
-            document.paths['/topics/shadow-list'] = { get: createSpecOperation('topics.list', 'Shadow topics list') };
-        });
+        // A well-formed document that yields no command, which derivation rejects as a whole.
+        const cachedSpecText = '{"openapi":"3.1.1","info":{"title":"Modem API","version":"1.0.0"},"paths":{}}';
         const io = createCatalogTestIo({
             [CACHE_ARTIFACT_PATH]: cachedSpecText,
             [CACHE_METADATA_PATH]: createCacheMetadata(cachedSpecText, {
@@ -344,34 +349,38 @@ describe('remote command catalog resolution', () => {
         expect(getAgentCatalogProvenance()).toMatchObject({ source: 'remote_openapi', etag: '"tag-2"' });
     });
 
-    it.each([
+    const excludedOperationCases: readonly (readonly [string, (document: RemoteSpecDocument) => void, AgentCatalogExclusionReason])[] = [
         [
             'claims one command name twice',
-            (document: RemoteSpecDocument) => {
+            (document) => {
                 document.paths['/topics/shadow-list'] = { get: createSpecOperation('topics.list', 'Shadow topics list') };
             },
+            'command_name_conflict',
         ],
         [
             'derives a resource that shadows a built-in command',
-            (document: RemoteSpecDocument) => {
+            (document) => {
                 document.paths['/auth/tokens'] = { get: createSpecOperation('auth.list', 'List tokens') };
             },
+            'built_in_command',
         ],
         [
-            'derives an action that shadows built-in topic sugar',
-            (document: RemoteSpecDocument) => {
-                document.paths['/topics/{topicId}/archive'] = { post: createSpecOperation('topics.archive', 'Archive a topic') };
+            'derives an action that shadows a hand-written topic shortcut',
+            (document) => {
+                document.paths['/topics/{topicId}/unarchive'] = { post: createSpecOperation('topics.unarchive', 'Restore a topic') };
             },
+            'built_in_command',
         ],
         [
             'derives a command token Commander cannot register',
-            (document: RemoteSpecDocument) => {
+            (document) => {
                 document.paths['/Weird Resource'] = { get: createSpecOperation('weird.list', 'List weird things') };
             },
+            'command_name_unusable',
         ],
         [
             'derives an operation with more path parameters than a command can bind',
-            (document: RemoteSpecDocument) => {
+            (document) => {
                 document.paths['/pairs/{leftId}/{rightId}'] = {
                     get: {
                         ...createSpecOperation('pairs.get', 'Get a pair'),
@@ -382,18 +391,41 @@ describe('remote command catalog resolution', () => {
                     },
                 };
             },
+            'path_parameters_unsupported',
         ],
-    ])('rejects a remote spec that %s without adopting a catalog', async (_label, mutate) => {
+    ];
+
+    it.each(excludedOperationCases)('adopts a remote spec that %s, leaving out only that operation', async (_label, mutate, reason) => {
         const io = createCatalogTestIo();
-        const remoteFetch = createRecordingFetch([() => new Response(createRemoteSpecText(mutate), { status: 200 })]);
+        const specText = createRemoteSpecText(mutate);
+        const remoteFetch = createRecordingFetch([() => new Response(specText, { status: 200 })]);
 
         await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
 
-        expectNoCatalogAdopted();
-        expect(io.files.has(CACHE_ARTIFACT_PATH)).toBe(false);
-        expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).toMatchObject({
-            last_failure_at: '2026-08-28T12:00:00.000Z',
-        });
+        // One operation the CLI cannot expose is that operation's problem: the rest of the spec is adopted
+        // and cached as usual instead of the whole catalog being rejected.
+        expect(hasStoriesCommand()).toBe(true);
+        expect(getAgentCatalogProvenance()).toMatchObject({ source: 'remote_openapi' });
+        expect(io.files.get(CACHE_ARTIFACT_PATH)).toBe(specText);
+        expect(JSON.parse(io.files.get(CACHE_METADATA_PATH) ?? '{}')).not.toHaveProperty('last_failure_at');
+        const exclusions = getAgentCatalogExclusions();
+        expect(exclusions.length).toBeGreaterThan(0);
+        expect(exclusions.every((exclusion) => exclusion.reason === reason)).toBe(true);
+        const registeredCommands = new Set(loadAgentCommandDefinitions().map(({ command }) => command));
+        expect(exclusions.some(({ command }) => command !== undefined && registeredCommands.has(command))).toBe(false);
+    });
+
+    it('adopts the live spec shape that carries the dedicated topic archive operation', async () => {
+        // Regression: this exact operation used to collide with the hand-written `topics archive` shortcut,
+        // so the spec was rejected and, with no usable cache, every generated command was unavailable.
+        const io = createCatalogTestIo();
+        const remoteFetch = createRecordingFetch([() => new Response(createRemoteSpecText(), { status: 200 })]);
+
+        await primeAgentCommandCatalog({ io, fetchImplementation: remoteFetch, now: () => FIXED_NOW_MS });
+
+        expect(hasCatalogOperation('topics.archive')).toBe(true);
+        expect(hasCatalogOperation('topics.list')).toBe(true);
+        expect(getAgentCatalogExclusions()).toEqual([]);
     });
 
     it('defangs terminal control sequences in remote command help text', async () => {

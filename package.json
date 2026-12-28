@@ -1,6 +1,6 @@
 {
     "name": "@modem-dev/cli",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Agent-friendly command-line client for the Modem public API",
     "keywords": [
         "api",
@@ -22,7 +22,8 @@
     },
     "files": [
         "dist",
-        "skills"
+        "skills",
+        "CHANGELOG.md"
     ],
     "type": "module",
     "publishConfig": {
@@ -37,6 +38,8 @@
         "prepack": "node scripts/build-package.mjs",
         "release": "pnpm run verify:pack && pnpm publish --access public",
         "test": "vitest --run",
+        "test:e2e": "vitest --run --config vitest.e2e.config.ts",
+        "test:hosts": "vitest --run --config vitest.hosts.config.ts",
         "typecheck": "tsc --noEmit",
         "verify:pack": "node scripts/verify-pack.mjs"
     },
@@ -47,6 +50,7 @@
         "zod": "4.4.3"
     },
     "devDependencies": {
+        "@modelcontextprotocol/server": "2.4.0",
         "@oxlint/plugins": "1.78.0",
         "@total-typescript/ts-reset": "^0.6.1",
         "@types/node": "24.12.0",

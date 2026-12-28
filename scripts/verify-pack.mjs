@@ -73,6 +73,8 @@ try {
     for (const [assetName, assetPath] of [
         ['CLI executable', 'dist/modem.js'],
         ['agent skill', 'skills/modem-cli/SKILL.md'],
+        ['agent setup guide', 'skills/modem-cli/references/agent-setup.md'],
+        ['command contract reference', 'skills/modem-cli/references/command-contract.md'],
     ]) {
         check(existsSync(path.join(packageDirectory, assetPath)), `packed tarball did not ship the required ${assetName}: ${assetPath}`);
     }
@@ -84,7 +86,14 @@ try {
                 cwd: consumerDirectory,
                 encoding: 'utf8',
                 // The packed CLI ships no spec; pin the checkout's committed spec so the check stays offline.
-                env: { ...process.env, HOME: workspace, MODEM_CATALOG_FILE: path.join(packageRoot, 'openapi', 'openapi.json') },
+                // The environment is a closed list so a developer's MODEM_API_KEY or agent markers cannot change the result.
+                // Telemetry is off: this check runs setup commands and must never report to the real service.
+                env: {
+                    PATH: process.env.PATH,
+                    HOME: workspace,
+                    MODEM_TELEMETRY: '0',
+                    MODEM_CATALOG_FILE: path.join(packageRoot, 'openapi', 'openapi.json'),
+                },
                 timeout: 60_000,
             });
         } catch (error) {
@@ -100,6 +109,46 @@ try {
         run(['skill', 'path']).trim() === path.join(realpathSync(packageDirectory), 'skills/modem-cli'),
         'packed tarball did not ship the bundled agent skill',
     );
+
+    // The onboarding surface: the agent guide prints with no sign-in, and status answers on a fresh machine without a network.
+    const guide = run(['init']);
+    check(guide.startsWith('# Set up Modem from a coding agent'), 'packed CLI did not print the agent setup guide for `modem init`');
+    check(
+        guide === readFileSync(path.join(packageDirectory, 'skills/modem-cli/references/agent-setup.md'), 'utf8'),
+        'the guide `modem init` prints differs from the packed skills/modem-cli/references/agent-setup.md',
+    );
+    const status = JSON.parse(run(['status', '--json']));
+    check(
+        status.ok === true && status.data.ready === false && status.data.auth.state === 'signed_out',
+        'packed `modem status` did not report a fresh machine as signed out',
+    );
+    check(status.data.cli_version === manifest.version, 'packed `modem status` did not report the package version');
+    for (const [argv, expected] of [
+        [['mcp', '--help'], 'install'],
+        [['ask', '--help'], '--conversation'],
+        [['org', '--help'], 'switch'],
+        [['profile', '--help'], 'MODEM_PROFILE'],
+        [['mcp', 'install', '--help'], '--print'],
+        [['integrations', 'connect', '--help'], '--no-wait'],
+    ]) {
+        check(run(argv).includes(expected), `packed \`modem ${argv.join(' ')}\` did not mention ${expected}`);
+    }
+
+    // Test doubles and development-only dependencies must not reach the published executable.
+    const executable = readFileSync(path.join(packageDirectory, 'dist/modem.js'), 'utf8');
+    check(!executable.includes('FakeModem'), 'the packed executable contains the test fake');
+    // The manifest is inlined for `--version`, so the name may appear as data; an import of it must not.
+    check(
+        !/(?:from|import\()\s*["']@modelcontextprotocol/u.test(executable),
+        'the packed executable imports the development-only MCP server library',
+    );
+    const shipped = execFileSync('tar', ['tzf', String(tarball)], { encoding: 'utf8' })
+        .trim()
+        .split('\n');
+    const unexpected = shipped.filter(
+        (entry) => !/^package\/(?:dist\/modem\.js|skills\/|package\.json$|README\.md$|LICENSE|CHANGELOG\.md$)/u.test(entry),
+    );
+    check(unexpected.length === 0, `packed tarball ships unexpected files: ${unexpected.join(', ')}`);
 
     process.stdout.write(`verify-pack: ${manifest.name}@${manifest.version} packs, installs, and runs\n`);
 } finally {

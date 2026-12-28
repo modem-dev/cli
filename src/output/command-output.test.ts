@@ -69,13 +69,20 @@ it('uses pretty-printed bytes when deciding whether to externalize an interactiv
     expect(compactBytes).toBeLessThanOrEqual(outputBudget);
 
     const prettyIo = createTestCliIo({ stdoutIsTTY: true, env: { MODEM_OUTPUT_BUDGET_BYTES: String(outputBudget) } });
-    await writeBoundedCliFailure(prettyIo, error);
+    await writeBoundedCliFailure(prettyIo, error, 'pretty');
     expect(JSON.parse(prettyIo.stdout.join(''))).toMatchObject({ error: { details: { artifact: { automatic: true } } } });
 
     const compactIo = createTestCliIo({ stdoutIsTTY: true, env: { MODEM_OUTPUT_BUDGET_BYTES: String(outputBudget) } });
     await writeBoundedCliFailure(compactIo, error, 'json');
     expect(compactIo.files.size).toBe(0);
     expect(JSON.parse(compactIo.stdout.join(''))).toMatchObject({ error: { details: { items: expect.any(Array) } } });
+
+    // The terminal default is text on stderr: nothing to externalize, nothing on stdout.
+    const textIo = createTestCliIo({ stdoutIsTTY: true, env: { MODEM_OUTPUT_BUDGET_BYTES: String(outputBudget) } });
+    await writeBoundedCliFailure(textIo, error);
+    expect(textIo.files.size).toBe(0);
+    expect(textIo.stdout).toEqual([]);
+    expect(textIo.stderr.join('')).toBe('error: batch failed\n  code: CLI_OPERATION_FAILED\n');
 });
 
 it('keeps exactly 40 KB inline and externalizes the next byte outside the working directory', async () => {
