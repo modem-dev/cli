@@ -2,9 +2,9 @@
 
 Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the minor version.
 
-## Unreleased
+## 0.3.0 - 2026-12-28
 
-This will be 0.3.0. Changes are relative to 0.2.0, the last published version.
+Changes are relative to 0.2.0, the last published version.
 
 ### Breaking
 
