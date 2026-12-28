@@ -13,6 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const packageRoot = path.resolve(import.meta.dirname, '..');
 const workspace = mkdtempSync(path.join(tmpdir(), 'modem-cli-verify-pack-'));
@@ -78,6 +79,19 @@ try {
     ]) {
         check(existsSync(path.join(packageDirectory, assetPath)), `packed tarball did not ship the required ${assetName}: ${assetPath}`);
     }
+    // Loaded into every CLI process below: opening any socket ends the process with a message, which
+    // fails the check. So whatever passes here works from the package alone, with no network.
+    const networkGuardPath = path.join(workspace, 'refuse-network.mjs');
+    writeFileSync(
+        networkGuardPath,
+        `import net from 'node:net';
+import { writeSync } from 'node:fs';
+net.Socket.prototype.connect = () => {
+    writeSync(2, 'the packed CLI opened a network connection\\n');
+    process.exit(97);
+};
+`,
+    );
     // A packed CLI that cannot start is the failure this exists to find, so report it as one rather
     // than letting the spawn throw a stack trace over the actual diagnosis.
     const run = (arguments_) => {
@@ -85,14 +99,13 @@ try {
             return execFileSync(path.join(consumerDirectory, 'node_modules', '.bin', 'modem'), arguments_, {
                 cwd: consumerDirectory,
                 encoding: 'utf8',
-                // The packed CLI ships no spec; pin the checkout's committed spec so the check stays offline.
                 // The environment is a closed list so a developer's MODEM_API_KEY or agent markers cannot change the result.
                 // Telemetry is off: this check runs setup commands and must never report to the real service.
                 env: {
                     PATH: process.env.PATH,
                     HOME: workspace,
                     MODEM_TELEMETRY: '0',
-                    MODEM_CATALOG_FILE: path.join(packageRoot, 'openapi', 'openapi.json'),
+                    NODE_OPTIONS: `--import=${pathToFileURL(networkGuardPath).href}`,
                 },
                 timeout: 60_000,
             });
@@ -103,8 +116,19 @@ try {
 
     check(run(['--version']).trim() === manifest.version, 'packed executable did not report the package version');
     check(run(['auth', 'login', '--help']).includes('--no-open'), 'packed CLI did not expose the manual auth-login browser control');
-    // A catalog-derived command: without a resolvable spec this exits CLI_CATALOG_UNAVAILABLE.
-    check(run(['topics', 'list', '--help']).includes('--limit'), 'pinned OpenAPI spec did not produce resource commands');
+    // Generated commands come from the spec inlined in the executable, and all of the committed spec's operations are there.
+    check(run(['topics', 'list', '--help']).includes('--limit'), 'the bundled OpenAPI spec did not produce resource commands');
+    const listing = JSON.parse(run(['commands', 'list', '--json']));
+    check(listing.meta.catalog_source === 'bundled_openapi', 'packed CLI did not build its commands from the bundled OpenAPI spec');
+    const packedCommandCount = listing.data.resources.reduce((count, { actions }) => count + Math.max(actions.length, 1), 0);
+    const committedSpec = JSON.parse(readFileSync(path.join(packageRoot, 'openapi', 'openapi.json'), 'utf8'));
+    const committedOperationCount = Object.values(committedSpec.paths).flatMap((pathItem) =>
+        Object.values(pathItem).filter((operation) => operation.operationId !== undefined),
+    ).length;
+    check(
+        packedCommandCount === committedOperationCount,
+        `packed CLI exposes ${packedCommandCount} commands for the ${committedOperationCount} operations in openapi/openapi.json`,
+    );
     check(
         run(['skill', 'path']).trim() === path.join(realpathSync(packageDirectory), 'skills/modem-cli'),
         'packed tarball did not ship the bundled agent skill',

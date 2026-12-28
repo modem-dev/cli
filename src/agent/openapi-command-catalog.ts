@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { CliExit } from '../core/cli-errors.ts';
+import type { AgentCatalogSource, AgentCatalogSpec } from './agent-catalog-spec.ts';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
 const MAX_COMMAND_HELP_SUMMARY_LENGTH = 100;
-/** Root command names the CLI registers itself, which a catalog resource can never also claim. */
-const RESERVED_ROOT_COMMAND_NAMES: ReadonlySet<string> = new Set(['api', 'auth', 'commands', 'describe', 'help', 'skill']);
 /** The dedicated archive operation, which the generated `topics archive` command and the unarchive shortcut execute through. */
 export const TOPIC_ARCHIVE_OPERATION_ID = 'topics.archive';
 /**
@@ -13,6 +12,7 @@ export const TOPIC_ARCHIVE_OPERATION_ID = 'topics.archive';
  *
  * A name mapped to `undefined` belongs to a hand-written command outright. A name mapped to an operation id is
  * one the CLI registers itself only until the spec carries that operation; any other claimant is excluded.
+ * The CLI always registers these resources as groups, so no operation can claim one as a single root command.
  */
 const BUILT_IN_RESOURCE_ACTION_OPERATION_IDS: ReadonlyMap<string, ReadonlyMap<string, string | undefined>> = new Map([
     [
@@ -118,31 +118,6 @@ export interface AgentCommandDefinition {
     readonly examples: readonly AgentCommandExample[];
 }
 
-/** Fields shared by every catalog provenance source. */
-interface AgentCatalogProvenanceBase {
-    readonly openapi_version: string;
-    readonly api_title: string;
-    readonly api_version: string;
-    readonly sha256: string;
-}
-
-/** Provenance for the derived OpenAPI artifact backing this process's command catalog. */
-export type AgentCatalogProvenance =
-    | (AgentCatalogProvenanceBase & {
-          readonly source: 'local_file';
-          /** The absolute path of the explicitly pinned local spec file. */
-          readonly artifact: string;
-      })
-    | (AgentCatalogProvenanceBase & {
-          readonly source: 'remote_openapi';
-          /** The exact public spec URL the artifact was fetched from. */
-          readonly artifact: string;
-          /** RFC 9110 entity tag returned with the artifact, when the endpoint sent one. */
-          readonly etag?: string;
-          /** When the artifact was fetched or last revalidated, as an ISO timestamp. */
-          readonly fetched_at: string;
-      });
-
 /**
  * Why one spec operation produced no generated command.
  *
@@ -173,15 +148,22 @@ export interface AgentCatalogExclusion {
     readonly reason: AgentCatalogExclusionReason;
 }
 
-/** One catalog derived from a spec artifact, before a provenance source is attached. */
-export interface DerivedAgentCatalog {
-    readonly definitions: readonly AgentCommandDefinition[];
-    /** Operations the spec carries that this CLI cannot expose as generated commands, in document order. */
-    readonly exclusions: readonly AgentCatalogExclusion[];
+/** Which spec a catalog was derived from. */
+export interface AgentCatalogProvenance {
+    readonly source: AgentCatalogSource;
     readonly openapiVersion: string;
     readonly apiTitle: string;
     readonly apiVersion: string;
+    /** SHA-256 of the document's compact JSON serialization, so it identifies the contents whatever the file's formatting. */
     readonly sha256: string;
+}
+
+/** The generated commands one spec yields, the operations it carries that yield none, and which spec that was. */
+export interface AgentCatalog {
+    readonly definitions: readonly AgentCommandDefinition[];
+    /** Operations the spec carries that this CLI cannot expose as generated commands, in document order. */
+    readonly exclusions: readonly AgentCatalogExclusion[];
+    readonly provenance: AgentCatalogProvenance;
 }
 
 interface CommandOverlay {
@@ -323,46 +305,23 @@ const COMMAND_OVERLAY = {
 } satisfies Readonly<Record<string, CommandOverlay>>;
 const commandOverlayByOperationId = new Map<string, CommandOverlay>(Object.entries(COMMAND_OVERLAY));
 
-let cachedAgentCommandDefinitions: readonly AgentCommandDefinition[] | undefined;
-let cachedAgentCatalogExclusions: readonly AgentCatalogExclusion[] = [];
-let cachedAgentCatalogProvenance: AgentCatalogProvenance | undefined;
-
-/** True once a catalog has been adopted, so registration and routing can tell absence from a bad command. */
-export function isAgentCatalogAvailable(): boolean {
-    return cachedAgentCommandDefinitions !== undefined;
-}
-
 /**
- * Returns the catalog the startup resolver adopted.
+ * Derives the command catalog from one OpenAPI document.
  *
- * The CLI ships no spec of its own: the catalog always comes from the remote endpoint, its disk
- * cache, or an explicit local file pin. When none of those resolved, every generated-command and
- * discovery path fails with this one stable, retryable code.
+ * `builtInCommandNames` are the root command names already registered, which no operation can claim. The
+ * bundled spec and an override pass identical checks. The document as a whole is rejected with
+ * `CLI_CATALOG_INVALID` only when it is not a usable OpenAPI document or yields no command at all. Anything
+ * wrong with a single operation — a name the CLI already uses, a shape a command cannot bind — excludes
+ * that operation and records why, so one new endpoint never takes every other command down with it. What
+ * is returned is safe to register as it stands: no definition can fail while the command tree is built.
  */
-export function loadAgentCommandDefinitions(): readonly AgentCommandDefinition[] {
-    if (cachedAgentCommandDefinitions !== undefined) return cachedAgentCommandDefinitions;
-    throw new CliExit('The OpenAPI command catalog is unavailable; the spec could not be fetched and no usable cached copy exists', 1, {
-        code: 'CLI_CATALOG_UNAVAILABLE',
-        retryable: true,
-    });
-}
-
-/**
- * Parses one OpenAPI artifact and derives the command catalog from it.
- *
- * Every catalog source shares this path, so a remote spec, a cached copy, and a pinned local file pass
- * identical checks. The artifact as a whole is rejected only when it is not a usable OpenAPI document or
- * yields no command at all. Anything wrong with a single operation — a name the CLI already uses, a
- * shape a command cannot bind — excludes that operation and records why, because the spec changes
- * without a CLI release and one new endpoint must not take every other command down with it. What is
- * returned is still safe to register as it stands: no definition can fail while the command tree is built.
- */
-export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote' | 'Local'): DerivedAgentCatalog {
+export function deriveAgentCatalog(spec: AgentCatalogSpec, builtInCommandNames: ReadonlySet<string>): AgentCatalog {
+    const specLabel = spec.source === 'bundled_openapi' ? 'Bundled' : 'Local';
     let parsedJson: unknown;
     try {
-        parsedJson = JSON.parse(artifactText);
+        parsedJson = JSON.parse(spec.text);
     } catch (cause) {
-        throw new CliExit(`${artifactLabel} OpenAPI command catalog is invalid`, 1, {
+        throw new CliExit(`${specLabel} OpenAPI command catalog is invalid`, 1, {
             code: 'CLI_CATALOG_INVALID',
             cause,
         });
@@ -370,7 +329,7 @@ export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote'
 
     const documentResult = openApiDocumentSchema.safeParse(parsedJson);
     if (!documentResult.success) {
-        throw new CliExit(`${artifactLabel} OpenAPI command catalog is invalid`, 1, {
+        throw new CliExit(`${specLabel} OpenAPI command catalog is invalid`, 1, {
             code: 'CLI_CATALOG_INVALID',
             fieldIssues: documentResult.error.issues.map((issue) => ({
                 path: issue.path.join('.'),
@@ -397,7 +356,7 @@ export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote'
         }
     }
 
-    const exclusionReasons = resolveAgentCatalogExclusions(operations);
+    const exclusionReasons = resolveAgentCatalogExclusions(operations, builtInCommandNames);
     const definitions: AgentCommandDefinition[] = [];
     const exclusions: AgentCatalogExclusion[] = [];
     for (const operation of operations) {
@@ -405,10 +364,9 @@ export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote'
         if (reason === undefined && operation.definition !== undefined) definitions.push(operation.definition);
         else if (reason !== undefined) exclusions.push(createAgentCatalogExclusion(operation, reason));
     }
-    // A document that parses yet yields nothing is a broken artifact, not a quiet API: adopting it would
-    // replace a working cached catalog with an empty command tree.
+    // A document that parses yet yields nothing is a broken spec, not a quiet API.
     if (definitions.length === 0) {
-        throw new CliExit(`${artifactLabel} OpenAPI command catalog defines no usable operations`, 1, {
+        throw new CliExit(`${specLabel} OpenAPI command catalog defines no usable operations`, 1, {
             code: 'CLI_CATALOG_INVALID',
         });
     }
@@ -416,77 +374,30 @@ export function deriveAgentCatalog(artifactText: string, artifactLabel: 'Remote'
     return {
         definitions,
         exclusions,
-        openapiVersion: documentResult.data.openapi,
-        apiTitle: documentResult.data.info.title,
-        apiVersion: documentResult.data.info.version,
-        sha256: createHash('sha256').update(artifactText).digest('hex'),
+        provenance: {
+            source: spec.source,
+            openapiVersion: documentResult.data.openapi,
+            apiTitle: documentResult.data.info.title,
+            apiVersion: documentResult.data.info.version,
+            sha256: createHash('sha256').update(JSON.stringify(parsedJson)).digest('hex'),
+        },
     };
 }
 
-/**
- * Installs one derived catalog as this process's active catalog.
- *
- * The remote catalog resolver calls this before any command is registered; afterwards every sync
- * accessor serves the installed catalog, so one invocation never mixes two catalog versions.
- */
-export function adoptAgentCatalog(
-    catalog: Pick<DerivedAgentCatalog, 'definitions' | 'exclusions'>,
-    provenance: AgentCatalogProvenance,
-): void {
-    cachedAgentCommandDefinitions = catalog.definitions;
-    cachedAgentCatalogExclusions = catalog.exclusions;
-    cachedAgentCatalogProvenance = provenance;
-}
-
-/** Clears the process-level catalog memo so tests can exercise both catalog sources. */
-export function resetAgentCatalogForTesting(): void {
-    cachedAgentCommandDefinitions = undefined;
-    cachedAgentCatalogExclusions = [];
-    cachedAgentCatalogProvenance = undefined;
-}
-
-/** Returns the operations the active spec carries that this CLI could not expose as generated commands. */
-export function getAgentCatalogExclusions(): readonly AgentCatalogExclusion[] {
-    loadAgentCommandDefinitions();
-    return cachedAgentCatalogExclusions;
-}
-
-/** Returns compact provenance for the exact spec artifact this process derived commands from. */
-export function getAgentCatalogProvenance(): AgentCatalogProvenance {
-    loadAgentCommandDefinitions();
-    if (cachedAgentCatalogProvenance === undefined) {
-        throw new CliExit('OpenAPI command catalog provenance is unavailable', 1, {
-            code: 'CLI_CATALOG_UNAVAILABLE',
-        });
-    }
-    return cachedAgentCatalogProvenance;
-}
-
-/**
- * Returns the single public schema version discovery output carries in envelope metadata.
- *
- * This is the canonical API version from the active spec's `info.version`. The exact artifact
- * SHA-256 stays an internal build-verification detail (see `getAgentCatalogProvenance`) and is
- * deliberately kept out of normal discovery output.
- */
-export function getAgentCatalogSchemaVersion(): string {
-    return getAgentCatalogProvenance().api_version;
-}
-
 /** Finds one command by the exact resource/action tokens accepted by `modem describe`. */
-export function findAgentCommandDefinition(resource: string, action?: string): AgentCommandDefinition | undefined {
-    return loadAgentCommandDefinitions().find((definition) => definition.resource === resource && definition.action === action);
+export function findAgentCommandDefinition(catalog: AgentCatalog, resource: string, action?: string): AgentCommandDefinition | undefined {
+    return catalog.definitions.find((definition) => definition.resource === resource && definition.action === action);
 }
 
 /**
  * Finds the operation the hand-written topic archive shortcuts execute through.
  *
- * That is the dedicated archive operation whenever the active catalog carries it. A catalog from before
- * that route existed (an older cached or pinned spec) falls back to `topics update`, which accepts the
- * same `archived` and `archivedReason` fields, so the shortcuts keep working against either.
+ * That is the dedicated archive operation whenever the catalog carries it. A catalog without that route
+ * (an override holding an older spec) falls back to `topics update`, which accepts the same `archived` and
+ * `archivedReason` fields, so the shortcuts keep working against either.
  */
-export function findTopicArchiveShortcutDefinition(): AgentCommandDefinition | undefined {
-    return findAgentCommandDefinition('topics', 'archive') ?? findAgentCommandDefinition('topics', 'update');
+export function findTopicArchiveShortcutDefinition(catalog: AgentCatalog): AgentCommandDefinition | undefined {
+    return findAgentCommandDefinition(catalog, 'topics', 'archive') ?? findAgentCommandDefinition(catalog, 'topics', 'update');
 }
 
 /**
@@ -581,7 +492,7 @@ function createAgentCommandDefinition(
 /**
  * Strips characters that would let spec prose control the terminal it is printed in.
  *
- * Descriptions and summaries are the only remote strings the CLI prints verbatim, in Commander help.
+ * Descriptions and summaries are the only spec strings the CLI prints verbatim, in Commander help.
  * Control characters there mean ANSI escape sequences — cursor moves, colour, screen clears — and
  * format characters mean invisible or direction-reversing text, both of which let a compromised spec
  * forge what help appears to say. Newlines and tabs are the legitimate layout the markdown needs.
@@ -676,8 +587,8 @@ function findUnusableExactlyOneQueryField(
  *
  * `registerAgentCommands` feeds the surviving definitions straight to Commander, which throws on a duplicate
  * command name, and the CLI adds its own root commands and per-resource sugar around them. Resolving every
- * such clash here, before adoption, is what keeps a spec from being adopted and then taking the whole CLI
- * down while commands are built. The rules run in order, each over what the previous one left:
+ * such clash here is what keeps a spec from taking the whole CLI down while commands are built. The rules run
+ * in order, each over what the previous one left:
  *
  * 1. An operation that cannot be a command on its own — no definition, an unregistrable token, a name the
  *    CLI registers itself, path parameters a command cannot bind — is excluded.
@@ -691,6 +602,7 @@ function findUnusableExactlyOneQueryField(
  */
 function resolveAgentCatalogExclusions(
     operations: readonly AgentCatalogOperation[],
+    builtInCommandNames: ReadonlySet<string>,
 ): ReadonlyMap<AgentCatalogOperation, AgentCatalogExclusionReason> {
     const exclusionReasons = new Map<AgentCatalogOperation, AgentCatalogExclusionReason>();
     const builtOperations: BuiltAgentCatalogOperation[] = [];
@@ -699,7 +611,7 @@ function resolveAgentCatalogExclusions(
             exclusionReasons.set(operation, operation.unbuiltReason);
             continue;
         }
-        const reason = findUnregistrableCommandReason(operation.definition);
+        const reason = findUnregistrableCommandReason(operation.definition, builtInCommandNames);
         if (reason === undefined) builtOperations.push(operation);
         else exclusionReasons.set(operation, reason);
     }
@@ -738,11 +650,18 @@ function resolveAgentCatalogExclusions(
 }
 
 /** Returns why one definition cannot be registered as a command regardless of what else the spec carries. */
-function findUnregistrableCommandReason(definition: AgentCommandDefinition): AgentCatalogExclusionReason | undefined {
+function findUnregistrableCommandReason(
+    definition: AgentCommandDefinition,
+    builtInCommandNames: ReadonlySet<string>,
+): AgentCatalogExclusionReason | undefined {
     const tokens = definition.action === undefined ? [definition.resource] : [definition.resource, definition.action];
     if (!tokens.every((token) => COMMAND_TOKEN_PATTERN.test(token))) return 'command_name_unusable';
-    if (RESERVED_ROOT_COMMAND_NAMES.has(definition.resource)) return 'built_in_command';
-    if (definition.action !== undefined && isBuiltInResourceAction(definition, definition.action)) return 'built_in_command';
+    if (builtInCommandNames.has(definition.resource)) return 'built_in_command';
+    const isBuiltIn =
+        definition.action === undefined
+            ? BUILT_IN_RESOURCE_ACTION_OPERATION_IDS.has(definition.resource)
+            : isBuiltInResourceAction(definition, definition.action);
+    if (isBuiltIn) return 'built_in_command';
     if (definition.pathParameters.length > MAX_COMMAND_PATH_PARAMETERS) return 'path_parameters_unsupported';
     if (!definition.pathParameters.every(({ name }) => PATH_PARAMETER_NAME_PATTERN.test(name))) return 'path_parameters_unsupported';
     return undefined;

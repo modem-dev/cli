@@ -454,25 +454,6 @@ function isNodeErrorCode(cause: unknown, code: string): cause is NodeJS.ErrnoExc
     return cause instanceof Error && 'code' in cause && cause.code === code;
 }
 
-/** Resolves the absolute per-user directory that holds the CLI's cached files. */
-export function resolveModemCacheDirectory(io: CliIo): string {
-    const xdgCacheHome = io.env.XDG_CACHE_HOME?.trim();
-    if (xdgCacheHome && path.isAbsolute(xdgCacheHome)) return path.join(path.resolve(xdgCacheHome), 'modem');
-    const home = io.env.HOME?.trim();
-    if (home && path.isAbsolute(home)) return path.join(path.resolve(home), '.cache', 'modem');
-    const userSuffix = process.getuid === undefined ? '' : `-${process.getuid()}`;
-    const temporaryDirectory = tmpdir();
-    let absoluteTemporaryDirectory: string | undefined;
-    if (path.isAbsolute(temporaryDirectory)) absoluteTemporaryDirectory = path.resolve(temporaryDirectory);
-    else if (io.platform !== 'win32') absoluteTemporaryDirectory = '/tmp';
-    if (absoluteTemporaryDirectory === undefined) {
-        throw new CliExit('CLI cache requires an absolute temporary directory', 3, {
-            code: 'CLI_OUTPUT_CACHE_INVALID',
-        });
-    }
-    return path.join(absoluteTemporaryDirectory, `modem${userSuffix}`);
-}
-
 /** Chooses the writable subtree whose descendants must remain ordinary directories. */
 function resolveOutputContainmentOptions(io: CliIo, outputPath: string): FsAncestorContainmentOptions {
     const currentDirectory = path.resolve(io.cwd());

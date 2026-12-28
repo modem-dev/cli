@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
-import { loadAgentCommandDefinitions } from './agent/openapi-command-catalog.ts';
+import { BUNDLED_AGENT_CATALOG_SPEC } from './agent/agent-catalog-spec.ts';
+import { deriveAgentCatalog } from './agent/openapi-command-catalog.ts';
 import { createProcessCliIo } from './output/cli-output.ts';
 import { createModemCliCommand } from './program.ts';
 
@@ -14,16 +15,13 @@ interface ModemBinResult {
     readonly stderr: string;
 }
 
-/** The checkout's committed spec, pinned so spawned binaries resolve a catalog without the network. */
-const COMMITTED_SPEC_PATH = path.resolve(import.meta.dirname, '../openapi/openapi.json');
-
 const helpCommandGroups = [
     'auth',
     'skill',
     'commands',
     ...new Set(
-        loadAgentCommandDefinitions()
-            .filter(({ action }) => action !== undefined)
+        deriveAgentCatalog(BUNDLED_AGENT_CATALOG_SPEC, new Set())
+            .definitions.filter(({ action }) => action !== undefined)
             .map(({ resource }) => resource),
     ),
 ];
@@ -40,7 +38,7 @@ const exitCodeSchema = z.number();
 const discoveryIndexSchema = z.object({
     ok: z.literal(true),
     data: z.object({ resources: z.array(z.object({ resource: z.string(), actions: z.array(z.string()) })) }),
-    meta: z.looseObject({ catalog_source: z.literal('local_file') }),
+    meta: z.looseObject({ catalog_source: z.literal('bundled_openapi') }),
 });
 
 describe('modem bin', () => {
@@ -164,9 +162,7 @@ describe('modem bin', () => {
         expect(result.stderr).toBe('');
     });
 
-    it('lists and describes commands against the committed snapshot of the live spec', async () => {
-        // Regression: the live spec gained `POST /topics/{topicId}/archive`, which collided with the
-        // hand-written `topics archive` shortcut and failed both of these with CLI_CATALOG_INVALID.
+    it('lists and describes commands from the bundled spec', async () => {
         const listResult = await runModemBin(['commands', 'list']);
         const listing = discoveryIndexSchema.parse(JSON.parse(listResult.stdout));
         expect(listResult.exitCode).toBe(0);
@@ -223,7 +219,7 @@ describe('modem bin', () => {
         try {
             const spec = z
                 .looseObject({ paths: z.looseObject({ '/topics': z.looseObject({ get: z.looseObject({}) }) }) })
-                .parse(JSON.parse(await readFile(COMMITTED_SPEC_PATH, 'utf8')));
+                .parse(JSON.parse(await readFile(path.resolve(import.meta.dirname, '../openapi/openapi.json'), 'utf8')));
             spec.paths['/topics'].get.summary = largeSummary;
             await writeFile(environment.MODEM_CATALOG_FILE, JSON.stringify(spec));
 
@@ -240,50 +236,6 @@ describe('modem bin', () => {
             });
             expect(failure.stderr).toBe('');
             expect(await readdir(isolatedHome)).toEqual(['openapi.json']);
-        } finally {
-            await rm(isolatedHome, { recursive: true, force: true });
-        }
-    });
-
-    it('keeps network-free commands working through the actual bin when no catalog resolves', async () => {
-        const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-no-catalog-'));
-        const cacheHome = path.join(isolatedHome, 'cache');
-        try {
-            // A recorded failure inside the 60-second backoff window is the portable, offline way to
-            // reach the no-catalog state: the CLI stays off the network, and with no cached artifact
-            // beside this metadata there is nothing to serve. The directories are 0700 because the
-            // resolver refuses a cache any other local user could have prepared.
-            await mkdir(path.join(cacheHome, 'modem', 'catalog'), { recursive: true, mode: 0o700 });
-            await writeFile(
-                path.join(cacheHome, 'modem', 'catalog', 'openapi.meta.json'),
-                JSON.stringify({ url: 'https://api.modem.dev/v1/openapi.json', last_failure_at: new Date().toISOString() }),
-                { mode: 0o600 },
-            );
-            const environment = { HOME: isolatedHome, XDG_CACHE_HOME: cacheHome, MODEM_CATALOG_FILE: '' };
-
-            const version = await runModemBinWithEnvironment(['--version'], environment);
-            const authHelp = await runModemBinWithEnvironment(['auth', 'login', '--help'], environment);
-            const topicUrl = await runModemBinWithEnvironment(
-                ['topics', 'url', '11111111-1111-4111-8111-111111111111', '--org', 'tri', '--json'],
-                environment,
-            );
-            const generatedCommand = await runModemBinWithEnvironment(['topics', 'list'], environment);
-
-            expect(version.exitCode).toBe(0);
-            expect(authHelp.exitCode).toBe(0);
-            // `topics url` derives its link from arguments alone, so losing the catalog must not lose it.
-            expect(topicUrl.exitCode).toBe(0);
-            expect(JSON.parse(topicUrl.stdout)).toMatchObject({
-                ok: true,
-                data: { dashboard_url: 'https://app.modem.dev/tri/topics/11111111-1111-4111-8111-111111111111' },
-            });
-            // A generated action is absent rather than misspelled, so routing reports the catalog failure.
-            expect(generatedCommand.exitCode).toBe(1);
-            expect(JSON.parse(generatedCommand.stdout)).toMatchObject({
-                ok: false,
-                error: { code: 'CLI_CATALOG_UNAVAILABLE', retryable: true, details: { attempted_command: 'list' } },
-            });
-            expect(await readdir(path.join(cacheHome, 'modem', 'catalog'))).toEqual(['openapi.meta.json']);
         } finally {
             await rm(isolatedHome, { recursive: true, force: true });
         }
@@ -475,8 +427,7 @@ describe('modem bin', () => {
 async function runModemBin(arguments_: readonly string[]): Promise<ModemBinResult> {
     const isolatedHome = await mkdtemp(path.join(tmpdir(), 'modem-cli-bin-home-'));
     try {
-        // Pinning the committed spec keeps spawned-binary assertions deterministic and off the network.
-        return await runModemBinWithEnvironment(arguments_, { HOME: isolatedHome, MODEM_CATALOG_FILE: COMMITTED_SPEC_PATH });
+        return await runModemBinWithEnvironment(arguments_, { HOME: isolatedHome });
     } finally {
         await rm(isolatedHome, { recursive: true, force: true });
     }

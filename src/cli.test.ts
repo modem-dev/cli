@@ -1,3 +1,4 @@
+import { createEditedCatalogSpec, createTestSpecOperation } from './agent/test-catalog.ts';
 import { runModemCli } from './cli.ts';
 import { createCliHarness } from './testing/cli-harness.ts';
 
@@ -114,24 +115,82 @@ describe('runModemCli: the output contract', () => {
     });
 });
 
-describe('runModemCli: catalog independence', () => {
-    it.each([['init'], ['status'], ['auth', 'status'], ['org', 'list'], ['mcp', 'tools'], ['ask', 'hi'], ['skill', 'status']])(
-        '%j does not fetch the OpenAPI catalog',
-        async (...argv) => {
-            const harness = createCliHarness();
+describe('runModemCli: the command catalog', () => {
+    it.each([
+        [['--help']],
+        [['commands', 'list']],
+        [['describe', 'topics', 'list']],
+        [['topics', 'list', '--help']],
+        [['topics', 'url', '11111111-1111-4111-8111-111111111111', '--org', 'acme']],
+    ])('%j resolves its command without a request or a cache file', async (argv) => {
+        const harness = createCliHarness({ signedIn: false });
 
-            await harness.run(...argv);
+        await harness.run(...argv);
 
-            expect(harness.fake.requestsTo('/v1/openapi.json')).toHaveLength(0);
-        },
-    );
+        expect(harness.fake.requests).toEqual([]);
+        expect([...harness.io.files.keys()]).toEqual([]);
+    });
 
-    it('generated commands resolve the catalog from the configured API', async () => {
+    it('runs a generated command with only the requests that command makes', async () => {
         const harness = createCliHarness();
 
-        await harness.run('integrations', 'list');
+        const result = await harness.run('integrations', 'list');
 
-        expect(harness.fake.requestsTo('/v1/openapi.json')).toHaveLength(1);
+        expect(result.exitCode).toBe(0);
+        expect(harness.fake.requests.filter(({ path }) => path.startsWith('/v1/')).map(({ path }) => path)).toEqual(['/v1/integrations']);
+    });
+});
+
+describe('runModemCli: MODEM_CATALOG_FILE', () => {
+    const SPEC_PATH = '/work/openapi.json';
+
+    /** Builds a harness whose override file holds `text`, or is missing when it is undefined. */
+    function createOverrideHarness(text: string | undefined) {
+        const files: Record<string, string> = text === undefined ? {} : { [SPEC_PATH]: text };
+        return createCliHarness({ io: { env: { MODEM_CATALOG_FILE: SPEC_PATH }, files } });
+    }
+
+    it('builds the commands from the named spec instead of the bundled one', async () => {
+        const { text } = createEditedCatalogSpec((document) => {
+            document.paths = { '/widgets': { get: createTestSpecOperation('widgets.list', 'List widgets') } };
+        });
+
+        const result = await createOverrideHarness(text).run('commands', 'list');
+
+        expect(result.data()).toEqual({ resources: [{ resource: 'widgets', summary: 'Work with Modem widgets', actions: ['list'] }] });
+        expect(result.envelope().meta).toMatchObject({ catalog_source: 'local_file' });
+    });
+
+    it('fails with exit 3 when the file cannot be read, and never falls back to the bundled spec', async () => {
+        const result = await createOverrideHarness(undefined).run('topics', 'list');
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error).toMatchObject({
+            code: 'CLI_CATALOG_FILE_INVALID',
+            message: expect.stringContaining(SPEC_PATH),
+            retryable: false,
+        });
+    });
+
+    it.each([
+        ['is not JSON', 'not json'],
+        ['is not an OpenAPI document', '{"openapi":"3.1.1"}'],
+        [
+            'carries a schema that cannot be compiled',
+            createEditedCatalogSpec((document) => {
+                document.paths['/widgets'] = {
+                    post: {
+                        ...createTestSpecOperation('widgets.create', 'Create a widget'),
+                        requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/Missing' } } } },
+                    },
+                };
+            }).text,
+        ],
+    ])('fails with exit 1 when the file %s', async (_name, text) => {
+        const result = await createOverrideHarness(text).run('topics', 'list');
+
+        expect(result.exitCode).toBe(1);
+        expect(result.envelope().error).toMatchObject({ code: 'CLI_CATALOG_INVALID' });
     });
 });
 

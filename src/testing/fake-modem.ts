@@ -246,8 +246,6 @@ export class FakeModem {
         { ...createIntegration('salesforce', 'Salesforce'), state: 'locked', requiredPlan: 'enterprise', connectUrl: undefined },
     ];
     tools: FakeTool[] = [...DEFAULT_TOOLS];
-    /** The spec `GET /v1/openapi.json` serves; end-to-end tests load the repository's committed spec into it. */
-    openApiDocument: string | undefined;
 
     /** Mark an integration connected once `GET /v1/integrations` has been read this many more times. */
     connectAfterListReads: { slug: string; reads: number } | undefined;
@@ -452,10 +450,6 @@ export class FakeModem {
             if (!event.success) return json({ error: 'invalid_request' }, 400);
             this.telemetryEvents.push({ ...event.data, authorization: record.authorization });
             return new Response(null, { status: 204 });
-        }
-        if (url.pathname === '/v1/openapi.json' && request.method === 'GET') {
-            if (this.openApiDocument === undefined) return json({ error: 'Not Found' }, 404);
-            return new Response(this.openApiDocument, { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=300' } });
         }
         if (url.pathname.startsWith('/v1/')) return this.#handleApi(request, url);
         if (url.pathname === '/mcp') return this.#handleMcp(request, body);

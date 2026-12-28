@@ -1,5 +1,4 @@
 import type { Command } from 'commander';
-import { isAgentCatalogAvailable } from './agent/openapi-command-catalog.ts';
 import { CliExit } from './core/cli-errors.ts';
 
 /** One resolved command path, plus the first name that did not match when routing stopped short. */
@@ -30,24 +29,7 @@ export function resolveCliCommandRoute(program: Command, arguments_: readonly st
 }
 
 /** Creates a routing error that teaches the noun-first command convention and points to local help. */
-export function createUnknownCommandError(route: CliCommandRoute, catalogIndependent = false): CliExit {
-    // Without a catalog the command tree is missing every generated resource and action, so a name that
-    // did not register is indistinguishable from one the catalog would have provided. That holds at any
-    // depth: `topics url` registers without a catalog, which leaves a real `topics` group whose actions
-    // are nearly all absent, and calling those "unknown actions" would send an agent to fix a command it
-    // spelled correctly. The honest failure is the catalog one either way. A hand-written group (`auth`,
-    // `mcp`, ...) owes nothing to the catalog, so a misspelled action there is simply unknown.
-    if (!catalogIndependent && !isAgentCatalogAvailable()) {
-        return new CliExit(
-            'Generated commands are unavailable: the OpenAPI command catalog could not be fetched and no usable cached copy exists',
-            1,
-            {
-                code: 'CLI_CATALOG_UNAVAILABLE',
-                retryable: true,
-                safeDetails: { attempted_command: route.unknownCommand },
-            },
-        );
-    }
+export function createUnknownCommandError(route: CliCommandRoute): CliExit {
     const helpCommand = ['modem', ...route.commandPath, '--help'];
     const scope = route.commandPath.join(' ');
     const message =

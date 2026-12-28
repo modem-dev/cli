@@ -5,12 +5,26 @@ commit on `main` to a published package on the npm registry.
 
 ## When a release is needed
 
-The CLI is remote-first for its command catalog. It fetches the live OpenAPI
-spec from `https://api.modem.dev/v1/openapi.json` at startup and derives the
-generated commands from it. New API resources and parameters therefore reach
-users without a CLI release. A release is needed only when the CLI's own
-behavior changes: the envelope protocol, auth, caching, error codes, the
-bundled agent skill, or the build itself.
+A release is needed when the CLI's own behavior changes (the envelope protocol,
+auth, error codes, the bundled agent skill, the build itself), and when the API
+changes in a way users should reach through generated commands. The commands are
+built from the committed [openapi/openapi.json](openapi/openapi.json), which is
+inlined into the executable, so a new API resource or parameter needs two steps:
+
+1. **Refresh the spec.** Run `pnpm openapi:refresh`, then `pnpm test`, and
+   review the diff in a PR. The script downloads
+   `https://api.modem.dev/v1/openapi.json`, checks that the CLI can build its
+   commands from it, and writes it in the repository's formatting. If it names
+   an operation with no command, the tests fail until the CLI gives that
+   operation one, for example by renaming it in the command overlay in
+   `src/agent/openapi-command-catalog.ts`. Check every description for private
+   implementation or rollout details before committing.
+2. **Release the CLI**, as below.
+
+An API deploy by itself never changes an installed CLI. Until a release carries
+a new endpoint, users reach it with `modem api`. The reverse also holds: an
+installed CLI keeps sending requests for the operations it was built with, so
+the API must keep serving them.
 
 ## What a release contains
 
@@ -19,12 +33,12 @@ bundled agent skill, or the build itself.
   value from `modem --version`; `verify:pack` checks this.
 - **One executable.** `prepack` runs
   [scripts/build-package.mjs](scripts/build-package.mjs), which bundles
-  `src/index.ts` with esbuild into `dist/modem.js` — ESM, Node 24 target,
-  dependencies external, shebang added, mode `0755`. Every pack rebuilds it;
+  `src/index.ts` and the committed OpenAPI spec with esbuild into
+  `dist/modem.js` — ESM, Node 24 target, dependencies external, shebang added, mode `0755`. Every pack rebuilds it;
   a stale `dist` cannot be published.
 - **Two shipped directories.** The `files` list in `package.json` ships `dist`,
-  `skills` and `CHANGELOG.md`. The tarball carries no OpenAPI spec; the catalog is resolved
-  at runtime.
+  `skills` and `CHANGELOG.md`. `openapi/` is not listed: the spec ships inside
+  `dist/modem.js`.
 - **Concrete registry versions.** Dependencies use exact registry specifiers,
   never `workspace:` or `catalog:` protocols, so either pnpm or npm can
   publish the package without package-manager-specific rewriting.
@@ -122,9 +136,10 @@ the real `prepack` and produces the same tarball a publish would. It then:
   temporary project does a real production-only install, so a missing
   production dependency cannot be masked by the checkout's `node_modules`.
 - **Runs the installed CLI.** It confirms `--version` matches the manifest,
-  `auth login --help` exposes `--no-open`, a catalog-derived command
-  (`topics list --help`) works with a pinned spec, and `skill path` resolves
-  to the bundled agent skill. It also checks the onboarding surface: `modem
+  `auth login --help` exposes `--no-open`, a generated command
+  (`topics list --help`) works, `commands list` reports the bundled spec and
+  one command for every operation in `openapi/openapi.json`, and `skill path`
+  resolves to the bundled agent skill. It also checks the onboarding surface: `modem
 init` prints the bundled agent guide byte for byte, `modem status --json`
   reports a fresh machine as signed out, and the `mcp`, `ask`, `org` and
   `integrations connect` commands are present.
@@ -136,9 +151,9 @@ init` prints the bundled agent guide byte for byte, `modem status --json`
   `MODEM_TELEMETRY=0`, so the setup commands it runs report nothing to the
   real service.
 
-The check pins `MODEM_CATALOG_FILE` to the committed
-[openapi/openapi.json](openapi/openapi.json), so it never depends on the live
-API and works offline against a warmed pnpm store.
+No `MODEM_CATALOG_FILE` is set, and any attempt by the packed CLI to open a
+network connection fails the check, so everything above works from the package
+alone. The check itself runs offline against a warmed pnpm store.
 
 ## Current gaps
 

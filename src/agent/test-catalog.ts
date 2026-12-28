@@ -1,19 +1,5 @@
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
-import { onTestFinished } from 'vitest';
 import { z } from 'zod';
-import { precompileAgentCommandValidators } from './command-input-validation.ts';
-import {
-    adoptAgentCatalog,
-    deriveAgentCatalog,
-    getAgentCatalogExclusions,
-    getAgentCatalogProvenance,
-    loadAgentCommandDefinitions,
-    type DerivedAgentCatalog,
-} from './openapi-command-catalog.ts';
-
-/** The committed development spec the setup file adopts for every suite. */
-export const COMMITTED_SPEC_PATH = path.resolve(import.meta.dirname, '../../openapi/openapi.json');
+import { BUNDLED_AGENT_CATALOG_SPEC, type AgentCatalogSpec } from './agent-catalog-spec.ts';
 
 const testSpecDocumentSchema = z.looseObject({ paths: z.record(z.string(), z.record(z.string(), z.unknown())) });
 /** The committed spec parsed just far enough for a test to add, replace, or remove operations. */
@@ -33,40 +19,13 @@ export function createTestSpecOperation(operationId: string, summary: string) {
     };
 }
 
-/** Serializes the committed spec after one edit, standing in for a spec the API might serve next. */
-export function createCommittedSpecText(mutate?: TestSpecMutation): string {
-    const document = testSpecDocumentSchema.parse(JSON.parse(readFileSync(COMMITTED_SPEC_PATH, 'utf8')));
-    mutate?.(document);
-    return JSON.stringify(document);
-}
-
 /**
- * Adopts an edited copy of the committed spec for the current test only.
+ * Builds an edited copy of the committed spec, as a `MODEM_CATALOG_FILE` override would supply it.
  *
- * Validators are cached per operation id, so the edited catalog's are compiled on the way in and the
- * setup-file catalog's on the way out; otherwise a test would validate against whichever schema an
- * earlier test in the same file happened to compile.
+ * Pass it as `catalogSpec` to `createModemCliCommand`, or write its `text` to the file an override names.
  */
-export function adoptCommittedSpecForTest(mutate: TestSpecMutation): DerivedAgentCatalog {
-    const installed = {
-        definitions: loadAgentCommandDefinitions(),
-        exclusions: getAgentCatalogExclusions(),
-    };
-    const installedProvenance = getAgentCatalogProvenance();
-    onTestFinished(() => {
-        precompileAgentCommandValidators(installed.definitions);
-        adoptAgentCatalog(installed, installedProvenance);
-    });
-
-    const derived = deriveAgentCatalog(createCommittedSpecText(mutate), 'Local');
-    precompileAgentCommandValidators(derived.definitions);
-    adoptAgentCatalog(derived, {
-        source: 'local_file',
-        artifact: COMMITTED_SPEC_PATH,
-        openapi_version: derived.openapiVersion,
-        api_title: derived.apiTitle,
-        api_version: derived.apiVersion,
-        sha256: derived.sha256,
-    });
-    return derived;
+export function createEditedCatalogSpec(mutate: TestSpecMutation): AgentCatalogSpec {
+    const document = testSpecDocumentSchema.parse(JSON.parse(BUNDLED_AGENT_CATALOG_SPEC.text));
+    mutate(document);
+    return { source: 'local_file', text: JSON.stringify(document) };
 }

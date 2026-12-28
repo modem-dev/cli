@@ -13,22 +13,6 @@ import type { CliCommandDependencies } from './core/cli-dependencies.ts';
 import { createCommanderOutput } from './output/cli-output.ts';
 import { MODEM_CLI_VERSION } from './package-assets.ts';
 
-/**
- * Top-level commands that never read the OpenAPI catalog. The entry point skips resolving the catalog for
- * them, so signing in, setup and MCP work without the API's spec being reachable.
- */
-export const CATALOG_INDEPENDENT_COMMANDS: ReadonlySet<string> = new Set([
-    'init',
-    'status',
-    'auth',
-    'org',
-    'profile',
-    'ask',
-    'mcp',
-    'skill',
-    'api',
-]);
-
 /** Builds the Modem command tree without parsing process arguments or catching failures. */
 export function createModemCliCommand(dependencies: CliCommandDependencies): Command {
     const commanderOutput = createCommanderOutput(dependencies.io);
@@ -83,7 +67,8 @@ Examples:
     registerAskCommand(program, dependencies);
     registerMcpCommands(program, dependencies);
     registerSkillCommand(program, dependencies);
-    registerAgentCommands(program, dependencies);
     registerApiCommand(program, dependencies);
+    // Last: generated commands take only the root names that are still free.
+    registerAgentCommands(program, dependencies);
     return program;
 }

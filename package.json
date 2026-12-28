@@ -35,6 +35,7 @@
         "format:check": "oxfmt --check .",
         "lint": "oxlint .",
         "lint:check": "oxfmt --check . && oxlint .",
+        "openapi:refresh": "node scripts/refresh-openapi.mjs",
         "prepack": "node scripts/build-package.mjs",
         "release": "pnpm run verify:pack && pnpm publish --access public",
         "test": "vitest --run",

@@ -1,4 +1,6 @@
 import type { Command } from 'commander';
+import type { AgentCatalogSpec } from './agent/agent-catalog-spec.ts';
+import { createEditedCatalogSpec, createTestSpecOperation } from './agent/test-catalog.ts';
 import { createTestCliIo } from './core/test-cli-io.ts';
 import { createModemCliCommand } from './program.ts';
 import { createCliHarness } from './testing/cli-harness.ts';
@@ -9,10 +11,72 @@ function listRunnableCommands(command: Command, path: readonly string[] = []): (
     return command.commands.flatMap((child) => listRunnableCommands(child, [...path, child.name()]));
 }
 
+/** Builds the real command tree, from the bundled spec unless given another. */
+function createTestProgram(catalogSpec?: AgentCatalogSpec): Command {
+    return createModemCliCommand({ io: createTestCliIo(), fetchImplementation: async () => new Response(), catalogSpec });
+}
+
+/** Resources the CLI groups hand-written actions under, which a spec may add its own actions to. */
+const SHARED_RESOURCE_NAMES = ['integrations', 'topics'];
+
+/** Every root command the CLI registers whatever the spec holds: all but the one a single-operation spec adds. */
+function listHandWrittenRootNames(): readonly string[] {
+    const spec = createEditedCatalogSpec((document) => {
+        document.paths = { '/widgets': { get: createTestSpecOperation('widgets.list', 'List widgets') } };
+    });
+    return createTestProgram(spec)
+        .commands.map((command) => command.name())
+        .filter((name) => name !== 'widgets');
+}
+
+describe('generated commands beside hand-written ones', () => {
+    // Refreshing `openapi/openapi.json` fails here when the API gained an operation the CLI cannot expose.
+    // Rename it in the command overlay, or teach the CLI its shape, before releasing.
+    it('exposes every operation of the committed spec', async () => {
+        const result = await createCliHarness({ signedIn: false }).run('commands', 'list');
+
+        expect(result.exitCode).toBe(0);
+        expect(result.envelope().meta?.excluded_operations ?? []).toEqual([]);
+    });
+
+    it('excludes an operation that derives any hand-written root command name, and keeps every other command', async () => {
+        const handWrittenNames = listHandWrittenRootNames();
+        expect(handWrittenNames).toEqual(expect.arrayContaining(['api', 'ask', 'auth', 'init', 'mcp', 'org', 'profile', 'status']));
+        // `help` is Commander's own. A shared resource takes more actions, so only its bare name is claimed.
+        const planted = ['help', ...handWrittenNames].map((name) => ({
+            path: `/${name}/planted`,
+            operationId: SHARED_RESOURCE_NAMES.includes(name) ? name : `${name}.list`,
+            command: SHARED_RESOURCE_NAMES.includes(name) ? name : `${name} list`,
+        }));
+        const spec = createEditedCatalogSpec((document) => {
+            for (const { path, operationId } of planted) document.paths[path] = { get: createTestSpecOperation(operationId, 'Planted') };
+        });
+        const harness = createCliHarness({
+            io: { env: { MODEM_CATALOG_FILE: '/work/spec.json' }, files: { '/work/spec.json': spec.text } },
+        });
+
+        const listing = await harness.run('commands', 'list');
+
+        expect(listing.exitCode).toBe(0);
+        expect(listing.envelope().meta?.excluded_operations).toEqual(
+            planted.map(({ path, operationId, command }) => ({
+                method: 'GET',
+                path,
+                operation_id: operationId,
+                command,
+                reason: 'built_in_command',
+            })),
+        );
+        expect(listRunnableCommands(createTestProgram(spec))).toEqual(listRunnableCommands(createTestProgram()));
+        expect((await harness.run('integrations', 'list')).exitCode).toBe(0);
+        expect((await harness.run('auth', 'status')).exitCode).toBe(0);
+    });
+});
+
 describe('the command tree', () => {
     // The agent guide tells an agent to pass --json to every command, so no command may refuse it.
     it('accepts --json and --format on every command', () => {
-        const program = createModemCliCommand({ io: createTestCliIo(), fetchImplementation: async () => new Response() });
+        const program = createTestProgram();
         const runnable = listRunnableCommands(program);
         const findCommand = (path: readonly string[]): Command =>
             path.reduce<Command>((parent, name) => parent.commands.find((child) => child.name() === name) ?? parent, program);

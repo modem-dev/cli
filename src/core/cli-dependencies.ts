@@ -1,3 +1,4 @@
+import type { AgentCatalogSpec } from '../agent/agent-catalog-spec.ts';
 import type { CliFetch } from '../http/http-contracts.ts';
 import type { CliOutputFormat } from '../output/cli-output.ts';
 import type { CliClock } from './cli-clock.ts';
@@ -16,4 +17,6 @@ export interface CliCommandDependencies {
     readonly usageErrorFormat?: CliOutputFormat;
     /** Time source for polling and token refresh; production uses the system clock. */
     readonly clock?: CliClock;
+    /** The OpenAPI document generated commands are built from; the bundled one when absent. */
+    readonly catalogSpec?: AgentCatalogSpec;
 }

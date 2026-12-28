@@ -2,17 +2,17 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { BUNDLED_AGENT_CATALOG_SPEC, type AgentCatalogSpec } from './agent-catalog-spec.ts';
+import { precompileAgentCommandValidators } from './command-input-validation.ts';
 import {
     createAgentQueryInputSchema,
     deriveAgentCatalog,
     deriveAgentCommandHelpSummary,
-    getAgentCatalogExclusions,
-    getAgentCatalogProvenance,
-    loadAgentCommandDefinitions,
+    type AgentCatalog,
     type AgentCatalogExclusion,
     type AgentOpenApiParameter,
 } from './openapi-command-catalog.ts';
-import { createCommittedSpecText, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
+import { createEditedCatalogSpec, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
 
 const bundledOpenApiPath = path.resolve(import.meta.dirname, '../../openapi/openapi.json');
 const publicOperationMethods = new Set(['get', 'post', 'put', 'patch', 'delete']);
@@ -37,7 +37,15 @@ const bundledOpenApiDocumentSchema = z.object({
         ),
     ),
 });
-const packageManifestSchema = z.object({ files: z.array(z.string()) });
+/** Stands in for the root commands the program registers; `program.test.ts` covers the real ones. */
+const BUILT_IN_COMMAND_NAMES: ReadonlySet<string> = new Set(['auth', 'help']);
+
+/** Derives a catalog as the program does, against the stand-in root command names. */
+function deriveTestCatalog(spec: AgentCatalogSpec): AgentCatalog {
+    return deriveAgentCatalog(spec, BUILT_IN_COMMAND_NAMES);
+}
+
+const bundledCatalog = deriveTestCatalog(BUNDLED_AGENT_CATALOG_SPEC);
 
 /** Parses the committed OpenAPI fixture before tests inspect its public operation metadata. */
 function readBundledOpenApiDocument() {
@@ -78,35 +86,35 @@ describe('committed CLI OpenAPI command catalog', () => {
         );
     });
 
-    it('keeps the committed spec out of the published package now that resolution is remote', () => {
-        const manifest = packageManifestSchema.parse(
-            JSON.parse(readFileSync(path.resolve(import.meta.dirname, '../../package.json'), 'utf8')),
-        );
+    it('identifies a spec by its contents, whatever its formatting', () => {
+        // The committed file is indented and the bundled copy is not, yet both are the same spec.
+        const committedText = readFileSync(bundledOpenApiPath, 'utf8');
+        const committed = deriveTestCatalog({ source: 'local_file', text: committedText });
+        const compactDigest = createHash('sha256')
+            .update(JSON.stringify(JSON.parse(committedText)))
+            .digest('hex');
 
-        expect(manifest.files).not.toContain('openapi');
-    });
-
-    it('reports the digest of the exact bytes its catalog was built from', () => {
-        loadAgentCommandDefinitions();
-        const digest = createHash('sha256').update(readFileSync(bundledOpenApiPath, 'utf8')).digest('hex');
-
-        expect(getAgentCatalogProvenance().sha256).toBe(digest);
+        expect(bundledCatalog.provenance).toEqual({
+            source: 'bundled_openapi',
+            openapiVersion: '3.1.1',
+            apiTitle: 'Modem API',
+            apiVersion: '1.0.0',
+            sha256: compactDigest,
+        });
+        expect(committed.provenance).toEqual({ ...bundledCatalog.provenance, source: 'local_file' });
     });
 
     it('derives one uniquely named command for every public operation', () => {
-        const definitions = loadAgentCommandDefinitions();
+        const { definitions } = bundledCatalog;
         const bundledOperationIds = readBundledOperationIds();
         expect(new Set(definitions.map(({ operationId }) => operationId)).size).toBe(definitions.length);
         expect(new Set(definitions.map(({ command }) => command)).size).toBe(definitions.length);
         expect(definitions.map(({ operationId }) => operationId)).toEqual(bundledOperationIds);
-        // The committed spec is a snapshot of the live one, so nothing the API serves today is left out.
-        expect(getAgentCatalogExclusions()).toEqual([]);
+        expect(bundledCatalog.exclusions).toEqual([]);
     });
 
     it('derives the dedicated topic archive operation as the topics archive command', () => {
-        // Regression: the hand-written `topics archive` shortcut once reserved this name, and the live
-        // spec gaining `POST /topics/{topicId}/archive` invalidated the whole catalog.
-        const archive = loadAgentCommandDefinitions().find(({ operationId }) => operationId === 'topics.archive');
+        const archive = bundledCatalog.definitions.find(({ operationId }) => operationId === 'topics.archive');
 
         expect(archive).toMatchObject({
             command: 'topics archive',
@@ -121,7 +129,7 @@ describe('committed CLI OpenAPI command catalog', () => {
     });
 
     it('adds the groups list exactly-one selector constraint to the generated input schema', () => {
-        const groupsList = loadAgentCommandDefinitions().find(({ operationId }) => operationId === 'groups.list');
+        const groupsList = bundledCatalog.definitions.find(({ operationId }) => operationId === 'groups.list');
 
         expect(groupsList?.inputSchema).toMatchObject({
             type: 'object',
@@ -166,7 +174,7 @@ describe('committed CLI OpenAPI command catalog', () => {
     });
 
     it('keeps full OpenAPI prose while deriving bounded single-line help summaries', () => {
-        const identify = loadAgentCommandDefinitions().find(({ operationId }) => operationId === 'identities.identify');
+        const identify = bundledCatalog.definitions.find(({ operationId }) => operationId === 'identities.identify');
         expect(identify?.helpSummary).toBe('Link external records to people and companies');
         expect(identify?.description).toContain('Modem owns all matching.');
         expect(identify?.description).toContain('\n\n**Person**');
@@ -185,17 +193,13 @@ describe('committed CLI OpenAPI command catalog', () => {
         expect(cappedSummary).toMatch(/ cutting$/u);
     });
 
-    it('reports the exact adopted spec provenance and schema-valid safe create examples', () => {
-        expect(getAgentCatalogProvenance()).toMatchObject({
-            source: 'local_file',
-            artifact: bundledOpenApiPath,
-            openapi_version: '3.1.1',
-            api_title: 'Modem API',
-            api_version: '1.0.0',
-            sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
-        });
+    it('compiles the input and path schemas of every command', () => {
+        // The CLI compiles a bundled schema only when its command runs, so a bad one must be caught here.
+        expect(() => precompileAgentCommandValidators(bundledCatalog.definitions)).not.toThrow();
+    });
 
-        const definitions = loadAgentCommandDefinitions();
+    it('carries schema-valid safe create examples', () => {
+        const { definitions } = bundledCatalog;
         const companyExample = definitions.find(({ operationId }) => operationId === 'companies.createCompanies')?.examples[0]?.argv;
         const personExample = definitions.find(({ operationId }) => operationId === 'people.createPeople')?.examples[0]?.argv;
         expect(companyExample).toEqual(expect.arrayContaining(['{"companies":[{"domain":"acme.example","name":"Acme"}]}', '--dry-run']));
@@ -207,7 +211,7 @@ describe('committed CLI OpenAPI command catalog', () => {
 
 /** Operation ids the committed spec derives commands for, the baseline every edited spec is compared with. */
 function readCommittedOperationIds(): readonly string[] {
-    return deriveAgentCatalog(createCommittedSpecText(), 'Remote').definitions.map(({ operationId }) => operationId);
+    return bundledCatalog.definitions.map(({ operationId }) => operationId);
 }
 
 describe('catalog derivation against a spec the CLI did not anticipate', () => {
@@ -337,9 +341,16 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
             'derives a root command for a resource that already groups actions',
             (document) => {
                 // An operation id with no action part names the bare resource.
+                document.paths['/companies/health'] = { get: createTestSpecOperation('health', 'Check company health') };
+            },
+            { method: 'GET', path: '/companies/health', operationId: 'health', command: 'companies', reason: 'resource_shape_conflict' },
+        ],
+        [
+            'derives a root command for a resource the CLI groups hand-written actions under',
+            (document) => {
                 document.paths['/topics/health'] = { get: createTestSpecOperation('health', 'Check topic health') };
             },
-            { method: 'GET', path: '/topics/health', operationId: 'health', command: 'topics', reason: 'resource_shape_conflict' },
+            { method: 'GET', path: '/topics/health', operationId: 'health', command: 'topics', reason: 'built_in_command' },
         ],
         [
             'derives a command name the overlay already curated for another operation',
@@ -357,7 +368,7 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
     ];
 
     it.each(exclusionCases)('keeps every other command when a spec %s', (_label, mutate, expectedExclusion) => {
-        const derived = deriveAgentCatalog(createCommittedSpecText(mutate), 'Remote');
+        const derived = deriveTestCatalog(createEditedCatalogSpec(mutate));
 
         expect(derived.exclusions).toEqual([expectedExclusion]);
         const survivingOperationIds = readCommittedOperationIds().filter((operationId) => operationId !== expectedExclusion.operationId);
@@ -365,11 +376,10 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
     });
 
     it('keeps the hand-written archive shortcut name when the archive operation id carries another contract', () => {
-        const derived = deriveAgentCatalog(
-            createCommittedSpecText((document) => {
+        const derived = deriveTestCatalog(
+            createEditedCatalogSpec((document) => {
                 document.paths['/topics/{topicId}/archive'] = { post: createTestSpecOperation('topics.archive', 'Archive a topic') };
             }),
-            'Remote',
         );
 
         // The name is free for the shortcut the CLI registers over `topics update` instead.
@@ -378,11 +388,10 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
     });
 
     it('gives a contested command name to neither operation when no claimant is curated', () => {
-        const derived = deriveAgentCatalog(
-            createCommittedSpecText((document) => {
+        const derived = deriveTestCatalog(
+            createEditedCatalogSpec((document) => {
                 document.paths['/topics/shadow-list'] = { get: createTestSpecOperation('topics.list', 'Shadow topics list') };
             }),
-            'Remote',
         );
 
         // Picking either would let a spec silently reroute an existing command, so both are left out.
@@ -400,19 +409,18 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
     });
 
     it('keeps the curated command when a derived name collides with it', () => {
-        const derived = deriveAgentCatalog(
-            createCommittedSpecText((document) => {
+        const derived = deriveTestCatalog(
+            createEditedCatalogSpec((document) => {
                 document.paths['/companies/create'] = { post: createTestSpecOperation('companies.create', 'Create one company') };
             }),
-            'Remote',
         );
 
         expect(derived.definitions.find(({ command }) => command === 'companies create')?.operationId).toBe('companies.createCompanies');
     });
 
     it('excludes an operation whose parameters no longer satisfy a hand-written input constraint', () => {
-        const derived = deriveAgentCatalog(
-            createCommittedSpecText((document) => {
+        const derived = deriveTestCatalog(
+            createEditedCatalogSpec((document) => {
                 const groupsList = testSpecOperationSchema.parse(document.paths['/groups']?.get);
                 const parameterNameSchema = z.object({ name: z.string() });
                 document.paths['/groups'] = {
@@ -422,7 +430,6 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
                     },
                 };
             }),
-            'Remote',
         );
 
         expect(derived.exclusions).toEqual([
@@ -437,11 +444,11 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
             'declares only operations the CLI cannot read',
             '{"openapi":"3.1.1","info":{"title":"Modem API","version":"1.0.0"},"paths":{"/broken":{"get":{"summary":"No responses"}}}}',
         ],
-    ])('still rejects a document that %s, since it yields no command at all', (_label, artifactText) => {
-        expect(() => deriveAgentCatalog(artifactText, 'Remote')).toThrow(
+    ])('still rejects a document that %s, since it yields no command at all', (_label, text) => {
+        expect(() => deriveTestCatalog({ source: 'local_file', text })).toThrow(
             expect.objectContaining({
                 code: 'CLI_CATALOG_INVALID',
-                message: 'Remote OpenAPI command catalog defines no usable operations',
+                message: 'Local OpenAPI command catalog defines no usable operations',
             }),
         );
     });

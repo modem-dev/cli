@@ -12,8 +12,9 @@ import {
 import { getAgentExactlyOneQueryFields, TOPIC_ARCHIVE_OPERATION_ID, type AgentCommandDefinition } from './openapi-command-catalog.ts';
 
 const agentJsonArraySchema = z.array(agentJsonValueSchema);
-const validatorsByOperation = new Map<string, ValidateFunction>();
-const pathValidatorsByOperation = new Map<string, ValidateFunction>();
+/** Compiled validators, keyed by definition so catalogs derived from different specs never share one. */
+const inputValidatorsByDefinition = new WeakMap<AgentCommandDefinition, ValidateFunction>();
+const pathValidatorsByDefinition = new WeakMap<AgentCommandDefinition, ValidateFunction>();
 const ajv = new Ajv2020({
     allErrors: true,
     strict: false,
@@ -109,7 +110,7 @@ export function assertAgentCommandPathParameter(definition: AgentCommandDefiniti
     const pathParameter = definition.pathParameters[0];
     if (pathParameter === undefined || pathValue === undefined) return;
 
-    const validator = getCommandPathValidator(definition, pathParameter.name, pathParameter.schema);
+    const validator = getCommandPathValidator(definition, pathParameter.schema);
     if (validator(pathValue)) return;
 
     throw new CliExit(`Path parameter does not match the ${definition.command} schema: ${pathParameter.name}`, 3, {
@@ -123,60 +124,38 @@ export function assertAgentCommandPathParameter(definition: AgentCommandDefiniti
 }
 
 /**
- * Compiles every validator a candidate catalog's commands will need, or throws.
+ * Compiles every validator a catalog's commands will need, or throws `CLI_CATALOG_INVALID`.
  *
  * Ajv compiles lazily, so without this an uncompilable schema — an unresolvable `$ref`, a malformed
- * keyword — would surface only when someone ran the affected command, long after the catalog it came
- * from was adopted, as an unexpected failure of an otherwise valid invocation. Compiling the whole
- * catalog up front turns that into a rejection the caller can still act on, which is what lets a bad
- * remote spec degrade to the cached one. Validators install only after every schema compiled, so a
- * rejected catalog never leaves its own validators behind for the catalog that replaces it.
+ * keyword — would surface only when someone ran the affected command. Compiling the whole catalog up
+ * front reports the spec as invalid whichever command was asked for.
  */
 export function precompileAgentCommandValidators(definitions: readonly AgentCommandDefinition[]): void {
-    const inputValidators = new Map<string, ValidateFunction>();
-    const pathValidators = new Map<string, ValidateFunction>();
     for (const definition of definitions) {
-        inputValidators.set(definition.operationId, compileCommandInputValidator(definition));
+        getCommandInputValidator(definition);
         const pathParameter = definition.pathParameters[0];
-        if (pathParameter === undefined) continue;
-        pathValidators.set(
-            createPathValidatorKey(definition.operationId, pathParameter.name),
-            compileCommandPathValidator(definition, pathParameter.schema),
-        );
+        if (pathParameter !== undefined) getCommandPathValidator(definition, pathParameter.schema);
     }
-    validatorsByOperation.clear();
-    pathValidatorsByOperation.clear();
-    for (const [operationId, validator] of inputValidators) validatorsByOperation.set(operationId, validator);
-    for (const [cacheKey, validator] of pathValidators) pathValidatorsByOperation.set(cacheKey, validator);
 }
 
-/** Compiles and caches one validator per stable OpenAPI operation id. */
+/** Compiles and caches the input validator of one definition. */
 function getCommandInputValidator(definition: AgentCommandDefinition): ValidateFunction {
-    const cached = validatorsByOperation.get(definition.operationId);
+    const cached = inputValidatorsByDefinition.get(definition);
     if (cached !== undefined) return cached;
 
     const validator = compileCommandInputValidator(definition);
-    validatorsByOperation.set(definition.operationId, validator);
+    inputValidatorsByDefinition.set(definition, validator);
     return validator;
 }
 
-/** Compiles and caches one positional path validator per stable OpenAPI operation id. */
-function getCommandPathValidator(
-    definition: AgentCommandDefinition,
-    parameterName: string,
-    schema: AgentCommandDefinition['inputSchema'],
-): ValidateFunction {
-    const cacheKey = createPathValidatorKey(definition.operationId, parameterName);
-    const cached = pathValidatorsByOperation.get(cacheKey);
+/** Compiles and caches the validator of the one positional path parameter a definition can have. */
+function getCommandPathValidator(definition: AgentCommandDefinition, schema: AgentCommandDefinition['inputSchema']): ValidateFunction {
+    const cached = pathValidatorsByDefinition.get(definition);
     if (cached !== undefined) return cached;
 
     const validator = compileCommandPathValidator(definition, schema);
-    pathValidatorsByOperation.set(cacheKey, validator);
+    pathValidatorsByDefinition.set(definition, validator);
     return validator;
-}
-
-function createPathValidatorKey(operationId: string, parameterName: string): string {
-    return `${operationId}:${parameterName}`;
 }
 
 /** Builds the input validator for one command, closing generated mutation objects first. */

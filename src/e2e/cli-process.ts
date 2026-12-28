@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -7,7 +7,6 @@ import { cliProtocolValueSchema, type CliProtocolObject } from '../output/cli-ou
 import { startFakeModemHttpServer, type FakeModemHttpServer } from '../testing/fake-modem-http.ts';
 
 const BUILT_CLI_PATH = path.resolve(import.meta.dirname, '../../dist/modem.js');
-const COMMITTED_SPEC_PATH = path.resolve(import.meta.dirname, '../../openapi/openapi.json');
 
 const envelopeSchema = z.object({
     ok: z.boolean(),
@@ -61,7 +60,6 @@ export interface CliWorld {
 /** Creates a world whose CLI processes see nothing of the developer's machine: no HOME, no agent variables, no credentials. */
 export async function createCliWorld(): Promise<CliWorld> {
     const server = await startFakeModemHttpServer();
-    server.fake.openApiDocument = await readFile(COMMITTED_SPEC_PATH, 'utf8');
     // AuthKit sends the person to the deployment's own claim page.
     server.fake.claimPageOrigin = server.origin;
     const root = await mkdtemp(path.join(tmpdir(), 'modem-cli-e2e-'));

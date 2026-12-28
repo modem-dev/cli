@@ -62,6 +62,25 @@ describe('published CLI executable', () => {
         expect(stdout).toBe(`${packageMetadata.version}\n`);
     });
 
+    it('builds its commands from the spec inlined in the executable', () => {
+        const home = mkdtempSync(path.join(tmpdir(), 'modem-process-test-'));
+        try {
+            const stdout = execFileSync(process.execPath, [builtExecutablePath, 'commands', 'list', 'topics'], {
+                cwd: home,
+                encoding: 'utf8',
+                env: { HOME: home },
+            });
+
+            expect(JSON.parse(stdout)).toMatchObject({
+                ok: true,
+                data: { actions: expect.arrayContaining([expect.objectContaining({ command: 'topics list' })]) },
+                meta: { catalog_source: 'bundled_openapi' },
+            });
+        } finally {
+            rmSync(home, { recursive: true, force: true });
+        }
+    });
+
     it('preserves raw HTTP failure bytes through the process bootstrap and exits nonzero', () => {
         const rawBody = Uint8Array.from([0x7b, 0x22, 0x78, 0x22, 0x3a, 0xff, 0x7d, 0x0a]);
         const result = runBuiltRawApiFailure(rawBody, undefined, 'text/plain; charset=windows-1252');
@@ -129,8 +148,7 @@ describe('publishable package', () => {
     it('ships every artifact the packed CLI needs at runtime, and verifies a clean consumer install', () => {
         const manifest = readPackageManifest();
         // An installed copy has no source checkout: the bundled entrypoint and the agent skill have
-        // to be in `files`. The OpenAPI spec deliberately is not shipped — the CLI resolves it
-        // remotely at startup and caches it on disk.
+        // to be in `files`. The OpenAPI spec is inlined into the entrypoint, so its source file is not.
         expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'skills']));
         expect(manifest.files).not.toContain('openapi');
 
@@ -142,7 +160,6 @@ describe('publishable package', () => {
         const verifier = readFileSync(path.join(packageRoot, 'scripts/verify-pack.mjs'), 'utf8');
         expect(verifier).toContain("['pnpm', 'install', '--prod', '--ignore-scripts', '--prefer-offline']");
         expect(verifier).toContain("'node_modules', '.bin', 'modem'");
-        expect(verifier).toContain('MODEM_CATALOG_FILE');
         expect(verifier).toContain("'skills/modem-cli/SKILL.md'");
     });
 });

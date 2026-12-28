@@ -9,11 +9,8 @@ import { supportsDashboardUrl } from './agent-response.ts';
 import {
     findAgentCommandDefinition,
     findTopicArchiveShortcutDefinition,
-    getAgentCatalogExclusions,
-    getAgentCatalogProvenance,
-    getAgentCatalogSchemaVersion,
-    loadAgentCommandDefinitions,
     TOPIC_ARCHIVE_OPERATION_ID,
+    type AgentCatalog,
     type AgentCatalogExclusion,
     type AgentCommandDefinition,
 } from './openapi-command-catalog.ts';
@@ -27,16 +24,16 @@ interface AgentCommandShortcut {
 }
 
 /**
- * Lists the shortcuts registered beside one resource's generated actions under the active catalog.
+ * Lists the shortcuts registered beside one resource's generated actions under one catalog.
  *
  * The topic archive shortcuts follow the same resolution registration uses, so discovery never advertises
  * a shortcut that was not registered or names an operation it does not execute through. With the dedicated
  * archive operation in the catalog, `topics archive` is a generated action rather than a shortcut.
  */
-function listResourceShortcuts(resource: string): readonly AgentCommandShortcut[] {
+function listResourceShortcuts(catalog: AgentCatalog, resource: string): readonly AgentCommandShortcut[] {
     if (resource !== 'topics') return [];
     const shortcuts: AgentCommandShortcut[] = [];
-    const archiveOperationId = findTopicArchiveShortcutDefinition()?.operationId;
+    const archiveOperationId = findTopicArchiveShortcutDefinition(catalog)?.operationId;
     if (archiveOperationId !== undefined) {
         if (archiveOperationId !== TOPIC_ARCHIVE_OPERATION_ID) {
             shortcuts.push({
@@ -60,16 +57,22 @@ function listResourceShortcuts(resource: string): readonly AgentCommandShortcut[
  *
  * `modem commands list` returns a compact resource index; `modem commands list <resource>` returns the
  * compact action-selection facts for one resource. Neither resolves authentication or sends a request.
+ * `readCatalog` is called only when a command runs, so these commands can register before the catalog exists.
  */
-export function registerAgentCommandDiscovery(program: Command, dependencies: CliCommandDependencies): void {
+export function registerAgentCommandDiscovery(
+    program: Command,
+    dependencies: CliCommandDependencies,
+    readCatalog: () => AgentCatalog,
+): void {
     const commands = program.command('commands').description('Discover generated agent-first commands');
     commands.action(() => commands.outputHelp());
     addCommandOutputOptions(
         commands.command('list').description('List generated agent-first commands').argument('[resource]', 'filter by resource'),
     ).action(async (resource: string | undefined, options: CommandOutputOptions) => {
+        const catalog = readCatalog();
         await writeCommandPayload(dependencies.io, {
-            payload: resource === undefined ? listResourceIndex() : listResourceActions(resource),
-            meta: createCommandListMeta(resource),
+            payload: resource === undefined ? listResourceIndex(catalog) : listResourceActions(catalog, resource),
+            meta: createCommandListMeta(catalog, resource),
             format: options.format,
             jq: options.jq,
         });
@@ -83,14 +86,12 @@ export function registerAgentCommandDiscovery(program: Command, dependencies: Cl
  * it. `excluded_operations` names each one and why; it is omitted when the catalog exposes everything.
  * A resource listing reports only the operations that would have been that resource's commands.
  */
-function createCommandListMeta(resource: string | undefined): CliSuccessMeta {
+function createCommandListMeta(catalog: AgentCatalog, resource: string | undefined): CliSuccessMeta {
     const meta: CliSuccessMeta = {
-        schema_version: getAgentCatalogSchemaVersion(),
-        catalog_source: getAgentCatalogProvenance().source,
+        schema_version: catalog.provenance.apiVersion,
+        catalog_source: catalog.provenance.source,
     };
-    const exclusions = getAgentCatalogExclusions().filter(
-        (exclusion) => resource === undefined || exclusion.command?.split(' ')[0] === resource,
-    );
+    const exclusions = catalog.exclusions.filter((exclusion) => resource === undefined || exclusion.command?.split(' ')[0] === resource);
     if (exclusions.length > 0) meta.excluded_operations = exclusions.map(describeCatalogExclusion);
     return meta;
 }
@@ -103,8 +104,12 @@ function describeCatalogExclusion(exclusion: AgentCatalogExclusion): AgentJsonOb
     return { ...named, reason: exclusion.reason };
 }
 
-/** Registers exact JSON Schema discovery for one generated command. */
-export function registerAgentCommandDescription(program: Command, dependencies: CliCommandDependencies): void {
+/** Registers exact JSON Schema discovery for one generated command; `readCatalog` is called only when it runs. */
+export function registerAgentCommandDescription(
+    program: Command,
+    dependencies: CliCommandDependencies,
+    readCatalog: () => AgentCatalog,
+): void {
     addCommandOutputOptions(
         program
             .command('describe')
@@ -112,9 +117,10 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
             .argument('<resource>', 'command resource')
             .argument('[action]', 'resource action; omit only for a single-operation root command'),
     ).action(async (resource: string, action: string | undefined, options: CommandOutputOptions) => {
-        const definition = findAgentCommandDefinition(resource, action);
+        const catalog = readCatalog();
+        const definition = findAgentCommandDefinition(catalog, resource, action);
         if (definition === undefined) {
-            const candidates = filterAgentCommandDefinitions(resource).map(({ command }) => command);
+            const candidates = filterAgentCommandDefinitions(catalog, resource).map(({ command }) => command);
             if (action === undefined) {
                 throw new CliExit(`Action required for command resource: ${resource}`, 3, {
                     code: 'CLI_COMMAND_ACTION_REQUIRED',
@@ -132,8 +138,8 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
             payload: describeCommand(definition),
             meta: {
                 operation_id: definition.operationId,
-                schema_version: getAgentCatalogSchemaVersion(),
-                catalog_source: getAgentCatalogProvenance().source,
+                schema_version: catalog.provenance.apiVersion,
+                catalog_source: catalog.provenance.source,
             },
             format: options.format,
             jq: options.jq,
@@ -142,9 +148,9 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
 }
 
 /** Level 1: names every resource, its short summary, and its generated action names. */
-function listResourceIndex(): AgentJsonObject {
+function listResourceIndex(catalog: AgentCatalog): AgentJsonObject {
     const resources = new Map<string, { summary: string; actions: string[] }>();
-    for (const definition of loadAgentCommandDefinitions()) {
+    for (const definition of catalog.definitions) {
         let entry = resources.get(definition.resource);
         if (entry === undefined) {
             entry = { summary: resourceSummary(definition), actions: [] };
@@ -158,15 +164,15 @@ function listResourceIndex(): AgentJsonObject {
 }
 
 /** Level 2: returns the compact action-selection facts for one resource plus any resource shortcuts. */
-function listResourceActions(resource: string) {
-    const actions = filterAgentCommandDefinitions(resource).map((definition) => ({
+function listResourceActions(catalog: AgentCatalog, resource: string) {
+    const actions = filterAgentCommandDefinitions(catalog, resource).map((definition) => ({
         action: definition.action ?? null,
         command: definition.command,
         summary: definition.helpSummary,
         side_effect: definition.sideEffect,
-        capabilities: getAgentCommandCapabilities(definition),
+        capabilities: getAgentCommandCapabilities(catalog, definition),
     }));
-    const shortcuts = listResourceShortcuts(resource);
+    const shortcuts = listResourceShortcuts(catalog, resource);
     if (shortcuts.length === 0) return { resource, actions };
     return { resource, actions, shortcuts };
 }
@@ -220,14 +226,14 @@ function createJsonlDiscoveryContract() {
 }
 
 /** Lists execution features supported by one generated command without repeating their implementation details. */
-function getAgentCommandCapabilities(definition: AgentCommandDefinition): readonly string[] {
+function getAgentCommandCapabilities(catalog: AgentCatalog, definition: AgentCommandDefinition): readonly string[] {
     return [
         'output_file',
         'jq',
         ...(definition.sideEffect === 'mutation' ? ['dry_run', 'idempotency'] : []),
         ...(definition.paginated ? ['pagination', 'all_pages', 'jsonl'] : []),
         ...(supportsDashboardUrl(definition) ? ['dashboard_url'] : []),
-        ...(findTopicArchiveShortcutDefinition()?.operationId === definition.operationId ? ['archive_shortcuts'] : []),
+        ...(findTopicArchiveShortcutDefinition(catalog)?.operationId === definition.operationId ? ['archive_shortcuts'] : []),
     ];
 }
 
@@ -239,9 +245,8 @@ function parseCatalogJsonValue(definition: AgentCommandDefinition, value: AgentC
 }
 
 /** Filters discovery by an exact root resource and reports valid roots on mistakes. */
-function filterAgentCommandDefinitions(resource: string | undefined): readonly AgentCommandDefinition[] {
-    const definitions = loadAgentCommandDefinitions();
-    if (resource === undefined) return definitions;
+function filterAgentCommandDefinitions(catalog: AgentCatalog, resource: string): readonly AgentCommandDefinition[] {
+    const { definitions } = catalog;
     const matches = definitions.filter((definition) => definition.resource === resource);
     if (matches.length > 0) return matches;
     const resources = [...new Set(definitions.map((definition) => definition.resource))];

@@ -14,6 +14,7 @@ import { addJqOutputOption } from '../output/jq-output.ts';
 import { resolveApiRequestUrl } from '../request/request-url.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import { summarizeOpaqueBody } from '../safety/secret-redaction.ts';
+import { BUNDLED_AGENT_CATALOG_SPEC } from './agent-catalog-spec.ts';
 import {
     agentJsonObjectSchema,
     agentJsonValueSchema,
@@ -37,12 +38,12 @@ import {
     validateBatchMutationResultBinding,
     type BatchMutationSummary,
 } from './agent-response.ts';
-import { assertAgentCommandInput, assertAgentCommandPathParameter } from './command-input-validation.ts';
+import { assertAgentCommandInput, assertAgentCommandPathParameter, precompileAgentCommandValidators } from './command-input-validation.ts';
 import {
+    deriveAgentCatalog,
     findTopicArchiveShortcutDefinition,
-    isAgentCatalogAvailable,
-    loadAgentCommandDefinitions,
     TOPIC_ARCHIVE_OPERATION_ID,
+    type AgentCatalog,
     type AgentCommandDefinition,
 } from './openapi-command-catalog.ts';
 import { registerTopicDashboardCommands, resolveTopicDashboardLocation } from './topic-dashboard-command.ts';
@@ -100,27 +101,24 @@ interface AgentRequestOutcome {
     readonly idempotencyKey?: string;
 }
 
-/** Registers generated agent-first resource commands plus unauthenticated discovery and schema inspection. */
+/**
+ * Registers discovery, schema inspection and the generated resource commands.
+ *
+ * Call this after every hand-written root command is registered: the names already on `program` are the ones
+ * a spec operation cannot claim, so an operation that derives one is excluded instead of registered twice.
+ */
 export function registerAgentCommands(program: Command, dependencies: CliCommandDependencies): void {
-    registerAgentCommandDiscovery(program, dependencies);
-    registerAgentCommandDescription(program, dependencies);
-
-    // Without a resolved catalog there is no generated command to register. Hand-written commands
-    // (auth, skill, api, version, help) stay usable; generated-resource invocations surface the catalog
-    // failure through command routing, and discovery commands raise it when they load definitions.
-    // `topics url` is the exception worth keeping: it derives a dashboard link locally from arguments
-    // alone, so the skill promises it works offline, and dropping it with the catalog would break that
-    // promise exactly when the network the catalog needs is the thing that is missing.
-    // `integrations connect` is kept for the same reason: it is hand-written over the list endpoint, so it
-    // does not need the catalog to know how to call it.
-    if (!isAgentCatalogAvailable()) {
-        registerTopicDashboardCommands(createResourceCommand(program, 'topics'), dependencies);
-        registerIntegrationConnectCommand(createResourceCommand(program, 'integrations'), dependencies);
-        return;
-    }
+    registerAgentCommandDiscovery(program, dependencies, () => catalog);
+    registerAgentCommandDescription(program, dependencies, () => catalog);
+    const spec = dependencies.catalogSpec ?? BUNDLED_AGENT_CATALOG_SPEC;
+    const catalog: AgentCatalog = deriveAgentCatalog(spec, readRegisteredCommandNames(program));
+    // An override is compiled whole so a schema Ajv refuses fails here, not when someone runs that one
+    // command. The bundled spec's schemas are proven to compile by the test suite, and compiling them all
+    // on every invocation would be slow.
+    if (spec.source === 'local_file') precompileAgentCommandValidators(catalog.definitions);
 
     const resourceCommands = new Map<string, Command>();
-    for (const definition of loadAgentCommandDefinitions()) {
+    for (const definition of catalog.definitions) {
         if (definition.action === undefined) {
             registerAgentEndpointCommand(program, definition, dependencies);
             continue;
@@ -137,14 +135,17 @@ export function registerAgentCommands(program: Command, dependencies: CliCommand
 
     registerIntegrationConnectCommand(resourceCommands.get('integrations') ?? createResourceCommand(program, 'integrations'), dependencies);
 
-    const topicsCommand = resourceCommands.get('topics');
-    const topicArchiveShortcutDefinition = findTopicArchiveShortcutDefinition();
-    if (topicsCommand !== undefined) {
-        registerTopicDashboardCommands(topicsCommand, dependencies);
-        if (topicArchiveShortcutDefinition !== undefined) {
-            registerTopicArchiveShortcuts(topicsCommand, topicArchiveShortcutDefinition, dependencies);
-        }
+    const topicsCommand = resourceCommands.get('topics') ?? createResourceCommand(program, 'topics');
+    registerTopicDashboardCommands(topicsCommand, dependencies);
+    const topicArchiveShortcutDefinition = findTopicArchiveShortcutDefinition(catalog);
+    if (topicArchiveShortcutDefinition !== undefined) {
+        registerTopicArchiveShortcuts(topicsCommand, topicArchiveShortcutDefinition, dependencies);
     }
+}
+
+/** Reads every root name and alias `program` already answers to, including the positional `help` Commander adds itself. */
+function readRegisteredCommandNames(program: Command): ReadonlySet<string> {
+    return new Set(['help', ...program.commands.flatMap((command) => [command.name(), ...command.aliases()])]);
 }
 
 /** Creates one noun-first resource group whose bare invocation prints the actions registered beneath it. */
@@ -264,8 +265,8 @@ function createTopicArchiveInput(reason: string | undefined): TopicArchiveInput 
  * Registers the hand-written topic archive shortcuts over the operation that carries archive state.
  *
  * With the dedicated archive operation in the catalog, `topics archive` is already its generated command,
- * so only `topics unarchive` is added here: the same operation with `archived: false`. A catalog from
- * before that operation existed has neither, and both are registered over `topics update` instead.
+ * so only `topics unarchive` is added here: the same operation with `archived: false`. A catalog
+ * without that operation has neither, and both are registered over `topics update` instead.
  */
 function registerTopicArchiveShortcuts(
     topicsCommand: Command,

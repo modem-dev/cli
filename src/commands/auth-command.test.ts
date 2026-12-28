@@ -494,8 +494,7 @@ describe('an API key file left by CLI 0.2.x (no longer used)', () => {
             error: { code: 'CLI_AUTH_REQUIRED', details: { reason: 'legacy_api_key' } },
             next_steps: [{ action: 'authenticate', argv: ['modem', 'auth', 'login'] }],
         });
-        // Only the public command catalog was read; nothing carried a credential.
-        expect(harness.fake.requests.filter((request) => request.authorization !== null)).toEqual([]);
+        expect(harness.fake.requests).toEqual([]);
     });
 
     it('is replaced by auth login, which stores a person sign-in and nothing of the key', async () => {

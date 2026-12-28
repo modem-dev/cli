@@ -1,11 +1,9 @@
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import { CliExit, createAppliedLocalStateOutputFailure, routeJsonlStreamFailure } from '../core/cli-errors.ts';
 import { createTestCliIo, type TestCliIo } from '../core/test-cli-io.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { createCliFailureEnvelope, createCliSuccessEnvelope } from './cli-output.ts';
-import { reserveRawCommandOutput, resolveModemCacheDirectory, writeCliFailureWithFallback, writeCommandPayload } from './command-output.ts';
+import { reserveRawCommandOutput, writeCliFailureWithFallback, writeCommandPayload } from './command-output.ts';
 
 const HOSTILE_PATH_CONTROL = '\u009b';
 /** Payload text far above any size a caller could mistake for a truncation limit. */
@@ -144,17 +142,6 @@ it('writes large jq output whole to stdout and creates no file', async () => {
 
     expect(io.stdout.join('')).toBe(transformed);
     expect(io.files.size).toBe(0);
-});
-
-it('ignores relative cache roots and always resolves an absolute non-workspace fallback', () => {
-    const homeIo = createTestCliIo({ env: { XDG_CACHE_HOME: '.cache', HOME: '/home/test' } });
-    expect(resolveModemCacheDirectory(homeIo)).toBe('/home/test/.cache/modem');
-
-    const temporaryIo = createTestCliIo({ env: { XDG_CACHE_HOME: '.cache', HOME: 'relative-home' } });
-    const cacheDirectory = resolveModemCacheDirectory(temporaryIo);
-    expect(path.isAbsolute(cacheDirectory)).toBe(true);
-    expect(cacheDirectory.startsWith(temporaryIo.cwd())).toBe(false);
-    expect(cacheDirectory.startsWith(tmpdir())).toBe(true);
 });
 
 it('writes exact jq stdout to an explicit output file without projecting its receipt', async () => {

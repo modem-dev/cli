@@ -253,7 +253,7 @@ modem topics unarchive <topic-id>
 `topics archive` and `topics unarchive` call the dedicated archive operation, `POST /topics/{topicId}/archive`, and
 return its archive receipt (`topicId`, `archived`, `archivedAt`, `archivedByUserId`, `archivedReason`) rather than
 the full topic. `--reason` is shorthand for the operation's `archivedReason` input; a bare `topics archive <topic-id>`
-sends `{"archived":true}`. Against a pinned or cached spec that predates that operation, both run through
+sends `{"archived":true}`. Against a `MODEM_CATALOG_FILE` spec without that operation, both run through
 `topics update` and return the full topic.
 
 `--input` is a schema-known JSON object that carries the exact OpenAPI request shape, including plural wrappers such as `companies`, `people`, and `identifications`. The CLI never wraps or unwraps a singular form, so batch endpoints take the array wrapper verbatim; run `modem describe <resource> <action>` when a shape is unfamiliar. This is distinct from the raw `modem api -d, --data` body below, which is byte-oriented and sent without schema validation or wrapping.
@@ -321,64 +321,42 @@ The package uses concrete registry versions, so either pnpm or npm can publish i
 
 ## The OpenAPI command catalog
 
-Generated commands, their input schemas, and discovery output all come from one OpenAPI artifact resolved at startup.
-The CLI is remote-first: it fetches the live public spec from `https://api.modem.dev/v1/openapi.json` (unauthenticated)
-and derives the catalog from it, so newly shipped resources and parameters are usable without a CLI release.
+Generated commands, their input schemas, and discovery output all come from one OpenAPI document,
+[`openapi/openapi.json`](openapi/openapi.json), which the build inlines into the executable. The commands a CLI
+version has are therefore fixed when it is released: nothing is fetched or cached to build them, `--help`,
+`modem commands list` and `modem describe` work offline, and an API deploy cannot change an installed CLI. New API
+resources and parameters arrive with a CLI upgrade; until then, `modem api` reaches any endpoint. `MODEM_API_URL`
+changes where requests go, not which commands exist.
 
-Resolution is cached on disk under the Modem cache root (`~/.cache/modem/catalog/openapi.json` plus
-`openapi.meta.json`). A cache entry younger than five minutes serves without touching the network, a stale entry is
-revalidated with an `If-None-Match` conditional request, and a fetch failure is remembered for 60 seconds so repeated
-runs stay fast while offline. A remote spec is adopted only after it passes the same parsing and document checks
-every source shares; a newly fetched spec must also have every input and path schema compile before it is adopted,
-so an uncompilable schema is a rejected spec rather than a failure of whichever command is run first. Its body is read under a hard 8 MiB budget enforced as the response streams, and
-control and format characters are stripped from spec prose before it is printed as command help. Any failure — offline, timeout, non-200, an oversized body, or an invalid spec —
-degrades to the cached copy, so freshness degrades before commands break.
+An operation the CLI cannot expose is left out, and every other command works as usual. That happens when its
+derived name belongs to a built-in command (`auth`, `status`, `topics url`, ...), collides with another operation, or
+cannot be registered as a command name, or when it binds more than one path parameter. `modem commands list` reports
+what was left out under `meta.excluded_operations`, with a `reason` for each; the key is absent when the catalog
+exposes everything. The test suite fails when the committed spec leaves anything out, so a release never does.
 
-Across failures a cached spec keeps serving only inside the endpoint's `stale-while-revalidate` window (24 hours);
-past that no catalog is adopted, so a long outage cannot pin the CLI to an indefinitely old catalog. The package
-ships no spec of its own: on a cold start with no network and no cache, generated commands and discovery fail with
-one stable, retryable `CLI_CATALOG_UNAVAILABLE` error while `auth`, `skill`, `api`, `topics url` (which derives its link from its arguments alone), and
-`--version` keep working. The
-cache itself is treated as security-relevant, because every command is derived from it: the catalog directory is
-created mode 0700 and its files mode 0600, writes stage through an unpredictable temporary name and an atomic rename,
-symlinked cache paths are refused, every directory from the cache home down to the catalog directory must be owned by
-this user and not writable by anyone else, and the cache is used only under an explicit per-user cache home
-(`XDG_CACHE_HOME` or `HOME`) rather than a predictable shared temporary directory. Cache metadata records the
-artifact's SHA-256, so a torn or interleaved write can never pair one response's bytes with another's entity tag.
-
-A single operation the CLI cannot expose never rejects the spec. An operation whose derived name belongs to a
-built-in command (`auth`, `api`, `topics url`, ...), collides with another operation, cannot be registered as a
-command name, or binds more than one path parameter is left out of the catalog, and every other command is adopted
-as usual. Names the CLI assigns by hand always win, so a new API endpoint cannot take over or break an existing
-command. `modem commands list` reports what was left out under `meta.excluded_operations`, with a `reason` for each;
-the key is absent when the catalog exposes everything. Excluded operations stay reachable through `modem api`. A
-spec is rejected as a whole only when it is not a usable OpenAPI document or yields no command at all.
-
-Discovery output reports which artifact a run used: `modem commands list` and `modem describe <resource> <action>`
-carry `catalog_source` in envelope metadata, either `remote_openapi` or `local_file`.
+`MODEM_CATALOG_FILE=<path>` builds the commands from another spec file instead, for developing against a spec that is
+not released yet. `modem commands list` and `modem describe <resource> <action>` report which one a run used as
+`catalog_source` in envelope metadata, either `bundled_openapi` or `local_file`:
 
 ```bash
-modem commands list --jq '.meta'                            # { "schema_version": ..., "catalog_source": "remote_openapi" }
-MODEM_CATALOG_FILE=./openapi/openapi.json modem commands list  # pins a local spec file, skips the network and cache
+modem commands list --jq '.meta'                      # { "schema_version": ..., "catalog_source": "bundled_openapi" }
+MODEM_CATALOG_FILE=./new-openapi.json modem commands list
 ```
 
-`MODEM_CATALOG_FILE=<path>` is the pin for air-gapped runs, deterministic tests, and spec development; the test suite
-and `pnpm run verify:pack` set it so spawned binaries never depend on the live API. Unlike the network path, a pin
-that cannot be read or does not validate fails loudly — it is caller configuration, not a freshness degradation. An
-unreadable path exits `3` with `CLI_CATALOG_FILE_INVALID` rather than the retryable, network-class
-`CLI_CATALOG_UNAVAILABLE`, since no amount of retrying makes a wrong path appear; a file whose contents do not
-validate exits `1` with `CLI_CATALOG_INVALID`.
+A file that cannot be read fails with `CLI_CATALOG_FILE_INVALID` (exit `3`), and one that is not a usable OpenAPI
+document, yields no command, or carries a schema that does not compile fails with `CLI_CATALOG_INVALID` (exit `1`).
+Either fails every command until the variable is fixed or unset; the CLI never falls back to the bundled spec.
 
-### Updating the committed development spec
-
-The committed `openapi/openapi.json` file is not shipped in the package; it exists for the test suite, pack
-verification, and offline development pins. Keep it current so tests exercise the real contract. To refresh it,
-obtain a reviewed public OpenAPI export from the API maintainers, preserve its generated formatting, and inspect
-every description for private implementation or rollout details before committing it. The export should match what
-`https://api.modem.dev/v1/openapi.json` serves, so the suite fails here first when the live spec gains something
-this CLI cannot derive:
+### Refreshing the committed spec
 
 ```bash
-# Replace openapi/openapi.json with the reviewed public export, then validate it:
+pnpm openapi:refresh            # downloads https://api.modem.dev/v1/openapi.json
+pnpm openapi:refresh <file>     # reads a spec already on disk instead
 pnpm test
 ```
+
+The script builds the command tree from the new spec before writing it, so a spec the CLI cannot use leaves the
+committed one untouched, and writes it with sorted keys and the repository's formatting, so the diff shows only what
+the API changed. It names any operation that would have no command and exits `1`. Before committing, read the diff and
+check every description for private implementation or rollout details. Users get the change with the next release; see
+[RELEASE.md](RELEASE.md).

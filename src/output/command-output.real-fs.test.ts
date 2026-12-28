@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile }
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createProcessCliIo } from './cli-output.ts';
-import { assertCommandOutputWritable, reserveRawCommandOutput, resolveModemCacheDirectory, writeCommandPayload } from './command-output.ts';
+import { assertCommandOutputWritable, reserveRawCommandOutput, writeCommandPayload } from './command-output.ts';
 
 interface ShortWriteFileHandlePrototype {
     write(
@@ -51,13 +51,6 @@ describe('real filesystem command output containment', () => {
         const io = createProcessCliIo(() => undefined);
         try {
             await expect(assertCommandOutputWritable(io, path.join(root, 'result.json'))).resolves.toBeUndefined();
-
-            vi.stubEnv('TMPDIR', '.');
-            vi.stubEnv('XDG_CACHE_HOME', '.cache');
-            vi.stubEnv('HOME', 'relative-home');
-            const fallbackDirectory = resolveModemCacheDirectory(io);
-            expect(fallbackDirectory.startsWith('/tmp/')).toBe(true);
-            expect(fallbackDirectory.startsWith(process.cwd())).toBe(false);
         } finally {
             await rm(root, { recursive: true, force: true });
         }

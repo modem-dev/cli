@@ -7,13 +7,14 @@ import { writeCliFailure } from '../output/cli-output.ts';
 import { writeCliFailureWithFallback } from '../output/command-output.ts';
 import { createModemCliCommand } from '../program.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
+import type { AgentCatalogSpec } from './agent-catalog-spec.ts';
 import {
     agentJsonObjectSchema as testAgentJsonObjectSchema,
     agentJsonValueSchema as testAgentJsonValueSchema,
 } from './agent-command-invocation.ts';
 import { addAllPagesResponseBytes } from './agent-commands.ts';
 import { collectAgentOperationSemanticIssues } from './command-input-validation.ts';
-import { adoptCommittedSpecForTest, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
+import { createEditedCatalogSpec, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
 
 interface CapturedRequest {
     readonly url: string;
@@ -58,7 +59,7 @@ const removeTopicArchiveOperation: TestSpecMutation = (document) => {
     delete document.paths['/topics/{topicId}/archive'];
 };
 
-/** Restores the retired semantic-search inputs to the topic list, as an older cached or pinned spec still declares them. */
+/** Restores the retired semantic-search inputs to the topic list, as an older spec still declares them. */
 const declareTopicSemanticSearch: TestSpecMutation = (document) => {
     const topicsList = testSpecOperationSchema.parse(document.paths['/topics']?.get);
     const sortBySchema = z.looseObject({ name: z.literal('sortBy'), schema: z.looseObject({ enum: z.array(z.string()) }) });
@@ -84,9 +85,9 @@ function getCachePaths(io: TestCliIo): string[] {
     return [...io.files.keys()].filter((filePath) => filePath.includes('/.cache/'));
 }
 
-/** Creates the public command tree over injected IO and fetch. */
-function createAgentTestCommand(io: TestCliIo, fetchImplementation: CliFetch) {
-    return createModemCliCommand({ io, fetchImplementation });
+/** Creates the public command tree over injected IO and fetch, from the bundled spec unless given another. */
+function createAgentTestCommand(io: TestCliIo, fetchImplementation: CliFetch, catalogSpec?: AgentCatalogSpec) {
+    return createModemCliCommand({ io, fetchImplementation, catalogSpec });
 }
 
 describe('Modem agent-first commands', () => {
@@ -273,9 +274,8 @@ describe('Modem agent-first commands', () => {
     });
 
     it('advertises both archive shortcuts over topics update for a catalog that predates the archive operation', async () => {
-        adoptCommittedSpecForTest(removeTopicArchiveOperation);
         const io = createTestCliIo();
-        const command = createAgentTestCommand(io, async () => new Response());
+        const command = createAgentTestCommand(io, async () => new Response(), createEditedCatalogSpec(removeTopicArchiveOperation));
 
         await command.parseAsync(['node', 'modem', 'commands', 'list', 'topics']);
 
@@ -296,7 +296,7 @@ describe('Modem agent-first commands', () => {
     });
 
     it('reports spec operations it could not expose in discovery metadata, scoped to the listed resource', async () => {
-        adoptCommittedSpecForTest((document) => {
+        const catalogSpec = createEditedCatalogSpec((document) => {
             document.paths['/topics/{topicId}/unarchive'] = { post: createTestSpecOperation('topics.unarchive', 'Restore a topic') };
         });
         const excludedOperation = {
@@ -308,7 +308,8 @@ describe('Modem agent-first commands', () => {
         };
         const listMeta = async (arguments_: readonly string[]) => {
             const io = createTestCliIo();
-            await createAgentTestCommand(io, async () => new Response()).parseAsync(['node', 'modem', 'commands', 'list', ...arguments_]);
+            const command = createAgentTestCommand(io, async () => new Response(), catalogSpec);
+            await command.parseAsync(['node', 'modem', 'commands', 'list', ...arguments_]);
             return parseTestSuccess(io.stdout.join(''), z.unknown()).meta;
         };
 
@@ -1038,15 +1039,16 @@ describe('Modem agent-first commands', () => {
     });
 
     it('falls back to topics update for both archive shortcuts when the catalog predates the archive operation', async () => {
-        adoptCommittedSpecForTest(removeTopicArchiveOperation);
+        const catalogSpec = createEditedCatalogSpec(removeTopicArchiveOperation);
         const topicId = '11111111-1111-4111-8111-111111111111';
         const sendTopicCommand = async (arguments_: readonly string[]) => {
             const io = createAuthenticatedTestCliIo();
             let capturedRequest: CapturedRequest | undefined;
-            const command = createAgentTestCommand(io, async (input, init) => {
+            const sendRequest: CliFetch = async (input, init) => {
                 capturedRequest = { url: String(input), init };
                 return Response.json({ id: topicId, archivedAt: null });
-            });
+            };
+            const command = createAgentTestCommand(io, sendRequest, catalogSpec);
             await command.parseAsync(['node', 'modem', 'topics', ...arguments_, '--format', 'json']);
             return { method: capturedRequest?.init?.method, url: capturedRequest?.url, body: capturedRequest?.init?.body };
         };
@@ -1085,13 +1087,13 @@ describe('Modem agent-first commands', () => {
     });
 
     it('rejects semantic search inputs with an unavailable-capability error before fetch', async () => {
-        adoptCommittedSpecForTest(declareTopicSemanticSearch);
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
-        const command = createAgentTestCommand(io, async () => {
+        const countFetch: CliFetch = async () => {
             fetchCalls += 1;
             return new Response();
-        });
+        };
+        const command = createAgentTestCommand(io, countFetch, createEditedCatalogSpec(declareTopicSemanticSearch));
 
         for (const input of ['{"embeddingSearch":"billing"}', '{"minSimilarity":0.9}', '{"sortBy":"similarity"}']) {
             await expect(command.parseAsync(['node', 'modem', 'topics', 'list', '--input', input])).rejects.toMatchObject({
@@ -1105,10 +1107,9 @@ describe('Modem agent-first commands', () => {
     });
 
     it('rejects semantic search before authentication, not after it', async () => {
-        adoptCommittedSpecForTest(declareTopicSemanticSearch);
         // No credential is stored, so reaching authentication first would surface CLI_AUTH_REQUIRED instead.
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
-        const command = createAgentTestCommand(io, async () => new Response());
+        const command = createAgentTestCommand(io, async () => new Response(), createEditedCatalogSpec(declareTopicSemanticSearch));
 
         await expect(
             command.parseAsync(['node', 'modem', 'topics', 'list', '--input', '{"embeddingSearch":"billing"}']),
@@ -1157,7 +1158,7 @@ describe('Modem agent-first commands', () => {
 
     it('reports one field issue per distinct validation problem', async () => {
         // An older spec declared each topic id as two identical uuid branches, so one bad id fails both.
-        adoptCommittedSpecForTest((document) => {
+        const catalogSpec = createEditedCatalogSpec((document) => {
             const uuidBranches = {
                 anyOf: [
                     { format: 'uuid', type: 'string' },
@@ -1183,7 +1184,7 @@ describe('Modem agent-first commands', () => {
             };
         });
         const io = createAuthenticatedTestCliIo();
-        const command = createAgentTestCommand(io, async () => new Response());
+        const command = createAgentTestCommand(io, async () => new Response(), catalogSpec);
 
         let error: unknown;
         try {

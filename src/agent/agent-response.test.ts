@@ -1,6 +1,7 @@
+import { BUNDLED_AGENT_CATALOG_SPEC } from './agent-catalog-spec.ts';
 import { assertAgentResponseJsonWithinBudget, agentJsonObjectSchema, type AgentJsonValue } from './agent-command-invocation.ts';
 import { validateBatchMutationResultBinding } from './agent-response.ts';
-import { findAgentCommandDefinition } from './openapi-command-catalog.ts';
+import { deriveAgentCatalog, findAgentCommandDefinition } from './openapi-command-catalog.ts';
 
 describe('generated agent response shaping', () => {
     it('enforces the decoded response node budget without recursive traversal', () => {
@@ -38,7 +39,8 @@ describe('generated agent response shaping', () => {
             results: [{ displayName: 'Duplicate Person' }, { displayName: 'Duplicate Person' }],
         },
     ])('keeps duplicate $resource create identifiers indeterminate after a response', ({ resource, input, results }) => {
-        const definition = findAgentCommandDefinition(resource, 'create');
+        const catalog = deriveAgentCatalog(BUNDLED_AGENT_CATALOG_SPEC, new Set());
+        const definition = findAgentCommandDefinition(catalog, resource, 'create');
         if (definition === undefined) throw new Error(`Missing ${resource} create command definition`);
 
         expect(

@@ -56,7 +56,7 @@ Modem is a CRM for software teams: it gathers customer conversations from chat, 
 
 ## Resource commands (public API)
 
-Command paths are noun-first: `modem <resource> <action>`. They are generated from the live public OpenAPI spec.
+Command paths are noun-first: `modem <resource> <action>`. They are generated from the public OpenAPI spec bundled with the CLI version.
 
 1. Discover in stages, only as deep as the task needs. `modem commands list` returns the resource index. `modem commands list <resource>` returns each action's summary, side-effect class, capabilities, and any `shortcuts`. Do not guess endpoint paths when a resource command exists.
 2. Run `modem describe <resource> <action>` before constructing unfamiliar input. It returns the full contract for one operation, including `input_schema` and `output_schema`. Bound its output with `--jq`, for example `--jq '.data.input_schema'`. Shortcuts such as `topics unarchive` and `topics url` are not describable.
@@ -64,9 +64,9 @@ Command paths are noun-first: `modem <resource> <action>`. They are generated fr
 4. Before a mutation, run the same command with `--dry-run --format json`. A dry run validates offline and reports validation facts only: no resolved input, IDs, headers, body, or idempotency key. When it validates, run the reviewed mutation as a separate invocation.
 5. For a batch mutation, judge success only by the `batch_summary` proof (see the reference).
 
-## Catalog availability
+## Catalog
 
-`CLI_CATALOG_UNAVAILABLE` (retryable) means the CLI could not fetch the spec and had no usable cached copy. Retry with network access; `init`, `status`, `auth`, `org`, `profile`, `ask`, `mcp`, `skill`, `api`, `topics url`, and `--version` still work without a catalog. `MODEM_CATALOG_FILE=<path>` pins a local spec file for air-gapped or deterministic runs. Discovery `meta.catalog_source` reports `remote_openapi` or `local_file`.
+The commands are fixed per CLI version and need no network to list, describe, or validate. If an API endpoint has no command, upgrade the CLI or call it through `modem api METHOD path`. `MODEM_CATALOG_FILE=<path>` builds the commands from a local spec file instead; if a command fails with `CLI_CATALOG_FILE_INVALID` or `CLI_CATALOG_INVALID`, that file is missing or unusable, so fix or unset the variable. Discovery `meta.catalog_source` reports `bundled_openapi` or `local_file`.
 
 An API operation the CLI cannot expose as a command is left out of the catalog instead of failing it. When `modem commands list` carries `meta.excluded_operations`, each entry names an operation that exists but has no generated command, with the `reason`; call it through `modem api METHOD path`.
 

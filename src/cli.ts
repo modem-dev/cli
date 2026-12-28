@@ -1,5 +1,5 @@
 import { CommanderError } from 'commander';
-import { primeAgentCommandCatalog } from './agent/remote-catalog.ts';
+import { readAgentCatalogOverride } from './agent/agent-catalog-spec.ts';
 import { setActiveProfile } from './auth/profile-context.ts';
 import { extractProfileFlag, resolveActiveProfile } from './auth/profile-store.ts';
 import { createCanonicalHelpArgv, createUnknownCommandError, resolveCliCommandRoute } from './command-routing.ts';
@@ -8,7 +8,7 @@ import { CliExit } from './core/cli-errors.ts';
 import { resetCliWarnings } from './core/cli-warnings.ts';
 import { detectCliOutputFormatArgv } from './output/cli-output.ts';
 import { writeCliFailureWithFallback } from './output/command-output.ts';
-import { CATALOG_INDEPENDENT_COMMANDS, createModemCliCommand } from './program.ts';
+import { createModemCliCommand } from './program.ts';
 import { flushOnboardingTelemetry } from './telemetry/onboarding-telemetry.ts';
 
 /** What one CLI invocation needs from the process: IO, HTTP and (optionally) time. */
@@ -47,13 +47,8 @@ async function runCommandLine(rawArgumentVector: readonly string[], dependencies
     setActiveProfile(io, await resolveActiveProfile(io, profileFlag, firstCommand === 'profile'));
     let usageHelpArgv = ['modem', '--help'];
     try {
-        // Generated commands register from the active catalog, so the spec resolves first, but only
-        // for invocations that could reach one: setup, sign-in and MCP must work without it.
-        const catalogIndependent = firstCommand !== undefined && CATALOG_INDEPENDENT_COMMANDS.has(firstCommand);
-        if (!catalogIndependent) {
-            await primeAgentCommandCatalog({ io, fetchImplementation: dependencies.fetchImplementation });
-        }
-        const program = createModemCliCommand({ ...dependencies, usageErrorFormat: requestedFormat });
+        const catalogSpec = await readAgentCatalogOverride(io);
+        const program = createModemCliCommand({ ...dependencies, usageErrorFormat: requestedFormat, catalogSpec });
         const canonicalHelpArgv = createCanonicalHelpArgv(program, [...argumentVector]);
         if (canonicalHelpArgv !== undefined) {
             throw new CliExit('Positional help is not supported; append --help to the command path', 3, {
@@ -63,7 +58,7 @@ async function runCommandLine(rawArgumentVector: readonly string[], dependencies
         }
         const commandRoute = resolveCliCommandRoute(program, [...argumentVector]);
         usageHelpArgv = ['modem', ...commandRoute.commandPath, '--help'];
-        if (commandRoute.unknownCommand !== undefined) throw createUnknownCommandError(commandRoute, catalogIndependent);
+        if (commandRoute.unknownCommand !== undefined) throw createUnknownCommandError(commandRoute);
         await program.parseAsync([...argumentVector], { from: 'user' });
         return 0;
     } catch (error) {

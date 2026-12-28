@@ -37,8 +37,14 @@ The CLI was rebuilt around signing in as a person, with WorkOS Agent Registratio
   stored: the command waits for one to be picked. API keys are unaffected.
 - **`modem whoami` is no longer the only status check.** It still works. `modem auth status` reports the
   person, organization and role, and `modem status` reports the whole setup.
-- **The catalog follows `MODEM_API_URL`.** Generated commands come from the spec of the API you are
-  pointed at, not always production.
+- **Commands are built from the OpenAPI spec bundled with the CLI.** The CLI no longer downloads
+  `openapi.json` when it runs, so an API deploy cannot change or break an installed version, and
+  `--help`, `modem commands list` and `modem describe` work offline. New API resources and parameters
+  now need a CLI upgrade; `modem api` reaches them before that. `meta.catalog_source` is
+  `bundled_openapi` instead of `remote_openapi`. The error codes `CLI_CATALOG_UNAVAILABLE` and
+  `CLI_OUTPUT_CACHE_INVALID` are gone: remove any retry on the first. The cache under `~/.cache/modem/catalog` (or `$XDG_CACHE_HOME/modem/catalog`)
+  is no longer read or written and can be deleted. `MODEM_CATALOG_FILE` still replaces the spec with a
+  local file, and a file that is missing or invalid now fails every command, setup commands included.
 - **`modem skill install` copies the skill; `--link` is optional.** A link into the package broke as
   soon as the package moved, which an `npx` cache does. The copy carries a `.modem-skill.json` marker
   with the CLI version and a hash of its files. Running `install` again replaces only this CLI's own
@@ -89,7 +95,9 @@ The CLI was rebuilt around signing in as a person, with WorkOS Agent Registratio
 
 ### Changed
 
-- `init`, `status`, `auth`, `org`, `profile`, `ask`, `mcp`, `skill` and `api` no longer fetch the OpenAPI catalog.
+- An API operation can never take the name of a hand-written command: one that would is left out and
+  reported under `meta.excluded_operations` with the reason `built_in_command`.
+- `pnpm openapi:refresh` updates the committed spec that commands are built from.
 - A credential is only ever attached to requests for the configured dashboard, API and MCP origins.
   The WorkOS API root the dashboard names must be `https` (or `http` on localhost).
 - `modem mcp install` and `modem mcp uninstall` require `--scope project|user`, as `modem skill install`
