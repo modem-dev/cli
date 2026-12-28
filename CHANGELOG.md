@@ -2,7 +2,7 @@
 
 Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the minor version.
 
-## Unreleased
+## 0.3.2 - 2026-12-28
 
 - The README links to the source repository for the changelog, the agent guide, the command contract, issues and
   the security policy.
