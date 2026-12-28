@@ -2,6 +2,11 @@
 
 Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the minor version.
 
+## Unreleased
+
+- The README links to the source repository for the changelog, the agent guide, the command contract, issues and
+  the security policy.
+
 ## 0.3.1 - 2026-12-28
 
 - Node.js 22.13 and newer is supported; 0.3.0 needed Node.js 24.

@@ -11,7 +11,7 @@
     ],
     "homepage": "https://modem.ai/docs",
     "bugs": {
-        "email": "support@modem.ai"
+        "url": "https://github.com/modem-dev/cli/issues"
     },
     "license": "MIT",
     "repository": {

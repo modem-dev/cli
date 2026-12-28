@@ -23,7 +23,7 @@ modem --version
 Install it globally rather than running it through `npx`: the commands the CLI prints for you to run next all
 start with `modem`.
 
-Upgrading from 0.2.0? The [changelog](https://unpkg.com/@modem-dev/cli/CHANGELOG.md) lists the breaking changes and how to migrate.
+Upgrading from 0.2.0? The [changelog](https://github.com/modem-dev/cli/blob/main/CHANGELOG.md) lists the breaking changes and how to migrate.
 
 ## Set up
 
@@ -33,7 +33,7 @@ modem status    # where setup stands and what to do next
 ```
 
 On a terminal, `modem init` asks you what it needs and is safe to run again. Anywhere else it changes no setup
-and prints a [guide for a coding agent](https://unpkg.com/@modem-dev/cli/skills/modem-cli/references/agent-setup.md): tell your agent "run
+and prints a [guide for a coding agent](https://github.com/modem-dev/cli/blob/main/skills/modem-cli/references/agent-setup.md): tell your agent "run
 `modem init` and follow it".
 
 ## Commands
@@ -185,7 +185,7 @@ When a write fails without a clear answer, the failure shows an idempotency key.
 `--idempotency-key <key>`, and the change is not applied twice.
 
 Error codes, retries, batch results and limits are in the
-[command contract](https://unpkg.com/@modem-dev/cli/skills/modem-cli/references/command-contract.md), which also ships in the package:
+[command contract](https://github.com/modem-dev/cli/blob/main/skills/modem-cli/references/command-contract.md), which also ships in the package:
 `modem skill path` prints where.
 
 ## Profiles
@@ -256,9 +256,15 @@ The stored sign-in is `~/.modem/credentials.json`. `modem auth logout` removes i
 
 ## Help
 
-Questions, bug reports and feedback: [support@modem.ai](mailto:support@modem.ai). Include `modem --version` and
-the failure's JSON (`--json`). The source repository is not public yet.
+- Bugs and feature requests: [GitHub issues](https://github.com/modem-dev/cli/issues). Include `modem --version`
+  and the failure's JSON (`--json`).
+- Questions about Modem or your account: [support@modem.ai](mailto:support@modem.ai).
+- Security problems: do not open an issue; see [SECURITY.md](https://github.com/modem-dev/cli/blob/main/SECURITY.md).
+
+## Contributing
+
+[CONTRIBUTING.md](https://github.com/modem-dev/cli/blob/main/CONTRIBUTING.md) has the setup and the checks a change must pass.
 
 ## License
 
-MIT. The text is in `LICENSE` in the package.
+[MIT](https://github.com/modem-dev/cli/blob/main/LICENSE)
