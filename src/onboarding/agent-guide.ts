@@ -79,11 +79,12 @@ connected, \`connectUrl\`. Ask the person which source of customer conversations
 Give them \`data.connect_url\`. Only an organization admin can connect; if \`data.warning\` says the
 person is not one, the link has to go to an admin. Then wait for Modem to report the connection:
 
-    modem integrations connect <slug> --no-open --timeout 300 --json
+    modem integrations connect <slug> --no-open --timeout 60 --json
 
 Exit 0 with \`data.status: "connected"\` means done. Exit 6 (\`CLI_INTEGRATION_CONNECT_PENDING\`) means
-not yet: run it again, or report it as pending and move on. A \`locked\` integration needs a plan
-upgrade and cannot be connected from here.
+not yet: to keep waiting, run \`next_steps[0].argv\` with \`--json\`, which keeps your \`--timeout\`, so
+keep that under your shell's per-command time limit; or report it as pending and move on. A
+\`locked\` integration needs a plan upgrade and cannot be connected from here.
 
 ## 5. Install the Modem skill and MCP server for yourself (optional, reversible)
 
