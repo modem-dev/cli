@@ -2,7 +2,7 @@ import type { Command } from 'commander';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliSuccessMeta } from '../output/cli-output.ts';
-import { writeBoundedCommandPayload } from '../output/command-output.ts';
+import { writeCommandPayload } from '../output/command-output.ts';
 import { addCommandOutputOptions, type CommandOutputOptions } from '../output/output-options.ts';
 import { agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
 import { supportsDashboardUrl } from './agent-response.ts';
@@ -67,7 +67,7 @@ export function registerAgentCommandDiscovery(program: Command, dependencies: Cl
     addCommandOutputOptions(
         commands.command('list').description('List generated agent-first commands').argument('[resource]', 'filter by resource'),
     ).action(async (resource: string | undefined, options: CommandOutputOptions) => {
-        await writeBoundedCommandPayload(dependencies.io, {
+        await writeCommandPayload(dependencies.io, {
             payload: resource === undefined ? listResourceIndex() : listResourceActions(resource),
             meta: createCommandListMeta(resource),
             format: options.format,
@@ -128,7 +128,7 @@ export function registerAgentCommandDescription(program: Command, dependencies: 
                 nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', resource] },
             });
         }
-        await writeBoundedCommandPayload(dependencies.io, {
+        await writeCommandPayload(dependencies.io, {
             payload: describeCommand(definition),
             meta: {
                 operation_id: definition.operationId,

@@ -80,7 +80,6 @@ export function createAppliedMutationOutputFailure<Cause>(
         retryAfter: response.headers.get('retry-after') ?? undefined,
         idempotencyKey: canRepeat ? idempotencyKey : undefined,
         safeDetails: mergeSafeDetails(cause.safeDetails, outcomeFields),
-        outputExternalizationOutcome: cause.outputExternalizationOutcome,
         cause,
     });
 }

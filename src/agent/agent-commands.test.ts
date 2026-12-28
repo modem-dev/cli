@@ -4,7 +4,7 @@ import { CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, TEST_CLI_HOME, type TestCliIo } from '../core/test-cli-io.ts';
 import { MAX_HTTP_RESPONSE_BODY_BYTES, type CliFetch } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
-import { writeBoundedCliFailure } from '../output/command-output.ts';
+import { writeCliFailureWithFallback } from '../output/command-output.ts';
 import { createModemCliCommand } from '../program.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import {
@@ -661,7 +661,7 @@ describe('Modem agent-first commands', () => {
         ).rejects.toThrow("unknown option '--plan'");
     });
 
-    it('writes the dry-run receipt to --output-file and returns an artifact receipt', async () => {
+    it('writes the dry-run receipt to --output-file and returns a file receipt', async () => {
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
         const command = createAgentTestCommand(io, async () => {
@@ -686,50 +686,13 @@ describe('Modem agent-first commands', () => {
 
         expect(fetchCalls).toBe(0);
         // The dry-run receipt follows normal output rules: written to the file, with a receipt on stdout.
-        const receipt = parseTestSuccess(
-            io.stdout.join(''),
-            z.object({ artifact: z.object({ path: z.string(), automatic: z.boolean() }) }),
-        );
-        expect(receipt.data.artifact.automatic).toBe(false);
+        const receipt = parseTestSuccess(io.stdout.join(''), z.object({ artifact: z.object({ path: z.string() }) }));
         const written = io.files.get(receipt.data.artifact.path);
         expect(written).toBeDefined();
         expect(JSON.parse(written ?? '{}')).toMatchObject({ ok: true, data: { dry_run: true, validation: { valid: true } } });
-        // The externalized receipt still carries no request block or idempotency material.
+        // The written receipt still carries no request block or idempotency material.
         expect(written).not.toContain('idempotency-key');
         expect(written).not.toContain('"request"');
-    });
-
-    it('automatically externalizes an over-budget dry-run receipt without request data', async () => {
-        const io = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '10' } });
-        const command = createAgentTestCommand(io, async () => {
-            throw new Error('dry-run must not fetch');
-        });
-
-        await command.parseAsync([
-            'node',
-            'modem',
-            'topics',
-            'update',
-            '11111111-1111-4111-8111-111111111111',
-            '--input',
-            '{"priority":"high"}',
-            '--idempotency-key',
-            'caller-key',
-            '--dry-run',
-            '--format',
-            'json',
-        ]);
-
-        const receipt = parseTestSuccess(
-            io.stdout.join(''),
-            z.object({ artifact: z.object({ path: z.string(), automatic: z.literal(true) }) }),
-        );
-        const written = io.files.get(receipt.data.artifact.path);
-        expect(written).toBeDefined();
-        expect(JSON.parse(written ?? '{}')).toMatchObject({ ok: true, data: { dry_run: true, validation: { valid: true } } });
-        for (const requestValue of ['11111111-1111-4111-8111-111111111111', 'priority', 'caller-key', '"request"']) {
-            expect(written).not.toContain(requestValue);
-        }
     });
 
     it.each([
@@ -1557,19 +1520,7 @@ describe('Modem agent-first commands', () => {
         expect(io.stderr.join('')).toBe('');
     });
 
-    it('never auto-spills JSONL when records exceed the inline output budget', async () => {
-        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '1' } });
-        const command = createAgentTestCommand(io, async () =>
-            Response.json({ data: [{ id: '1', name: 'One' }], totalCount: 1, page: 1, limit: 100 }),
-        );
-
-        await command.parseAsync(['node', 'modem', 'companies', 'list', '--format', 'jsonl']);
-
-        expect(io.stdout.join('')).toBe('{"id":"1","name":"One"}\n');
-        expect([...io.files.keys()].some((filePath) => filePath.includes('/artifacts/'))).toBe(false);
-    });
-
-    it('atomically writes explicit JSONL output and returns a JSON artifact receipt', async () => {
+    it('atomically writes explicit JSONL output and returns a JSON receipt', async () => {
         const io = createAuthenticatedTestCliIo();
         const command = createAgentTestCommand(io, async (input) => {
             const page = new URL(String(input)).searchParams.get('page') ?? '1';
@@ -1597,7 +1548,7 @@ describe('Modem agent-first commands', () => {
         expect(JSON.parse(io.stdout.join(''))).toMatchObject({
             protocol_version: '1',
             ok: true,
-            data: { artifact: { path: '/workspace/companies.jsonl', format: 'jsonl', automatic: false } },
+            data: { artifact: { path: '/workspace/companies.jsonl', format: 'jsonl' } },
             meta: { operation_id: 'companies.list', item_count: 2 },
         });
         expect(io.stderr.join('')).toBe('');
@@ -1748,7 +1699,7 @@ describe('Modem agent-first commands', () => {
         } satisfies Partial<CliExit>);
 
         // Exactly what the bootstrap does with a caught CliExit, so this asserts on emitted bytes.
-        await writeBoundedCliFailure(io, requireCliExit(error));
+        writeCliFailureWithFallback(io, requireCliExit(error));
         const payload = parseTestJson(
             io.stdout.join(''),
             z.object({
@@ -2003,99 +1954,6 @@ describe('Modem agent-first commands', () => {
             }),
         } satisfies Partial<CliExit>);
         expect(requireCliExit(error).nextStep).toBeUndefined();
-    });
-
-    it('automatically externalizes a partial-batch failure that exceeds the output budget', async () => {
-        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
-        const command = createAgentTestCommand(io, async () =>
-            Response.json({
-                results: [
-                    { personId: '101', success: true },
-                    { personId: '202', success: false, error: 'Person not found' },
-                ],
-            }),
-        );
-
-        const error = await command
-            .parseAsync([
-                'node',
-                'modem',
-                'people',
-                'bulk-update',
-                '--input',
-                '{"people":[{"personId":"101","isVip":true},{"personId":"202","displayName":"Missing"}]}',
-            ])
-            .then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-        await writeBoundedCliFailure(io, requireCliExit(error));
-
-        const failure = parseTestJson(
-            io.stdout.join(''),
-            z.object({
-                ok: z.literal(false),
-                error: z.object({ details: z.object({ artifact: z.object({ path: z.string(), automatic: z.literal(true) }) }) }),
-            }),
-        );
-        expect(failure).not.toHaveProperty('next_steps');
-        expect(io.files.has(failure.error.details.artifact.path)).toBe(true);
-    });
-
-    it('preserves an applied partial mutation and its key when failure artifact creation fails', async () => {
-        const baseIo = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
-        const io = {
-            ...baseIo,
-            writeFile: async (filePath: string, contents: string, options?: { readonly mode?: number }) => {
-                if (filePath.includes('/artifacts/')) throw new Error('artifact storage unavailable');
-                await baseIo.writeFile(filePath, contents, options);
-            },
-        };
-        const command = createAgentTestCommand(io, async () =>
-            Response.json({
-                results: [
-                    { personId: '101', success: true },
-                    { personId: '202', success: false, error: 'Person not found' },
-                ],
-            }),
-        );
-
-        const error = await command
-            .parseAsync([
-                'node',
-                'modem',
-                'people',
-                'bulk-update',
-                '--input',
-                '{"people":[{"personId":"101","isVip":true},{"personId":"202","displayName":"Missing"}]}',
-            ])
-            .then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-        const cliError = requireCliExit(error);
-
-        expect(cliError).toMatchObject({
-            code: 'CLI_OUTPUT_WRITE_FAILED',
-            outputExternalizationOutcome: 'failed',
-            safeDetails: expect.objectContaining({ request_outcome: 'applied' }),
-            nextStep: undefined,
-        });
-        expect(getCachePaths(io)).toEqual([]);
-
-        await writeBoundedCliFailure(io, cliError);
-        const emittedFailure = parseTestJson(
-            io.stdout.join(''),
-            z.object({
-                error: z.object({
-                    code: z.literal('CLI_OUTPUT_WRITE_FAILED'),
-                    message: z.string(),
-                    details: testAgentJsonObjectSchema,
-                }),
-            }),
-        );
-        expect(emittedFailure.error.details).toMatchObject({ request_outcome: 'applied', idempotency_key: cliError.idempotencyKey });
-        expect(emittedFailure.error.message).toContain(`--idempotency-key ${cliError.idempotencyKey}`);
     });
 
     it.each([
@@ -2497,28 +2355,6 @@ describe('Modem agent-first commands', () => {
         expect(fetchCalls).toBe(0);
     });
 
-    it('refuses an invalid output budget before a mutation is sent', async () => {
-        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: 'not-a-number' } });
-        let fetchCalls = 0;
-        const command = createAgentTestCommand(io, async () => {
-            fetchCalls += 1;
-            return Response.json({ updated: true });
-        });
-
-        await expect(
-            command.parseAsync([
-                'node',
-                'modem',
-                'topics',
-                'update',
-                '11111111-1111-4111-8111-111111111111',
-                '--input',
-                '{"priority":"high"}',
-            ]),
-        ).rejects.toMatchObject({ code: 'CLI_OUTPUT_BUDGET_INVALID', exitCode: 3 } satisfies Partial<CliExit>);
-        expect(fetchCalls).toBe(0);
-    });
-
     it('reports an applied mutation and its private reusable key when the output write still fails', async () => {
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
@@ -2580,14 +2416,12 @@ describe('Modem agent-first commands', () => {
         expect(io.files.get('/workspace/update.json')).toBe('taken');
     });
 
-    it('retains applied mutation recovery when output and artifact writes share one error code', async () => {
-        const baseIo = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
+    it('retains applied mutation recovery when the output file cannot be written', async () => {
+        const baseIo = createAuthenticatedTestCliIo();
         const io = {
             ...baseIo,
             writeFile: async (filePath: string, contents: string, options?: { readonly mode?: number }) => {
-                if (filePath === '/workspace/update.json' || filePath.includes('/artifacts/')) {
-                    throw new Error('output storage unavailable');
-                }
+                if (filePath === '/workspace/update.json') throw new Error('output storage unavailable');
                 await baseIo.writeFile(filePath, contents, options);
             },
         };
@@ -2618,13 +2452,12 @@ describe('Modem agent-first commands', () => {
         expect(cliError).toMatchObject({
             code: 'CLI_OUTPUT_WRITE_FAILED',
             idempotencyKey: 'same-code-key',
-            outputExternalizationOutcome: 'failed',
             safeDetails: expect.objectContaining({ request_outcome: 'applied', idempotency_key: 'same-code-key' }),
             nextStep: undefined,
         });
         expect(getCachePaths(io)).toEqual([]);
 
-        await writeBoundedCliFailure(io, cliError);
+        writeCliFailureWithFallback(io, cliError);
         const emittedFailure = parseTestJson(
             io.stdout.join(''),
             z.object({
@@ -2679,22 +2512,24 @@ describe('Modem agent-first commands', () => {
         expect(io.stdout.join('')).not.toContain('private-projection');
     });
 
-    it('moves over-budget JSON into a deterministic cache artifact', async () => {
-        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '10' } });
-        const command = createAgentTestCommand(io, async () => Response.json({ id: 'company-1', description: 'long output' }));
+    it('writes a large list result whole to stdout, with and without jq, and creates no file', async () => {
+        const topics = Array.from({ length: 100 }, (_value, index) => ({ id: `topic-${index}`, title: 'x'.repeat(2_000) }));
+        const fetchTopics = async () => Response.json({ data: topics, totalCount: 100, page: 1, limit: 100 });
 
-        await command.parseAsync(['node', 'modem', 'companies', 'get', '101', '--format', 'json']);
+        const io = createAuthenticatedTestCliIo();
+        await createAgentTestCommand(io, fetchTopics).parseAsync(['node', 'modem', 'topics', 'list', '--limit', '100']);
 
-        const receipt = parseTestSuccess(
-            io.stdout.join(''),
-            z.object({ artifact: z.object({ path: z.string(), automatic: z.boolean(), byte_count: z.number() }) }),
-        );
-        expect(receipt.data.artifact.automatic).toBe(true);
-        expect(receipt.data.artifact.path).toMatch(/^\/home\/test\/\.cache\/modem\/artifacts\/[a-f0-9]{64}\.json$/);
-        expect(receipt.data.artifact.byte_count).toBeGreaterThan(10);
-        expect(io.files.get(receipt.data.artifact.path)).toBe(
-            '{"protocol_version":"1","ok":true,"data":{"id":"company-1","description":"long output"},"meta":{"operation_id":"companies.get","status":200}}',
-        );
+        const envelope = parseTestSuccess(io.stdout.join(''), z.array(z.object({ id: z.string(), title: z.string() })));
+        expect(envelope.data).toEqual(topics);
+        expect(io.files.size).toBe(0);
+
+        const projected = `${JSON.stringify(topics)}\n`;
+        const jqIo = createAuthenticatedTestCliIo({ runCommand: () => ({ code: 0, stdout: projected, stderr: '' }) });
+        await createAgentTestCommand(jqIo, fetchTopics).parseAsync(['node', 'modem', 'topics', 'list', '--jq', '.data']);
+
+        expect(jqIo.stdout.join('')).toBe(projected);
+        expect(JSON.parse(jqIo.commands[0]?.stdin ?? '')).toMatchObject({ data: topics });
+        expect(jqIo.files.size).toBe(0);
     });
 
     it('rejects ambiguous page controls before fetching', async () => {
@@ -2716,7 +2551,7 @@ describe('Modem agent-first commands', () => {
         ['malformed JSON', '{"private":', 'application/json'],
         ['empty JSON', '', 'application/json'],
     ])('rejects a generated 2xx %s response without bypassing protected output', async (_name, body, contentType) => {
-        const io = createAuthenticatedTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '8' } });
+        const io = createAuthenticatedTestCliIo();
         const command = createAgentTestCommand(
             io,
             async () => new Response(body === '' ? null : body, { status: 200, headers: { 'Content-Type': contentType } }),

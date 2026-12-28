@@ -141,16 +141,6 @@ describe('the instruction to repeat a write', () => {
         expect(second).toMatchObject({ path: first?.path, body: first?.body, idempotencyKey: first?.idempotencyKey });
     });
 
-    it('survives moving an oversized failure to an artifact', async () => {
-        const harness = createCliHarness({ io: { env: { MODEM_OUTPUT_BUDGET_BYTES: '50' } } });
-        harness.fake.failNext(WRITE_PATH, dropConnection);
-
-        const result = await harness.run(...RAW_WRITE);
-
-        expect(result.envelope().error?.details).toHaveProperty('artifact');
-        expectUnknownOutcome(harness, result);
-    });
-
     it('quotes a key a shell would split', async () => {
         const harness = createCliHarness();
         harness.fake.failNext(WRITE_PATH, dropConnection);

@@ -5,7 +5,7 @@ import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat } from '../output/cli-output.ts';
-import { writeBoundedCommandPayload } from '../output/command-output.ts';
+import { writeCommandPayload } from '../output/command-output.ts';
 import { addJqOutputOption } from '../output/jq-output.ts';
 
 const organizationSlugSchema = z
@@ -132,7 +132,7 @@ function writeTopicDashboardUrlResult(
     options: TopicDashboardCommandOptions,
     io: CliIo,
 ): Promise<void> {
-    return writeBoundedCommandPayload(io, {
+    return writeCommandPayload(io, {
         payload: { topic_id: topicId, organization_slug: organizationSlug, dashboard_url: dashboardUrl.toString() },
         meta: { operation_id: 'topics.url' },
         format: options.format,

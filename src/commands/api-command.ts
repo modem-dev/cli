@@ -20,7 +20,7 @@ import {
     writeJsonPayload,
     type CliOutputFormat,
 } from '../output/cli-output.ts';
-import { assertCommandOutputWritable, reserveRawCommandOutput, writeBoundedCommandPayload } from '../output/command-output.ts';
+import { assertCommandOutputWritable, reserveRawCommandOutput, writeCommandPayload } from '../output/command-output.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
 import { resolveApiRequestBody } from '../request/request-body.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
@@ -94,7 +94,7 @@ export function registerApiCommand(program: Command, dependencies: CliCommandDep
         .option('--dry-run', 'validate request grammar offline and print shape-only metadata without sending it')
         .option('--format <format>', 'json or pretty', parseCliOutputFormat)
         .option('--json', 'alias for --format json')
-        .option('--output-file <path>', 'write full successful API output to a secure file; do not commit blindly')
+        .option('--output-file <path>', 'write the complete response to this new mode-0600 file; do not commit blindly')
         .addHelpText(
             'after',
             `
@@ -182,7 +182,7 @@ Examples:
                 if (streamedOutput !== undefined) {
                     await streamedOutput.complete();
                 } else {
-                    await writeBoundedCommandPayload(dependencies.io, {
+                    await writeCommandPayload(dependencies.io, {
                         payload: response.parsedBody,
                         native: true,
                         rawContents: response.parsedBody === undefined ? response.rawText : undefined,

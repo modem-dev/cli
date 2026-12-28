@@ -5,7 +5,7 @@ description: Use the Modem CLI from an agent: set up and sign in, ask the Modem 
 
 # Modem CLI
 
-Modem is a CRM for software teams: it gathers customer conversations from chat, support tools and issue trackers into topics, companies and people. Use this skill when an agent works with Modem from a shell. This file teaches the stable workflow; [`references/command-contract.md`](references/command-contract.md) holds the full output, exit-code, artifact and recovery contract, and [`references/agent-setup.md`](references/agent-setup.md) is the first-time setup guide (`modem init` prints the same text).
+Modem is a CRM for software teams: it gathers customer conversations from chat, support tools and issue trackers into topics, companies and people. Use this skill when an agent works with Modem from a shell. This file teaches the stable workflow; [`references/command-contract.md`](references/command-contract.md) holds the full output, exit-code and recovery contract, and [`references/agent-setup.md`](references/agent-setup.md) is the first-time setup guide (`modem init` prints the same text).
 
 ## Choose the path
 
@@ -70,13 +70,13 @@ Command paths are noun-first: `modem <resource> <action>`. They are generated fr
 
 An API operation the CLI cannot expose as a command is left out of the catalog instead of failing it. When `modem commands list` carries `meta.excluded_operations`, each entry names an operation that exists but has no generated command, with the `reason`; call it through `modem api METHOD path`.
 
-## Pagination and output budgets
+## Pagination and output
 
 - List commands fetch one page by default. `--all` collects every page into one envelope; it cannot be combined with `--page`.
 - `--format jsonl` streams all pages as raw records. It cannot be combined with `--all`, `--page`, page input, or `--jq`. Records may precede a failure, so always check the exit code before treating a stream as complete.
-- `--jq '<expression>'` projects a successful envelope; jq receives the complete envelope and its stdout becomes the output. A jq failure returns `CLI_JQ_FAILED`, whose `error.details` carry `jq_exit_code` — or `termination` instead, when the run timed out or exceeded the output budget — plus a bounded `jq_stderr` excerpt whenever jq wrote any; read `jq_stderr` before rewriting the expression.
-- Non-JSONL output above 40 KB moves to a mode-`0600` artifact file; the envelope returns its path, byte count, and SHA-256 under `data.artifact`. Before reading any artifact, follow the snapshot-verify-escape discipline in the reference — never print artifact bytes to a terminal or dump them into agent context.
-- `--output-file <new-path>` writes successful output to an explicit new file; existing paths and symlink ancestors are refused.
+- `--jq '<expression>'` projects a successful envelope; jq receives the complete envelope and its stdout becomes the output. A jq failure returns `CLI_JQ_FAILED`, whose `error.details` carry `jq_exit_code` — or `termination` instead, when the run timed out or exceeded the output limit — plus a bounded `jq_stderr` excerpt whenever jq wrote any; read `jq_stderr` before rewriting the expression.
+- stdout always carries the complete result, whatever its size. Narrow a large one with `--limit` or `--jq`, or send it to a file with `--output-file`.
+- `--output-file <new-path>` writes successful output to a new mode-`0600` file and returns its path, byte count and SHA-256 under `data.artifact`. Existing paths, symlinks and symlinked parent directories are refused.
 
 ## Safety
 
@@ -96,4 +96,4 @@ An API operation the CLI cannot expose as a command is left out of the catalog i
 
 ## Reference
 
-Read [`references/command-contract.md`](references/command-contract.md) for output envelopes, exit codes, sign-in states, MCP semantics, partial-failure proofs, artifact handling, raw-API semantics, and recovery details. Read [`references/agent-setup.md`](references/agent-setup.md) to set Modem up for the first time.
+Read [`references/command-contract.md`](references/command-contract.md) for output envelopes, exit codes, sign-in states, MCP semantics, partial-failure proofs, output files, raw-API semantics, and recovery details. Read [`references/agent-setup.md`](references/agent-setup.md) to set Modem up for the first time.

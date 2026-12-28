@@ -7,7 +7,7 @@ import type { CliCommandDependencies } from './core/cli-dependencies.ts';
 import { CliExit } from './core/cli-errors.ts';
 import { resetCliWarnings } from './core/cli-warnings.ts';
 import { detectCliOutputFormatArgv } from './output/cli-output.ts';
-import { writeBoundedCliFailure } from './output/command-output.ts';
+import { writeCliFailureWithFallback } from './output/command-output.ts';
 import { CATALOG_INDEPENDENT_COMMANDS, createModemCliCommand } from './program.ts';
 import { flushOnboardingTelemetry } from './telemetry/onboarding-telemetry.ts';
 
@@ -30,7 +30,7 @@ export async function runModemCli(rawArgumentVector: readonly string[], dependen
         return await runCommandLine(rawArgumentVector, dependencies);
     } catch (error) {
         const failure = error instanceof CliExit ? error : new CliExit('Unexpected CLI failure', 1, { code: 'CLI_UNEXPECTED_FAILURE' });
-        return (await writeBoundedCliFailure(io, failure, requestedFormat)).exitCode;
+        return writeCliFailureWithFallback(io, failure, requestedFormat).exitCode;
     } finally {
         // Setup events are sent while the command works; this only waits, briefly, for the ones still in flight.
         await flushOnboardingTelemetry(io);

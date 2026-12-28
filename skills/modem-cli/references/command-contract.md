@@ -76,7 +76,7 @@ A spec is rejected as a whole only when it is not a usable OpenAPI document or y
 
 ## Discovery
 
-Discovery is staged and unauthenticated. `modem commands list` returns a compact resource index: each resource with a short summary and its action names. `modem commands list <resource>` returns the action-selection facts for one resource: each action's summary, side-effect class, and capabilities, plus a `shortcuts` array for resources that expose client-side or canonical-backed shortcuts. `modem describe <resource> <action>` returns the full contract for exactly one operation — `command`, `summary`, `path_parameters`, `input_required`, `input_schema`, and `output_schema`, plus `input_default` when the CLI sends an input of its own if none is given (`topics archive`) and a `jsonl` stream contract for paginated reads — with the operation id and the active catalog's `schema_version` in envelope `meta`. Omit the action only for single-operation root commands such as `identify` and `whoami`. The active spec artifact's exact SHA-256 stays an internal detail and is not part of normal discovery output. `describe` has no compact or input-only modes; use the shared `--jq '.data.input_schema'` projection to bound its output. Human-readable usage always appends `--help` to the ordinary command path, for example `modem topics --help` or `modem topics list --help`; positional `help` pseudo-commands are not supported.
+Discovery is staged and unauthenticated. `modem commands list` returns a compact resource index: each resource with a short summary and its action names. `modem commands list <resource>` returns the action-selection facts for one resource: each action's summary, side-effect class, and capabilities, plus a `shortcuts` array for resources that expose client-side or canonical-backed shortcuts. `modem describe <resource> <action>` returns the full contract for exactly one operation — `command`, `summary`, `path_parameters`, `input_required`, `input_schema`, and `output_schema`, plus `input_default` when the CLI sends an input of its own if none is given (`topics archive`) and a `jsonl` stream contract for paginated reads — with the operation id and the active catalog's `schema_version` in envelope `meta`. Omit the action only for single-operation root commands such as `identify` and `whoami`. The active spec's exact SHA-256 stays an internal detail and is not part of normal discovery output. `describe` has no compact or input-only modes; use the shared `--jq '.data.input_schema'` projection to bound its output. Human-readable usage always appends `--help` to the ordinary command path, for example `modem topics --help` or `modem topics list --help`; positional `help` pseudo-commands are not supported.
 
 ## Input
 
@@ -84,7 +84,7 @@ Resource commands accept one JSON object through `--input`. GET input becomes qu
 
 `--input` carries the exact OpenAPI request shape, including plural wrappers such as `companies`, `people`, and `identifications`; the CLI performs no singular wrapping or unwrapping, so a batch create sends `{"companies":[...]}` verbatim. The catalog topic-list schema still carries the semantic-search fields, but the capability is not yet supported: `embeddingSearch`, `minSimilarity`, and a `similarity` sort are rejected locally with a stable `CLI_CAPABILITY_UNAVAILABLE` error before authentication or any network access. Each operation's pagination defaults, minimums, maximums, help text, and validation come from its catalog schema, not shared constants. Generated `--input` (a schema-known object destined for query or body) stays distinct from the raw `modem api -d, --data` request body, which is byte-oriented and transmitted without schema validation or wrapping. Operation IDs are discovery and schema identities only; the CLI has no operation-ID execution grammar and does not generate shell completions.
 
-Standard success-envelope commands accept `--jq <expression>`. The system jq executable receives the complete envelope, and its exact stdout replaces the envelope. Invoke jq projection only on success: command failures bypass it unchanged, while missing jq and jq execution failures produce standard `CLI_JQ_NOT_FOUND` and `CLI_JQ_FAILED` envelopes. `CLI_JQ_FAILED` carries `jq_exit_code` in `error.details` — replaced by `termination` when the run was killed for exceeding its time or output budget rather than exiting on its own — plus a bounded, control-escaped `jq_stderr` excerpt whenever jq wrote any stderr at all, so read `jq_stderr` before rewriting the expression. jq runs directly without a shell and cannot be combined with JSONL.
+Standard success-envelope commands accept `--jq <expression>`. The system jq executable receives the complete envelope, and its exact stdout replaces the envelope. Invoke jq projection only on success: command failures bypass it unchanged, while missing jq and jq execution failures produce standard `CLI_JQ_NOT_FOUND` and `CLI_JQ_FAILED` envelopes. `CLI_JQ_FAILED` carries `jq_exit_code` in `error.details` — replaced by `termination` when the run was killed for exceeding its time or output limit rather than exiting on its own — plus a bounded, control-escaped `jq_stderr` excerpt whenever jq wrote any stderr at all, so read `jq_stderr` before rewriting the expression. jq runs directly without a shell and cannot be combined with JSONL.
 
 ## Topic dashboard URLs
 
@@ -100,17 +100,8 @@ In machine formats, normal commands emit compact JSON (`--format pretty` indents
 {
     "protocol_version": "1",
     "ok": true,
-    "data": {
-        "artifact": {
-            "path": "/absolute/path",
-            "format": "json",
-            "byte_count": 45678,
-            "sha256": "…",
-            "automatic": true
-        }
-    },
+    "data": [{ "id": "…", "title": "…" }],
     "meta": {
-        "externalized": true,
         "operation_id": "topics.list",
         "status": 200,
         "pagination": { "total_count": 123, "page": 1, "limit": 100, "pages_fetched": 2, "complete": true }
@@ -118,26 +109,13 @@ In machine formats, normal commands emit compact JSON (`--format pretty` indents
 }
 ```
 
-Successful commands do not print informational stderr. Status, request ID, pagination, retry, and warning facts stay in envelope `meta`. Raw API response bodies, JSONL records, help, version output, and byte-faithful files stay outside the success envelope. Non-JSONL output above 40 KB spills automatically to a content-addressed, mode-`0600` file in Modem's secure cache artifact directory. The standard success envelope returns the resolved absolute path, format, byte count, and SHA-256 under `data.artifact`, with `automatic: true` and `meta.externalized: true`.
+Successful commands do not print informational stderr. Status, request ID, pagination, retry, and warning facts stay in envelope `meta`. Raw API response bodies, JSONL records, help, version output, and byte-faithful files stay outside the success envelope. stdout always receives the complete result, whatever its size.
 
-Treat the receipt path as mutable input. Before parsing an artifact, copy it to a private temporary snapshot and verify the snapshot against both receipt fields:
+jq runs after the envelope is built, and its stdout is written exactly, including multiple values or no output.
 
-```bash
-umask 077
-artifact_snapshot="$(mktemp "${TMPDIR:-/tmp}/modem-artifact.XXXXXX")"
-trap 'rm -f "$artifact_snapshot"' EXIT
-cp "$artifact_path" "$artifact_snapshot"
-test "$(wc -c < "$artifact_snapshot" | tr -d '[:space:]')" = "$artifact_byte_count"
-test "$(shasum -a 256 "$artifact_snapshot" | awk '{print $1}')" = "$artifact_sha256"
-```
+`--output-file <new-path>` is the only way command output reaches a file. The file holds the complete envelope, JSONL records or raw response (with `--jq`, jq's exact stdout), and stdout gets a receipt instead: a success envelope whose `data` is `{"artifact": {"path", "format", "byte_count", "sha256"}}`, with the command's usual `meta`. A live `modem api` call returns the same receipt fields as a bare JSON object. `path` is absolute; relative destinations resolve from the current working directory. Output files are mode `0600`, are published atomically, never replace an existing file, and are refused when the path or a detectable ancestor is a symlink or junction. The destination is checked before a request is sent. A filesystem without hard-link support fails rather than exposing a partial file, and a same-user process that renames an ancestor directory during the write is not detected.
 
-Parse only the verified snapshot. Use ASCII-escaped JSON output such as `jq -a '.data' "$artifact_snapshot"`; do not use raw jq output for terminal inspection. Render bounded text as an escaped JSON string with `head -c 8192 "$artifact_snapshot" | jq -Rsa .`. Inspect arbitrary raw bytes with `od -An -tx1 -N4096 "$artifact_snapshot"`. Never print artifact bytes directly to a terminal.
-
-Without jq, an automatic artifact contains the complete would-be success envelope. jq runs after that envelope is built and before output budget checks. Inline output, explicit files, and automatic artifacts preserve jq stdout exactly, including multiple values or no output. Artifact receipt byte counts and SHA-256 hashes describe those transformed bytes; the receipt itself remains a standard success envelope and is not projected again. Artifact receipts never include successful `next_steps`. Generated mutation dry runs follow these same output rules, so `--output-file` and jq both apply to the dry-run receipt.
-
-An explicit `--output-file` contains the complete would-be output and returns the same receipt shape with `automatic: false` and `meta.externalized: true`. Relative destinations resolve from the command's current working directory, absolute destinations are used as supplied, and receipts always expose the resolved absolute path. Output files are mode `0600`, use atomic hard-link publication, never replace existing files, refuse detectable symlink/junction ancestors, and do not follow the final leaf. A destination filesystem without hard-link support fails closed rather than exposing a partial file. Portable Node cannot close a concurrent same-user ancestor-rename race; the CLI documents that residual TOCTOU instead of claiming race-free containment.
-
-`--format jsonl` is available only for generated paginated list commands and implicitly fetches every page. It emits one compact resource record per stdout line with no success envelope or metadata records. JSONL cannot be combined with `--all`, `--page`, or page input; `--limit` remains the per-request page size. Empty results emit no stdout bytes and exit zero. A later-page failure preserves records already written to stdout, writes structured failure JSON to stderr, and exits nonzero. JSONL never creates an automatic artifact. With an explicit `--output-file`, the CLI buffers within the all-pages safety limit, atomically writes the complete JSONL file only after every page succeeds, and returns a normal JSON success receipt on stdout.
+`--format jsonl` is available only for generated paginated list commands and implicitly fetches every page. It emits one compact resource record per stdout line with no success envelope or metadata records. JSONL cannot be combined with `--all`, `--page`, or page input; `--limit` remains the per-request page size. Empty results emit no stdout bytes and exit zero. A later-page failure preserves records already written to stdout, writes structured failure JSON to stderr, and exits nonzero. With an explicit `--output-file`, the CLI buffers within the all-pages safety limit, atomically writes the complete JSONL file only after every page succeeds, and returns a normal JSON success receipt on stdout.
 
 One response is limited to 16 MiB in memory, all-pages JSON or JSONL is limited to 64 MiB across pages, header/body-idle deadlines are 30 seconds, and the total response-body deadline is five minutes. `Retry-After` remains visible as bounded metadata; the CLI never emits `sleep` as a recovery command. A successful raw `GET`/`HEAD` with `--output-file` streams up to 1 GiB through a temporary mode-`0600` file, publishes it atomically at the destination, and returns a `format: "raw"` digest receipt. Overflow or timeout removes the temporary file and leaves the destination absent.
 
@@ -218,7 +196,7 @@ Reordered, duplicate, missing, extra, or identifier-mismatched results fail with
 
 Merges and topic bulk update document no per-row results, so their documented count is the only proof of outcome. The count proves `outcome: "complete"` only when it equals the number of distinct requested rows: `mergedCount` against `sourceCompanyIds`, `sourcePersonIds`, or `sourceTopicIds`, and `updatedCount` against `topicIds`. A short, long, missing, or non-integer count proves nothing, so every requested row is reported unresolved under `CLI_BATCH_RESPONSE_INDETERMINATE` with `binding_reason` of `count_proof_mismatch` or `count_proof_absent` and the server's own counts under `error.details.batch.reported`. Nothing is inferred about which individual rows succeeded, and no retry command is offered. `identify` is not summarized at all: its documented rows carry neither a success signal nor a count, so P0 invents no outcome for it.
 
-Oversized failures keep a small `ok: false` envelope on stdout, place an automatic artifact receipt in `error.details.artifact`, and store the full failure envelope in that artifact; when even that artifact cannot be written, the batch classification is preserved under `error.details.batch`. A partial failure never writes to an explicit success `--output-file` path.
+A partial failure is written whole to stdout and never to an `--output-file` path.
 
 ## Mutation planning and retries
 

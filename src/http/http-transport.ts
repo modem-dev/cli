@@ -254,7 +254,7 @@ function decodeClassifiedApiResponseBody(response: CliHttpResponse): DecodedJson
     }
 }
 
-/** Exact-secret redacts every successful response field that can reach terminal or artifact output. */
+/** Exact-secret redacts every successful response field that can reach terminal or file output. */
 function sanitizeSuccessfulApiResponse(response: CliHttpResponse, secrets: readonly string[]): CliHttpResponse {
     const decodedBody = decodeClassifiedApiResponseBody(response);
     const safeHeaders = new Headers(response.headers);

@@ -44,11 +44,13 @@ describe('HTTP transport loopback integration', () => {
     });
 
     it('does not write an overflowing chunk from a multi-chunk streamed socket response', async () => {
-        let secondChunkTimer: NodeJS.Timeout | undefined;
+        // Chunks that are already buffered when the client reads arrive as one, so the server holds the
+        // overflowing chunk back until the sink has received the first.
+        let sendOverflowingChunk: (() => void) | undefined;
         const { server, url } = await startLoopbackServer((_request, response) => {
             response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
             response.write('12');
-            secondChunkTimer = setTimeout(() => response.write('345'), 10);
+            sendOverflowingChunk = () => response.write('345');
         });
         const writtenChunks: Uint8Array[] = [];
         try {
@@ -61,13 +63,13 @@ describe('HTTP transport loopback integration', () => {
                         maximumBodyBytes: 4,
                         successfulBodyWriter: async (chunk) => {
                             writtenChunks.push(chunk.slice());
+                            sendOverflowingChunk?.();
                         },
                     },
                 ),
             ).rejects.toMatchObject({ code: 'CLI_HTTP_RESPONSE_TOO_LARGE' });
             expect(Buffer.concat(writtenChunks.map((chunk) => Buffer.from(chunk))).toString('utf8')).toBe('12');
         } finally {
-            if (secondChunkTimer !== undefined) clearTimeout(secondChunkTimer);
             await closeLoopbackServer(server);
         }
     });

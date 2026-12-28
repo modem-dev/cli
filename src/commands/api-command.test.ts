@@ -103,6 +103,20 @@ describe('Modem API command', () => {
         expect(io.stderr).toEqual([]);
     });
 
+    it('writes a large response whole to stdout and creates no file', async () => {
+        const io = createAuthenticatedTestCliIo();
+        const responseBody = JSON.stringify({ data: Array.from({ length: 100 }, (_value, id) => ({ id, title: 'x'.repeat(2_000) })) });
+        const command = createModemCliCommand({
+            io,
+            fetchImplementation: async () => new Response(responseBody, { headers: { 'Content-Type': 'application/json' } }),
+        });
+
+        await command.parseAsync(['node', 'modem', 'api', 'GET', '/topics']);
+
+        expect(io.stdout.join('')).toBe(`${responseBody}\n`);
+        expect(io.files.size).toBe(0);
+    });
+
     it('returns a resource whose id appears in the request path intact', async () => {
         const topicId = '3f2b1c9e-8a47-4d1e-9c55-0b6a7e2f4d10';
         const topic = { id: topicId, name: 'Slow exports', url: `https://app.modem.dev/topics/${topicId}` };

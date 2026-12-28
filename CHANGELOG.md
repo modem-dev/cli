@@ -120,6 +120,14 @@ The CLI was rebuilt around signing in as a person, with WorkOS Agent Registratio
   `CLI_RECOVERY_INPUT_CHANGED`, `CLI_RECOVERY_ARTIFACT_EXPIRED`, `CLI_RECOVERY_ARTIFACT_INSPECTION_FAILED`,
   `CLI_RECOVERY_ARTIFACT_SYMLINK_REJECTED` and `CLI_RECOVERY_ARTIFACT_CONFLICT`; and the next-step
   actions `verify_identity`, `retry_request` and `replay_request`.
+- stdout always receives the complete result or failure, whatever its size. Output above 40 KB used to be
+  written to a file under `~/.cache/modem/artifacts/`, leaving only a receipt on stdout, so
+  `modem topics list > topics.json` could save the receipt instead of the topics. The CLI now writes command
+  output to a file only when you pass `--output-file <path>`, which works as before except that its receipt
+  no longer has `automatic` or `meta.externalized`. Gone: `error.details.artifact`, the
+  `MODEM_OUTPUT_BUDGET_BYTES` environment variable, and the error codes `CLI_OUTPUT_BUDGET_INVALID` and
+  `CLI_JQ_OUTPUT_BUDGET_EXCEEDED`. Files that earlier versions left in `~/.cache/modem/artifacts/` (or
+  `$XDG_CACHE_HOME/modem/artifacts/`) are no longer written or read, and can be deleted.
 
 ### Changes since the unpublished preview of this release
 

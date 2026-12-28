@@ -3,7 +3,7 @@ import type { ArgvPinner } from '../auth/profile-argv.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat, type CliSuccessMeta } from './cli-output.ts';
-import { writeBoundedCommandPayload } from './command-output.ts';
+import { writeCommandPayload } from './command-output.ts';
 import { addJqOutputOption } from './jq-output.ts';
 
 /** The output controls every hand-written command shares. */
@@ -44,7 +44,7 @@ export interface CommandResult<Payload> {
 
 /** Writes one command result through the standard output contract. */
 export function writeCommandResult<Payload>(io: CliIo, result: CommandResult<Payload>, options: CommandOutputOptions): Promise<void> {
-    return writeBoundedCommandPayload(io, {
+    return writeCommandPayload(io, {
         payload: result.payload,
         meta: { ...result.meta, operation_id: result.operationId },
         format: options.format,

@@ -9,7 +9,7 @@ import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../ht
 import { applyApiIdempotencyKey, assertApiIdempotencyControls } from '../http/idempotency-key.ts';
 import { createAppliedMutationOutputFailure, executeIdempotentMutation } from '../http/mutation-executor.ts';
 import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliSuccessMeta } from '../output/cli-output.ts';
-import { assertCommandOutputWritable, prepareBoundedCliFailure, writeBoundedCommandPayload } from '../output/command-output.ts';
+import { assertCommandOutputWritable, writeCommandPayload } from '../output/command-output.ts';
 import { addJqOutputOption } from '../output/jq-output.ts';
 import { resolveApiRequestUrl } from '../request/request-url.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
@@ -160,7 +160,7 @@ function addSharedCommandOptions(command: Command, formatDescription: string): C
         command
             .option('--format <format>', formatDescription, parseCliOutputFormat)
             .option('--json', 'alias for --format json')
-            .option('--output-file <path>', 'write full successful command output to a secure file; do not commit blindly')
+            .option('--output-file <path>', 'write the complete output to this new mode-0600 file; do not commit blindly')
             .hook('preAction', applyJsonFormatAlias),
     );
 }
@@ -341,11 +341,7 @@ async function executeAgentEndpointCommand(
     try {
         await writeAgentCommandResponse(definition, response, input, pathId, options, dependencies);
     } catch (error) {
-        const failure = createPostResponseMutationFailure(error, definition, response, idempotencyKey);
-        if (definition.sideEffect !== 'mutation') throw failure;
-        const preparedFailure = await prepareBoundedCliFailure(dependencies.io, failure, options.format);
-        if (preparedFailure.outputExternalizationOutcome !== 'failed') throw preparedFailure;
-        throw createPostResponseMutationFailure(preparedFailure, definition, response, idempotencyKey);
+        throw createPostResponseMutationFailure(error, definition, response, idempotencyKey);
     }
 }
 
@@ -460,10 +456,7 @@ async function executeAllPages(
         itemCount: allItems.length,
         pagination: { totalCount, page: 1, limit: finalLimit, pagesFetched: nextPage, complete: true },
     };
-    await writeBoundedCommandPayload(
-        dependencies.io,
-        options.format === 'jsonl' ? { ...outputOptions, jsonLines: allItems } : outputOptions,
-    );
+    await writeCommandPayload(dependencies.io, options.format === 'jsonl' ? { ...outputOptions, jsonLines: allItems } : outputOptions);
 }
 
 /** Adds one page to the aggregate response budget and fails before retaining an oversized collection. */
@@ -544,7 +537,7 @@ async function writeAgentDryRun(
         { ...options, idempotency: false, idempotencyKey: undefined },
         resolveModemOrigins(dependencies.io).apiUrl,
     );
-    await writeBoundedCommandPayload(dependencies.io, {
+    await writeCommandPayload(dependencies.io, {
         payload: {
             dry_run: true,
             sent: false,
@@ -581,7 +574,7 @@ function createAgentRequestPlan(
     return { url, headers, body };
 }
 
-/** Writes one response through JSONL list semantics and the bounded output budget. */
+/** Writes one response through JSONL list semantics and the shared command output. */
 async function writeAgentCommandResponse(
     definition: AgentCommandDefinition,
     response: CliHttpResponse,
@@ -635,7 +628,7 @@ async function writeAgentCommandResponse(
                 complete: (envelope.page - 1) * envelope.limit + responseItems.length >= envelope.totalCount,
             },
         };
-        await writeBoundedCommandPayload(
+        await writeCommandPayload(
             dependencies.io,
             options.format === 'jsonl' ? { ...outputOptions, jsonLines: responseItems } : outputOptions,
         );
@@ -691,7 +684,7 @@ async function writeAgentCommandResponse(
     const responseMeta: CliSuccessMeta = { operation_id: definition.operationId };
     if (batchSummary !== undefined) responseMeta.batch_summary = batchSummary;
     if (historyAnnotation !== undefined) responseMeta.history = historyAnnotation;
-    await writeBoundedCommandPayload(dependencies.io, {
+    await writeCommandPayload(dependencies.io, {
         payload: preparedResponse,
         meta: responseMeta,
         response,

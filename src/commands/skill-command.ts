@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
 import type { CliPathState } from '../core/cli-io.ts';
-import { isProcessBackedCliIo, writeBoundedCommandPayload } from '../output/command-output.ts';
+import { isProcessBackedCliIo, writeCommandPayload } from '../output/command-output.ts';
 import { addCommandOutputOptions, type CommandOutputOptions } from '../output/output-options.ts';
 import { MODEM_CLI_SKILL_PATH, MODEM_CLI_VERSION } from '../package-assets.ts';
 import { assertNoSymlinkOrJunctionAncestors, pathsResolveToSameRealIdentity } from '../safety/fs-containment.ts';
@@ -50,7 +50,7 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
             dependencies.io.writeStdout(`${MODEM_CLI_SKILL_PATH}\n`);
             return;
         }
-        await writeBoundedCommandPayload(dependencies.io, {
+        await writeCommandPayload(dependencies.io, {
             payload: { path: MODEM_CLI_SKILL_PATH },
             meta: { operation_id: 'skill.path' },
             format: options.format,
@@ -60,7 +60,7 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
 
     addCommandOutputOptions(skill.command('status').description('Report project and user skill installation state')).action(
         async (options: CommandOutputOptions) => {
-            await writeBoundedCommandPayload(dependencies.io, {
+            await writeCommandPayload(dependencies.io, {
                 payload: await createSkillStatusReport(dependencies),
                 meta: { operation_id: 'skill.status' },
                 format: options.format,
@@ -89,7 +89,7 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
     ).action(async (options: Omit<SkillInstallOptions, 'link'>) => {
         const payload = await uninstallBundledSkill(options.scope, options.host, dependencies);
         try {
-            await writeBoundedCommandPayload(dependencies.io, {
+            await writeCommandPayload(dependencies.io, {
                 payload,
                 meta: { operation_id: 'skill.uninstall' },
                 format: options.format,
@@ -197,7 +197,7 @@ async function createSkillStatusReport(dependencies: CliCommandDependencies) {
 async function runSkillInstallCommand(options: SkillInstallOptions, dependencies: CliCommandDependencies): Promise<void> {
     const payload = await installBundledSkill(options.scope, options.host, options.link === true ? 'link' : 'copy', dependencies);
     try {
-        await writeBoundedCommandPayload(dependencies.io, {
+        await writeCommandPayload(dependencies.io, {
             payload,
             meta: { operation_id: 'skill.install' },
             format: options.format,

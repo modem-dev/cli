@@ -1,15 +1,9 @@
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { z } from 'zod';
 import { createProcessCliIo } from './cli-output.ts';
-import {
-    assertCommandOutputWritable,
-    reserveRawCommandOutput,
-    resolveModemCacheDirectory,
-    writeBoundedCommandPayload,
-} from './command-output.ts';
+import { assertCommandOutputWritable, reserveRawCommandOutput, resolveModemCacheDirectory, writeCommandPayload } from './command-output.ts';
 
 interface ShortWriteFileHandlePrototype {
     write(
@@ -20,10 +14,6 @@ interface ShortWriteFileHandlePrototype {
     ): Promise<{ bytesWritten: number; buffer: Uint8Array }>;
     sync(): Promise<void>;
 }
-
-const outputArtifactReceiptEnvelopeSchema = z.object({
-    data: z.object({ artifact: z.object({ path: z.string(), sha256: z.string() }) }),
-});
 
 async function getTestFileHandlePrototype(probePath: string): Promise<ShortWriteFileHandlePrototype> {
     const probeHandle = await open(probePath, 'w');
@@ -179,62 +169,39 @@ describe('real filesystem command output containment', () => {
         }
     });
 
-    it('reuses an identical content-addressed artifact at mode 0600', async () => {
-        const home = await mkdtemp(path.join(tmpdir(), 'modem-output-home-'));
-        await mkdir(path.join(home, '.cache', 'modem', 'artifacts'), { recursive: true });
+    it('publishes an explicit output file at mode 0600 and refuses to replace it or follow a symlink', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-output-explicit-'));
+        const outputPath = path.join(root, 'result.json');
+        const linkedPath = path.join(root, 'linked.json');
         const originalUmask = process.umask(0o777);
         const stdout: string[] = [];
-        vi.stubEnv('HOME', home);
-        vi.stubEnv('XDG_CACHE_HOME', undefined);
-        vi.stubEnv('MODEM_OUTPUT_BUDGET_BYTES', '1');
-        const processIo = createProcessCliIo(() => undefined);
-        const io = { ...processIo, writeStdout: (text: string) => stdout.push(text) };
+        const io = { ...createProcessCliIo(() => undefined), writeStdout: (text: string) => stdout.push(text) };
         try {
-            await writeBoundedCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] } });
-            const firstReceipt = outputArtifactReceiptEnvelopeSchema.parse(JSON.parse(stdout.join(''))).data.artifact;
-            const storedContents = await readFile(firstReceipt.path, 'utf8');
-            expect(firstReceipt.path.startsWith(path.join(home, '.cache', 'modem', 'artifacts'))).toBe(true);
-            expect(path.basename(firstReceipt.path)).toBe(`${firstReceipt.sha256}.json`);
-            expect((await stat(path.join(home, '.cache', 'modem'))).mode & 0o777).toBe(0o700);
-            expect((await stat(path.dirname(firstReceipt.path))).mode & 0o777).toBe(0o700);
-            expect((await stat(firstReceipt.path)).mode & 0o777).toBe(0o600);
-            expect(firstReceipt.sha256).toBe(createHash('sha256').update(storedContents).digest('hex'));
-
-            await chmod(firstReceipt.path, 0o644);
-            stdout.length = 0;
-            await writeBoundedCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] } });
-            expect(outputArtifactReceiptEnvelopeSchema.parse(JSON.parse(stdout.join(''))).data.artifact.path).toBe(firstReceipt.path);
-            expect((await stat(firstReceipt.path)).mode & 0o777).toBe(0o600);
-
-            await writeFile(firstReceipt.path, 'corrupt');
-            stdout.length = 0;
-            await expect(writeBoundedCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] } })).rejects.toMatchObject({
-                code: 'CLI_OUTPUT_EXISTS',
+            await writeCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] }, outputFile: outputPath, format: 'json' });
+            const contents = await readFile(outputPath, 'utf8');
+            expect((await stat(outputPath)).mode & 0o777).toBe(0o600);
+            expect(JSON.parse(contents)).toMatchObject({ ok: true, data: { records: [{ id: 'topic-1' }] } });
+            expect(JSON.parse(stdout.join(''))).toMatchObject({
+                data: {
+                    artifact: {
+                        path: outputPath,
+                        byte_count: Buffer.byteLength(contents),
+                        sha256: createHash('sha256').update(contents).digest('hex'),
+                    },
+                },
             });
-            expect(await readFile(firstReceipt.path, 'utf8')).toBe('corrupt');
-            expect((await readdir(path.dirname(firstReceipt.path))).filter((entry) => entry.includes('.tmp-'))).toEqual([]);
+
+            // The same contents are still refused: an existing destination is never reused.
+            await expect(
+                writeCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] }, outputFile: outputPath, format: 'json' }),
+            ).rejects.toMatchObject({ code: 'CLI_OUTPUT_EXISTS' });
+            await symlink(path.join(root, 'elsewhere.json'), linkedPath);
+            await expect(writeCommandPayload(io, { payload: {}, outputFile: linkedPath, format: 'json' })).rejects.toMatchObject({
+                code: 'CLI_OUTPUT_SYMLINK_REJECTED',
+            });
+            expect((await readdir(root)).sort()).toEqual(['linked.json', 'result.json']);
         } finally {
             process.umask(originalUmask);
-            await rm(home, { recursive: true, force: true });
-        }
-    });
-
-    it('rejects a symlinked automatic cache root before creating directories in its target', async () => {
-        const root = await mkdtemp(path.join(tmpdir(), 'modem-output-cache-link-'));
-        const externalDirectory = path.join(root, 'external');
-        const linkedCacheHome = path.join(root, 'linked-cache');
-        await mkdir(externalDirectory);
-        await symlink(externalDirectory, linkedCacheHome, process.platform === 'win32' ? 'junction' : 'dir');
-        vi.stubEnv('XDG_CACHE_HOME', linkedCacheHome);
-        vi.stubEnv('MODEM_OUTPUT_BUDGET_BYTES', '1');
-        const io = createProcessCliIo(() => undefined);
-
-        try {
-            await expect(writeBoundedCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] } })).rejects.toMatchObject({
-                code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
-            });
-            await expect(stat(path.join(externalDirectory, 'modem'))).rejects.toMatchObject({ code: 'ENOENT' });
-        } finally {
             await rm(root, { recursive: true, force: true });
         }
     });

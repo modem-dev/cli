@@ -48,7 +48,6 @@ interface CliExitDetails {
     readonly fieldIssues?: readonly CliFieldIssue[];
     readonly nextStep?: CliNextStep;
     readonly outputAlreadyWritten?: boolean;
-    readonly outputExternalizationOutcome?: 'externalized' | 'failed';
     readonly failureStream?: 'stdout' | 'stderr';
     readonly cause?: unknown;
 }
@@ -74,7 +73,6 @@ export class CliExit extends Error {
     readonly fieldIssues: readonly CliFieldIssue[];
     readonly nextStep?: CliNextStep;
     readonly outputAlreadyWritten: boolean;
-    readonly outputExternalizationOutcome?: 'externalized' | 'failed';
     readonly failureStream: 'stdout' | 'stderr';
 
     constructor(message: string, exitCode: CliExitCode, details: CliExitDetails = {}) {
@@ -91,7 +89,6 @@ export class CliExit extends Error {
         this.fieldIssues = details.fieldIssues ?? [];
         this.nextStep = details.nextStep;
         this.outputAlreadyWritten = details.outputAlreadyWritten ?? false;
-        this.outputExternalizationOutcome = details.outputExternalizationOutcome;
         this.failureStream = details.failureStream ?? 'stdout';
     }
 }
@@ -99,11 +96,6 @@ export class CliExit extends Error {
 /** Copies a classified failure after native output has already represented it on a command stream. */
 export function markCliFailureOutputWritten(error: CliExit): CliExit {
     return copyCliFailure(error, { outputAlreadyWritten: true });
-}
-
-/** Records the result of the one automatic artifact attempt, preventing recursive receipt spilling. */
-export function markCliFailureOutputExternalization(error: CliExit, outcome: 'externalized' | 'failed'): CliExit {
-    return copyCliFailure(error, { outputExternalizationOutcome: outcome });
 }
 
 /** Routes a failure to stderr after a JSONL stream has started writing records to stdout. */
@@ -126,7 +118,6 @@ export function createAppliedLocalStateOutputFailure<Cause>(cause: Cause, outcom
         safeDetails,
         fieldIssues: cause.fieldIssues,
         nextStep: cause.nextStep,
-        outputExternalizationOutcome: cause.outputExternalizationOutcome,
         cause,
     });
 }
@@ -141,7 +132,6 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
     let retryAfter = replacement.retryAfter;
     let localState: z.infer<typeof appliedLocalStateDetailsSchema> | undefined;
     let mutationState: z.infer<typeof mutationOutcomeDetailsSchema> | undefined;
-    let artifact: unknown;
     let batch: unknown;
     let bodyOmitted = false;
     let current: unknown = original;
@@ -159,7 +149,6 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
         if (mutationState === undefined && currentMutationState.success) mutationState = currentMutationState.data;
         if (details.success) {
             bodyOmitted ||= details.data.body_omitted === true;
-            if (artifact === undefined && Object.hasOwn(details.data, 'artifact')) artifact = details.data.artifact;
             if (batch === undefined && Object.hasOwn(details.data, 'batch')) batch = details.data.batch;
         }
         current = current.cause;
@@ -167,7 +156,6 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
     if (
         localState === undefined &&
         mutationState === undefined &&
-        artifact === undefined &&
         batch === undefined &&
         nextStep === undefined &&
         idempotencyKey === undefined
@@ -178,7 +166,6 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
     const safeDetails = replacementDetails.success ? { ...replacementDetails.data } : {};
     if (localState !== undefined) Object.assign(safeDetails, localState);
     if (mutationState !== undefined) Object.assign(safeDetails, mutationState);
-    if (artifact !== undefined) safeDetails.artifact = artifact;
     if (batch !== undefined) safeDetails.batch = batch;
     if (bodyOmitted) safeDetails.body_omitted = true;
 
@@ -192,22 +179,13 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
         safeDetails,
         fieldIssues: replacement.fieldIssues,
         nextStep,
-        outputExternalizationOutcome: replacement.outputExternalizationOutcome,
         failureStream: replacement.failureStream,
         cause: replacement,
     });
 }
 
-/** The write outcome a failure's details report, or undefined when they report none. */
-export function readMutationOutcome(error: CliExit): z.infer<typeof mutationOutcomeDetailsSchema> | undefined {
-    return mutationOutcomeDetailsSchema.safeParse(error.safeDetails).data;
-}
-
 /** Copies a classified failure while changing only its output disposition. */
-function copyCliFailure(
-    error: CliExit,
-    output: Pick<CliExitDetails, 'failureStream' | 'outputAlreadyWritten' | 'outputExternalizationOutcome'>,
-): CliExit {
+function copyCliFailure(error: CliExit, output: Pick<CliExitDetails, 'failureStream' | 'outputAlreadyWritten'>): CliExit {
     return new CliExit(error.message, error.exitCode, {
         code: error.code,
         status: error.status,
@@ -219,7 +197,6 @@ function copyCliFailure(
         fieldIssues: error.fieldIssues,
         nextStep: error.nextStep,
         outputAlreadyWritten: output.outputAlreadyWritten ?? error.outputAlreadyWritten,
-        outputExternalizationOutcome: output.outputExternalizationOutcome ?? error.outputExternalizationOutcome,
         failureStream: output.failureStream ?? error.failureStream,
         cause: error,
     });
