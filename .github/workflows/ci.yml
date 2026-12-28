@@ -58,6 +58,36 @@ jobs:
             - name: Verify packed package
               run: node scripts/verify-pack.mjs
 
+    # The oldest Node.js that `engines` in package.json allows, pinned to the exact release so a dependency that
+    # needs a later one fails here. It tests what users run, the built executable: the unit tests start
+    # `bin/modem.js`, which imports TypeScript directly and needs a newer Node.js, so they run in `verify` only.
+    # The pack check runs there too: the package manager shim bundled with this Node.js cannot install the consumer.
+    oldest-node:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - name: Checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+              with:
+                  run_install: false
+
+            - name: Setup Node.js
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: '22.13.0'
+                  cache: pnpm
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: End-to-end tests (built CLI against a local fake server)
+              run: pnpm test:e2e
+
     # Runs the built CLI beside the real coding-agent CLIs, each in a throwaway HOME: what `modem mcp install`
     # writes must be what the real tool reads. The tools are installed at their latest version on purpose,
     # because drift in them is what this job exists to catch. No secret is used and nothing signs in.

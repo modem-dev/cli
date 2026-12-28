@@ -1,18 +1,29 @@
 # @modem-dev/cli
 
-[Modem](https://modem.dev) from the terminal, for people and for coding agents: set up an organization,
+[Modem](https://modem.ai) from the terminal, for people and for coding agents: set up an organization,
 ask the Modem agent about your customers, and query or update topics, companies and people.
+
+```bash
+npm install --global @modem-dev/cli
+modem init                                                 # sign in and set up
+modem ask "Which customers asked about SSO this month?"
+```
+
+Product documentation is at [modem.ai/docs](https://modem.ai/docs).
 
 ## Install
 
-You need Node.js 24 or newer and a Modem account.
+You need Node.js 22.13 or newer and a Modem account; [modem.ai](https://modem.ai) is where to get one.
 
 ```bash
 npm install --global @modem-dev/cli
 modem --version
 ```
 
-Upgrading from 0.2.0? [CHANGELOG.md](CHANGELOG.md) lists the breaking changes and how to migrate.
+Install it globally rather than running it through `npx`: the commands the CLI prints for you to run next all
+start with `modem`.
+
+Upgrading from 0.2.0? The [changelog](https://unpkg.com/@modem-dev/cli/CHANGELOG.md) lists the breaking changes and how to migrate.
 
 ## Set up
 
@@ -22,7 +33,7 @@ modem status    # where setup stands and what to do next
 ```
 
 On a terminal, `modem init` asks you what it needs and is safe to run again. Anywhere else it changes no setup
-and prints a [guide for a coding agent](skills/modem-cli/references/agent-setup.md): tell your agent "run
+and prints a [guide for a coding agent](https://unpkg.com/@modem-dev/cli/skills/modem-cli/references/agent-setup.md): tell your agent "run
 `modem init` and follow it".
 
 ## Commands
@@ -174,7 +185,8 @@ When a write fails without a clear answer, the failure shows an idempotency key.
 `--idempotency-key <key>`, and the change is not applied twice.
 
 Error codes, retries, batch results and limits are in the
-[command contract](skills/modem-cli/references/command-contract.md).
+[command contract](https://unpkg.com/@modem-dev/cli/skills/modem-cli/references/command-contract.md), which also ships in the package:
+`modem skill path` prints where.
 
 ## Profiles
 
@@ -226,11 +238,27 @@ CLI. With telemetry off it carries none of these.
 The CLI says so once, before the first event. `MODEM_TELEMETRY=0` or `DO_NOT_TRACK=1` turns it off, and it is
 always off with `MODEM_API_KEY`. A telemetry failure never changes a command's result.
 
-## Contributing
+## Troubleshooting
 
-[AGENTS.md](AGENTS.md) has the checks and rules, [docs/DESIGN.md](docs/DESIGN.md) the reasons behind the design,
-and [RELEASE.md](RELEASE.md) the release procedure.
+`modem status` reports what is set up and the next command to run. Start there.
+
+| What you see                                     | What to do                                                                                                     |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| Exit `2`, `CLI_AUTH_REQUIRED`                    | Run `modem auth login`, or set `MODEM_API_KEY`                                                                 |
+| `CLI_AUTH_REQUIRED` with reason `legacy_api_key` | 0.2.0 stored an API key in a file, which is no longer read. Put the key in `MODEM_API_KEY`, or sign in         |
+| `CLI_SIGN_IN_UNAVAILABLE`                        | This deployment has no browser sign-in. Set `MODEM_API_KEY`                                                    |
+| Exit `6`                                         | Nothing failed: a person or a run is not finished. Run the command in `next_steps`                             |
+| An agent's shell kills a waiting command         | Pass a `--timeout` shorter than the shell's limit; the command then exits `6` with the command that resumes it |
+| `CLI_HOME_REQUIRED`                              | Set `HOME`. With `MODEM_API_KEY` a sign-in needs no home directory                                             |
+| `--jq` fails to start                            | Install [jq](https://jqlang.org); the CLI runs the one on your `PATH`                                          |
+
+The stored sign-in is `~/.modem/credentials.json`. `modem auth logout` removes it.
+
+## Help
+
+Questions, bug reports and feedback: [support@modem.ai](mailto:support@modem.ai). Include `modem --version` and
+the failure's JSON (`--json`). The source repository is not public yet.
 
 ## License
 
-[MIT](LICENSE)
+MIT. The text is in `LICENSE` in the package.

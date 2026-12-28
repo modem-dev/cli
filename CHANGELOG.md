@@ -2,6 +2,12 @@
 
 Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the minor version.
 
+## Unreleased
+
+- Node.js 22.13 and newer is supported; 0.3.0 needed Node.js 24.
+- The README's links work from the npm page, and it gains a quick start, a troubleshooting table and
+  where to get help. The package's `homepage` and `bugs` fields point at the documentation and support address.
+
 ## 0.3.0 - 2026-12-28
 
 Changes are relative to 0.2.0, the last published version.

@@ -9,9 +9,9 @@
         "developer-tools",
         "modem"
     ],
-    "homepage": "https://modem.dev",
+    "homepage": "https://modem.ai/docs",
     "bugs": {
-        "url": "https://github.com/modem-dev/cli/issues"
+        "email": "support@modem.ai"
     },
     "license": "MIT",
     "repository": {
@@ -69,7 +69,7 @@
         "vitest": "5.1.2"
     },
     "engines": {
-        "node": ">=24"
+        "node": ">=22.13"
     },
     "packageManager": "pnpm@11.9.0",
     "modem": {

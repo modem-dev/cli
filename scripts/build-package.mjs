@@ -17,7 +17,7 @@ await build({
     packages: 'external',
     platform: 'node',
     format: 'esm',
-    target: 'node24',
+    target: 'node22',
     banner: { js: '#!/usr/bin/env node' },
     logLevel: 'info',
 });

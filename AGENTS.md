@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`@modem-dev/cli`: the `modem` command, for people at a terminal and for coding agents. Node 24, TypeScript, pnpm.
+`@modem-dev/cli`: the `modem` command, for people at a terminal and for coding agents. Node 22.13 or newer (developed on 24), TypeScript, pnpm.
 
 ## Working agreement
 
