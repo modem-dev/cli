@@ -67,6 +67,27 @@ describe('modem init: agent guide', () => {
         expect(AGENT_SETUP_GUIDE).not.toContain('.config/modem');
     });
 
+    it('creates the first automation as the person, through the MCP tool, and validates before it writes', () => {
+        // `automations create-public` accepts only an organization API key, so a person's sign-in gets 403 there.
+        expect(AGENT_SETUP_GUIDE).not.toContain('create-public');
+        const commands = AGENT_SETUP_GUIDE.split('\n').filter((line) => line.startsWith('    modem mcp call create_automation'));
+        expect(commands.map((line) => line.trim())).toEqual([
+            'modem mcp call create_automation --input @<file> --dry-run --json',
+            'modem mcp call create_automation --input @<file> --yes --json',
+        ]);
+        expect(AGENT_SETUP_GUIDE).toContain('never retry a create that may have succeeded');
+    });
+
+    it('puts the destination and schedule the person chose ahead of the template, before anything is created', () => {
+        const chosen = AGENT_SETUP_GUIDE.indexOf('What the person chose replaces what the template says');
+        const create = AGENT_SETUP_GUIDE.indexOf('modem mcp call create_automation --input @<file> --yes --json');
+        expect(chosen).toBeGreaterThan(-1);
+        expect(chosen).toBeLessThan(create);
+        // A template whose mode is `any` lets a run post somewhere other than the place the person named.
+        expect(AGENT_SETUP_GUIDE).toContain("mode `specific` and their destination, and drop the template's entries");
+        expect(AGENT_SETUP_GUIDE).toContain('go on only\nwhen they agree');
+    });
+
     it('names only commands and options that exist', () => {
         const harness = createCliHarness({ signedIn: false });
         const program = createModemCliCommand({ io: harness.io, fetchImplementation: harness.fake.fetch });

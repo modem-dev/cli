@@ -1,5 +1,6 @@
 import { chmod, lstat, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { FAKE_AUTOMATION_TOOLS } from '../testing/fake-modem.ts';
 import { createCliWorld, type CliProcessResult, type CliWorld } from './cli-process.ts';
 
 const SECRET_PATTERN = /fake_signature|fake_assertion|fake_refresh_token|cat_claim_/u;
@@ -116,7 +117,49 @@ describe('onboarding as a coding agent with no terminal', () => {
             mcpServers: { modem: { type: 'http', url: `${world.server.origin}/mcp` } },
         });
 
-        // 6. Confirm and use it.
+        // 6. A first automation from a template, created through the MCP tool as the person.
+        fake.tools = [...fake.tools, ...FAKE_AUTOMATION_TOOLS];
+        const templates = await run('automation-templates', 'list-templates', '--json');
+        expect(templates.envelope().data).toEqual([
+            expect.objectContaining({ slug: 'weekly-customer-digest', requiredIntegrations: ['slack'] }),
+        ]);
+        const template = (await run('automation-templates', 'get-template', 'weekly-customer-digest', '--json')).data();
+        expect(template).toMatchObject({ prompt: expect.any(String), schedule: { type: 'cron' }, modelLevel: 'med' });
+        expect((await run('mcp', 'tools', '--json')).data().tools).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ name: 'create_automation', effect: 'destructive' }),
+                expect.objectContaining({ name: 'list_automations', effect: 'read' }),
+            ]),
+        );
+        expect((await run('mcp', 'call', 'list_automations', '--json')).data()).toMatchObject({ structured_content: { automations: [] } });
+        const automationInput = path.join(world.project, 'automation.json');
+        await writeFile(
+            automationInput,
+            JSON.stringify({
+                name: template.name,
+                timezone: 'America/New_York',
+                schedule: template.schedule,
+                prompt: template.prompt,
+                modelLevel: template.modelLevel,
+                outputChannels: template.outputChannels,
+                sourceDefaultTaskSlug: template.slug,
+            }),
+        );
+        expect((await run('mcp', 'describe', 'create_automation', '--json')).exitCode).toBe(0);
+        const checked = await run('mcp', 'call', 'create_automation', '--input', `@${automationInput}`, '--dry-run', '--json');
+        expect(checked.data()).toMatchObject({ dry_run: true, sent: false, validation: { valid: true } });
+        expect(fake.automations).toEqual([]);
+        const created = await run('mcp', 'call', 'create_automation', '--input', `@${automationInput}`, '--yes', '--json');
+        expect(created.exitCode).toBe(0);
+        expect((await run('mcp', 'call', 'list_automations', '--json')).data()).toMatchObject({
+            structured_content: { automations: [{ name: 'Weekly customer digest', sourceDefaultTaskSlug: 'weekly-customer-digest' }] },
+        });
+        // A second create from the same template is refused, as Modem refuses a second copy.
+        const again = await run('mcp', 'call', 'create_automation', '--input', `@${automationInput}`, '--yes', '--json');
+        expect(again.envelope().error?.code).toBe('CLI_MCP_TOOL_ERROR');
+        expect(fake.automations).toHaveLength(1);
+
+        // 7. Confirm and use it.
         const after = await run('status', '--json');
         expect(after.data()).toMatchObject({
             ready: true,

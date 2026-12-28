@@ -230,6 +230,49 @@ const DEFAULT_TOOLS: readonly FakeTool[] = [
     },
 ];
 
+/** Modem's automation tools, as the server lists them for a person with `data:read` and `agent:invoke`. Off by default. */
+export const FAKE_AUTOMATION_TOOLS: readonly FakeTool[] = [
+    {
+        name: 'list_automations',
+        description: 'List every automation in the organization.',
+        inputSchema: { type: 'object', properties: { userId: { type: 'string' } }, additionalProperties: false },
+        annotations: { readOnlyHint: true },
+    },
+    {
+        name: 'create_automation',
+        description: 'Create an automation.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                name: { type: 'string', minLength: 1 },
+                timezone: { type: 'string', minLength: 1 },
+                schedule: { type: 'object' },
+                prompt: { type: 'string', minLength: 1 },
+                modelLevel: { type: 'string', enum: ['low', 'med', 'high'] },
+                outputChannels: { anyOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+                sourceDefaultTaskSlug: { type: 'string' },
+            },
+            required: ['name', 'timezone', 'schedule'],
+            additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+];
+
+/** The template `GET /v1/automation-templates/{slug}` serves, shaped as Modem's template detail. */
+const FAKE_AUTOMATION_TEMPLATE = {
+    slug: 'weekly-customer-digest',
+    name: 'Weekly customer digest',
+    subtitle: 'What customers asked about this week.',
+    requiredIntegrations: ['slack'],
+    description: 'Summarizes the week in customer conversations.',
+    prompt: '1. Read the topics customers raised this week.\n2. Post a short digest.',
+    schedule: { type: 'cron', expr: '0 9 * * 1' },
+    modelLevel: 'med',
+    outputChannels: [{ channel: 'slack', mode: 'any', destinations: null }],
+    relatedTemplates: [],
+};
+
 /** The fake's whole world. Tests reach in and change it; every field is plain data. */
 export class FakeModem {
     /** Time source; contract tests share the CLI's test clock so token expiry and device expiry line up. */
@@ -294,6 +337,8 @@ export class FakeModem {
     readonly revokedSessions: string[] = [];
     readonly claims: FakeClaim[] = [];
     readonly agentRuns: AgentRun[] = [];
+    /** Automations `create_automation` made, in order; `list_automations` returns them. */
+    readonly automations: CliProtocolObject[] = [];
     readonly #accessTokens = new Map<string, { readonly expiresAt: number; readonly audience: string; readonly session: FakeSession }>();
     readonly #assertions = new Map<string, { readonly expiresAt: number; readonly session: FakeSession }>();
     readonly #refreshTokens = new Map<string, FakeSession>();
@@ -664,6 +709,13 @@ export class FakeModem {
             return json({ ...identity, user: { ...this.person, role: organization.role, scopes: [] } });
         }
         if (url.pathname === '/v1/integrations' && request.method === 'GET') return this.#listIntegrations(url);
+        if (url.pathname === '/v1/automation-templates' && request.method === 'GET') {
+            const { slug, name, subtitle, requiredIntegrations } = FAKE_AUTOMATION_TEMPLATE;
+            return json({ data: [{ slug, name, subtitle, requiredIntegrations }], totalCount: 1, page: 1, limit: 50 });
+        }
+        if (url.pathname === `/v1/automation-templates/${FAKE_AUTOMATION_TEMPLATE.slug}` && request.method === 'GET') {
+            return json(FAKE_AUTOMATION_TEMPLATE);
+        }
         if (url.pathname === '/v1/topics' && request.method === 'GET') {
             return json({ data: [FAKE_TOPIC], totalCount: 1, page: 1, limit: 20 });
         }
@@ -809,6 +861,17 @@ export class FakeModem {
         if (name === 'modem_docs')
             return toolResult({ pages: [{ title: 'Getting started', url: 'https://modem.ai/docs/start' }] }, 'Getting started');
         if (name === 'update_topic') return toolResult({ updated: true, topicId: input.topicId ?? null }, 'Topic updated.');
+        if (name === 'list_automations')
+            return toolResult({ automations: [...this.automations] }, `${this.automations.length} automations.`);
+        if (name === 'create_automation') {
+            const slug = input.sourceDefaultTaskSlug;
+            if (slug !== undefined && this.automations.some((automation) => automation.sourceDefaultTaskSlug === slug)) {
+                return toolError('You already created an automation from this template. Delete or edit the existing automation instead.');
+            }
+            const automation = { ...input, id: `automation_${this.automations.length + 1}`, enabled: true };
+            this.automations.push(automation);
+            return toolResult(automation, 'Automation created.');
+        }
         return toolResult({ echoed: input }, JSON.stringify(input));
     }
 

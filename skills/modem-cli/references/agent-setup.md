@@ -18,7 +18,7 @@ a browser; you relay links and wait.
   in their browser.
 - A printed link, or exit 0 from a `--no-wait` command, is not evidence that the person finished.
   Only `modem status`, `modem auth status` and `modem integrations list` are evidence.
-- Check before you act: every step below is safe to repeat.
+- Check before you act: every step below is safe to repeat, except creating an automation in step 6.
 
 ## 1. See where setup stands
 
@@ -95,7 +95,52 @@ answers `state: "manual"`, nothing was run: run `data.manual_argv` instead. If i
 `modem mcp uninstall --host <host> --scope <scope>`, with the scope you installed at. Codex has user
 scope only. Ask before changing a repository the person shares with others.
 
-## 6. Confirm and use it
+## 6. Set up a first automation (optional)
+
+An automation runs the Modem agent on a schedule or when an event happens, and each run spends
+agent credits. Offer to set one up; skip this step if the person declines.
+
+    modem automation-templates list-templates --json
+
+Each row has `slug`, `name`, `subtitle` and `requiredIntegrations`. Show the person a few whose
+required integrations are connected, or take their own description of what to automate. For a
+template, read its `prompt`, `schedule`, `modelLevel` and `outputChannels`:
+
+    modem automation-templates get-template <slug> --json
+
+You create the automation through the Modem MCP server, as the person. If `modem mcp tools --json`
+does not list `create_automation` and `list_automations`, stop and tell the person. List what exists
+first; when an automation already does the job, offer to keep it instead of adding another:
+
+    modem mcp call list_automations --json
+
+Ask the person only what they must decide: where results go, their IANA timezone (such as
+`America/New_York`) if you do not know it, and the schedule if they want another one. Then write the
+input to a file with `name`, `timezone`, `schedule` and `prompt`. From a template, copy its `prompt`,
+`schedule`, `modelLevel` and `outputChannels` (Modem does not copy them for you) and set
+`sourceDefaultTaskSlug` to its slug. From a description, write a prompt that holds everything a run
+needs. `outputChannels` is a list of `{ "channel", "mode", "destinations" }`: mode `specific` needs
+`destinations` (Slack channel ids, which `modem channels list --json` gives as `sourceChannelId`, or
+email addresses), `any` lets the run choose, and leaving the field out lets each run decide.
+
+What the person chose replaces what the template says. When they name where results go, write one
+`outputChannels` entry with mode `specific` and their destination, and drop the template's entries: a
+template's `any` would let a run post somewhere else. When they give a schedule, use theirs. Before you
+create anything, tell the person the destination, schedule and timezone in the file, and go on only
+when they agree. Read the schema, check the input, then create:
+
+    modem mcp describe create_automation --json
+    modem mcp call create_automation --input @<file> --dry-run --json
+    modem mcp call create_automation --input @<file> --yes --json
+
+A repeat call creates a second automation, so never retry a create that may have succeeded: run
+`list_automations` again and look for it. An error saying the person or the organization already has
+an automation from this template means it exists. Report the automation as created only once
+`list_automations` shows it, with its name, its schedule in plain words, where it sends output and
+`https://app.modem.dev/<org-slug>/automations/<id>` (the slug is in `modem auth status --json`);
+otherwise report it as pending.
+
+## 7. Confirm and use it
 
     modem status --json
     modem ask "What are customers asking about this week?" --json
