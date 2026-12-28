@@ -4,6 +4,7 @@ import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY } from 
 import { MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
 import { createModemCliCommand } from '../program.ts';
+import { createCliHarness } from '../testing/cli-harness.ts';
 
 const apiDryRunPlanSchema = z
     .object({
@@ -42,6 +43,16 @@ function requireCliExit(cause: unknown): CliExit {
     return cause;
 }
 
+/** Decodes everything a raw response wrote to a pipe. */
+function readRawStdout(io: ReturnType<typeof createTestCliIo>): string {
+    return Buffer.concat(io.stdoutBytes).toString('utf8');
+}
+
+/** Decodes a request body the command sent. */
+function readSentBody(body: BodyInit | null | undefined): string {
+    return body instanceof Uint8Array ? Buffer.from(body).toString('utf8') : 'not sent as bytes';
+}
+
 /** Lists every file the command left under the CLI's cache directory. */
 function getCachePaths(io: ReturnType<typeof createTestCliIo>): string[] {
     return [...io.files.keys()].filter((filePath) => filePath.includes('/.cache/'));
@@ -63,19 +74,20 @@ describe('Modem API command', () => {
 
         expect(capturedRequest.url).toBe('https://api.modem.dev/v1/topics?source=cli&tag=one');
         expect(capturedRequest.init?.method).toBe('POST');
-        expect(capturedRequest.init?.body).toBe('{"name":"topic"}');
+        expect(readSentBody(capturedRequest.init?.body)).toBe('{"name":"topic"}');
         const headers = new Headers(capturedRequest.init?.headers);
         expect(headers.get('Authorization')).toBe(`Bearer ${TEST_CLI_API_KEY}`);
         expect(headers.get('Content-Type')).toBe('application/json');
         expect(headers.get('Idempotency-Key')).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
-        expect(io.stdout.join('')).toBe('{"created":true}\n');
-        expect(JSON.parse(io.stdout.join(''))).not.toHaveProperty('protocol_version');
+        expect(readRawStdout(io)).toBe('{"created":true}');
+        expect(JSON.parse(readRawStdout(io))).not.toHaveProperty('protocol_version');
         expect(io.stderr).toEqual([]);
     });
 
     it('streams successful raw reads directly to a reserved output file and returns a digest receipt', async () => {
         const io = createAuthenticatedTestCliIo();
         const streamedBody = `raw-${TEST_CLI_API_KEY}-bytes`;
+        const writtenBody = 'raw-[REDACTED]-bytes';
         const command = createModemCliCommand({
             io,
             fetchImplementation: async () =>
@@ -89,12 +101,12 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/export', '--output-file', 'export.bin']);
 
-        expect(io.files.get('/workspace/export.bin')).toBe(streamedBody);
+        expect(io.files.get('/workspace/export.bin')).toBe(writtenBody);
         const receipt = JSON.parse(io.stdout.join(''));
         expect(receipt).toMatchObject({
             path: '/workspace/export.bin',
             format: 'raw',
-            byte_count: Buffer.byteLength(streamedBody),
+            byte_count: Buffer.byteLength(writtenBody),
             sha256: expect.stringMatching(/^[0-9a-f]{64}$/u),
         });
         expect(receipt).not.toHaveProperty('protocol_version');
@@ -113,7 +125,7 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/topics']);
 
-        expect(io.stdout.join('')).toBe(`${responseBody}\n`);
+        expect(readRawStdout(io)).toBe(responseBody);
         expect(io.files.size).toBe(0);
     });
 
@@ -128,7 +140,7 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'GET', `/topics/${topicId}`, '--json']);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual(topic);
+        expect(JSON.parse(readRawStdout(io))).toEqual(topic);
         expect(io.stderr).toEqual([]);
     });
 
@@ -152,7 +164,7 @@ describe('Modem API command', () => {
             '--json',
         ]);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ matched: ['quarterly-export-timeouts', 'a'] });
+        expect(JSON.parse(readRawStdout(io))).toEqual({ matched: ['quarterly-export-timeouts', 'a'] });
     });
 
     it('returns created records that echo request body values intact', async () => {
@@ -174,7 +186,7 @@ describe('Modem API command', () => {
             '--json',
         ]);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ companies: [{ id: 'cmp_0', ...company }] });
+        expect(JSON.parse(readRawStdout(io))).toEqual({ companies: [{ id: 'cmp_0', ...company }] });
         expect(io.stderr).toEqual([]);
     });
 
@@ -200,7 +212,7 @@ describe('Modem API command', () => {
             description: 'long description '.repeat(4096),
         });
         const io = createAuthenticatedTestCliIo();
-        let sentBody: unknown;
+        let sentBody: BodyInit | null | undefined;
         const command = createModemCliCommand({
             io,
             fetchImplementation: async (_input, init) => {
@@ -211,8 +223,8 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'POST', '/records', '--data', requestBody]);
 
-        expect(sentBody).toBe(requestBody);
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ created: true });
+        expect(readSentBody(sentBody)).toBe(requestBody);
+        expect(JSON.parse(readRawStdout(io))).toEqual({ created: true });
     });
 
     it('redacts a reflected credential from successful terminal output', async () => {
@@ -224,7 +236,7 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--json']);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ reflected_value: 'Bearer [REDACTED]' });
+        expect(JSON.parse(readRawStdout(io))).toEqual({ reflected_value: 'Bearer [REDACTED]' });
         expect(io.stderr).toEqual([]);
     });
 
@@ -237,7 +249,7 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--header', 'X-Api-Key: caller-header-secret', '--json']);
 
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ reflected_value: '[REDACTED]' });
+        expect(JSON.parse(readRawStdout(io))).toEqual({ reflected_value: '[REDACTED]' });
         expect(io.stderr).toEqual([]);
     });
 
@@ -255,7 +267,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'GET', '/status', '--header', 'X-Api-Key: a', '--json']);
 
         expect(sentHeader).toBe('a');
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ status: 'active' });
+        expect(JSON.parse(readRawStdout(io))).toEqual({ status: 'active' });
     });
 
     it('redacts a reflected credential-shaped custom request header from live API failures', async () => {
@@ -293,28 +305,6 @@ describe('Modem API command', () => {
         writeCliFailure(io, error, 'json');
         expect(io.stdout.join('')).not.toContain(reflectedHeaderSecret);
         expect(JSON.stringify(error)).not.toContain(reflectedHeaderSecret);
-    });
-
-    it('redacts a percent-encoded sensitive header reflection before emitting the safe envelope', async () => {
-        const reflectedHeaderSecret = 'header/percent-secret';
-        const encodedSecret = encodeURIComponent(reflectedHeaderSecret);
-        const io = createAuthenticatedTestCliIo();
-        const command = createModemCliCommand({
-            io,
-            fetchImplementation: async () => Response.json({ message: `Rejected ${encodedSecret}` }, { status: 400 }),
-        });
-
-        const error = await command
-            .parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--header', `X-Api-Key: ${reflectedHeaderSecret}`])
-            .then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-        expect(error).toMatchObject({ message: 'Rejected [REDACTED]', outputAlreadyWritten: false });
-        expect(io.stdoutBytes).toEqual([]);
-        if (!(error instanceof CliExit)) throw new Error('Expected encoded-header failure to be a CliExit');
-        writeCliFailure(io, error);
-        expect(io.stdout.join('')).not.toContain(encodedSecret);
     });
 
     it('retains each repeated sensitive header value before Headers combines them', async () => {
@@ -383,50 +373,6 @@ describe('Modem API command', () => {
         expect(io.stdoutBytes).toEqual([]);
         expect(io.stdout.join('')).not.toContain('\u001B');
         expect(io.stdout.join('')).toContain('\\u001b]52');
-    });
-
-    it('fails closed when malformed JSON contains an escaped sensitive header value', async () => {
-        const reflectedSecret = 'malformed-secret';
-        const escapedSecret = [...reflectedSecret]
-            .map((character) => `\\u${character.codePointAt(0)?.toString(16).padStart(4, '0')}`)
-            .join('');
-        const io = createAuthenticatedTestCliIo();
-        const command = createModemCliCommand({
-            io,
-            fetchImplementation: async () =>
-                new Response(`{"message":"${escapedSecret}"`, {
-                    status: 400,
-                    headers: { 'Content-Type': 'application/json' },
-                }),
-        });
-
-        const error = await command
-            .parseAsync(['node', 'modem', 'api', 'GET', '/malformed', '--header', `X-Api-Key: ${reflectedSecret}`])
-            .then(
-                () => undefined,
-                (cause: unknown) => cause,
-            );
-        expect(error).toBeInstanceOf(CliExit);
-        expect(io.stdoutBytes).toEqual([]);
-        expect(io.stdout).toEqual([]);
-    });
-
-    it('fails closed when an HTTP error reflects lowercase percent escapes of a sensitive header value', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const command = createModemCliCommand({
-            io,
-            fetchImplementation: async () =>
-                new Response('Rejected header%2fvalue%2fsecret', {
-                    status: 400,
-                    headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-                }),
-        });
-
-        await expect(
-            command.parseAsync(['node', 'modem', 'api', 'GET', '/reflect', '--header', 'X-Api-Key: header/value/secret']),
-        ).rejects.toMatchObject({ status: 400, outputAlreadyWritten: false } satisfies Partial<CliExit>);
-        expect(io.stdoutBytes).toEqual([]);
-        expect(io.stdout).toEqual([]);
     });
 
     it('does not mark an ambiguous non-idempotent mutation transport failure retryable', async () => {
@@ -499,7 +445,7 @@ describe('Modem API command', () => {
         await command.parseAsync(['node', 'modem', 'api', 'POST', 'topics', '--data', '-']);
 
         expect(io.stdinReads.count).toBe(1);
-        expect(requestBody).toBe('{"name":"stdin topic"}');
+        expect(readSentBody(requestBody)).toBe('{"name":"stdin topic"}');
     });
 
     it('treats a truly empty successful response body as absent output, not a literal null', async () => {
@@ -511,7 +457,7 @@ describe('Modem API command', () => {
 
         await command.parseAsync(['node', 'modem', 'api', 'DELETE', '/topics/1']);
 
-        expect(io.stdout.join('')).toBe('');
+        expect(io.stdout.join('') + readRawStdout(io)).toBe('');
         expect(io.stderr).toEqual([]);
     });
 
@@ -614,20 +560,6 @@ describe('Modem API command', () => {
 
         await expect(command.parseAsync(['node', 'modem', 'api', ...arguments_, '--dry-run', '--json'])).rejects.toThrow(expectedMessage);
         expect(fetchCalls).toBe(0);
-        expect(io.files.size).toBe(0);
-    });
-
-    it('preserves canonical header-limit errors during dry-run', async () => {
-        const io = createTestCliIo();
-        const command = createModemCliCommand({ io, fetchImplementation: async () => new Response() });
-        const headerArguments = Array.from({ length: 65 }, () => ['--header', 'X-Test: value']).flat();
-
-        await expect(
-            command.parseAsync(['node', 'modem', 'api', 'POST', '/topics', ...headerArguments, '--dry-run', '--json']),
-        ).rejects.toMatchObject({
-            code: 'CLI_REQUEST_HEADERS_TOO_MANY',
-            exitCode: 3,
-        });
         expect(io.files.size).toBe(0);
     });
 
@@ -908,8 +840,8 @@ describe('Modem API command', () => {
         // One request each: a mutation makes no other API call.
         expect(requests).toHaveLength(2);
         expect(requests[1]?.url).toBe(requests[0]?.url);
-        expect(requests[1]?.init?.body).toBe('{"name":"Slow exports"}');
-        expect(requests[1]?.init?.body).toBe(requests[0]?.init?.body);
+        expect(readSentBody(requests[1]?.init?.body)).toBe('{"name":"Slow exports"}');
+        expect(requests[1]?.init?.body).toEqual(requests[0]?.init?.body);
         expect(new Headers(requests[1]?.init?.headers).get('X-Trace-Id')).toBe('abc123');
         expect(new Headers(requests[1]?.init?.headers).get('Idempotency-Key')).toBe(sentKey);
         expect(getCachePaths(io)).toEqual([]);
@@ -1055,9 +987,14 @@ describe('Modem API command', () => {
         const baseIo = createAuthenticatedTestCliIo();
         const io = {
             ...baseIo,
-            writeFile: async (filePath: string, contents: string, options?: { mode?: number }) => {
-                if (filePath.endsWith('result.json')) throw new Error('disk failed');
-                await baseIo.writeFile(filePath, contents, options);
+            stageFile: async (filePath: string) => {
+                const staged = await baseIo.stageFile(filePath);
+                return {
+                    ...staged,
+                    publish: async () => {
+                        throw new Error('disk failed');
+                    },
+                };
             },
         };
         const command = createModemCliCommand({
@@ -1099,9 +1036,14 @@ describe('Modem API command', () => {
         const originalFilePaths = [...baseIo.files.keys()].sort();
         const io = {
             ...baseIo,
-            writeFile: async (filePath: string, contents: string, options?: { mode?: number }) => {
-                if (filePath.endsWith('result.json')) throw new Error('disk failed');
-                await baseIo.writeFile(filePath, contents, options);
+            stageFile: async (filePath: string) => {
+                const staged = await baseIo.stageFile(filePath);
+                return {
+                    ...staged,
+                    publish: async () => {
+                        throw new Error('disk failed');
+                    },
+                };
             },
         };
         const command = createModemCliCommand({
@@ -1161,9 +1103,21 @@ describe('Modem API command', () => {
         await expect(command.parseAsync(['node', 'modem', 'api', '--help'])).rejects.toMatchObject({ exitCode: 0 });
 
         expect(io.stdout.join('')).toContain('--format <format>');
-        expect(io.stdout.join('')).toContain('json or pretty');
-        expect(io.stdout.join('')).not.toContain('json, pretty, or jsonl');
+        expect(io.stdout.join('')).toContain('text, json, or pretty');
+        expect(io.stdout.join('')).not.toContain('jsonl');
         expect(io.stdout.join('')).not.toContain('--base-url');
         expect(io.stdout.join('')).not.toContain('--api-key-file');
+    });
+});
+
+describe('modem api: an output file that cannot be created', () => {
+    it.each(['notes.txt/out.json', '~/out.json'])('refuses %s before the write is sent', async (outputFile) => {
+        const harness = createCliHarness({ io: { files: { '/workspace/notes.txt': 'x' } } });
+
+        const result = await harness.run('api', 'POST', '/topics', '--data', '{}', '--output-file', outputFile, '--json');
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error?.code).toBe('CLI_OUTPUT_PATH_INVALID');
+        expect(harness.fake.requests).toEqual([]);
     });
 });

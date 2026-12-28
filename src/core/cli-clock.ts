@@ -4,14 +4,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 export interface CliClock {
     /** Milliseconds since the Unix epoch. */
     now(): number;
-    /** Resolves after `milliseconds` have passed. */
-    sleep(milliseconds: number): Promise<void>;
+    /** Resolves after `milliseconds` have passed; `signal` releases the timer early. */
+    sleep(milliseconds: number, signal?: AbortSignal): Promise<void>;
 }
 
 /** The real clock every production command uses. */
 export const SYSTEM_CLI_CLOCK: CliClock = {
     now: () => Date.now(),
-    sleep: async (milliseconds) => {
-        await delay(milliseconds);
+    sleep: async (milliseconds, signal) => {
+        await delay(milliseconds, undefined, { signal });
     },
 };

@@ -6,20 +6,44 @@ import { createProcessCliIo } from '../output/cli-output.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import { resolveApiRequestBody } from './request-body.ts';
 
+/** Resolves a body and decodes it, for the cases that are about its text. */
+async function resolveBodyText(...args: Parameters<typeof resolveApiRequestBody>): Promise<string | undefined> {
+    const body = await resolveApiRequestBody(...args);
+    return body === undefined ? undefined : Buffer.from(body).toString('utf8');
+}
+
 describe('resolveApiRequestBody', () => {
+    it('carries a file that is not UTF-8 unchanged, and refuses it as JSON', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-body-bytes-'));
+        const bytes = Buffer.from([0xff, 0xfe, 0x00, 0x80, 0x41]);
+        const io = createProcessCliIo(() => undefined);
+        try {
+            await writeFile(path.join(root, 'body.bin'), bytes);
+            const data = `@${path.join(root, 'body.bin')}`;
+
+            const body = await resolveApiRequestBody(data, 'POST', new Headers({ 'Content-Type': 'application/octet-stream' }), io);
+
+            expect(Buffer.from(body ?? [])).toEqual(bytes);
+            await writeFile(path.join(root, 'body.bin'), Buffer.from([0x22, 0xff, 0x22]));
+            await expect(resolveApiRequestBody(data, 'POST', new Headers(), io)).rejects.toThrow('Request body must be valid JSON');
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
     it('preserves literal, file, and stdin body text', async () => {
         const io = createTestCliIo({ files: { 'body.json': '{ "file": true }\n' }, stdin: '{"stdin":true}\n' });
 
-        await expect(resolveApiRequestBody('{"literal":true}', 'POST', new Headers(), io)).resolves.toBe('{"literal":true}');
-        await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io)).resolves.toBe('{ "file": true }\n');
-        await expect(resolveApiRequestBody('-', 'POST', new Headers(), io)).resolves.toBe('{"stdin":true}\n');
+        await expect(resolveBodyText('{"literal":true}', 'POST', new Headers(), io)).resolves.toBe('{"literal":true}');
+        await expect(resolveBodyText('@body.json', 'POST', new Headers(), io)).resolves.toBe('{ "file": true }\n');
+        await expect(resolveBodyText('-', 'POST', new Headers(), io)).resolves.toBe('{"stdin":true}\n');
     });
 
     it('accepts exact-limit raw stdin and rejects the next byte', async () => {
         const exactBody = 'a'.repeat(MAX_REQUEST_INPUT_BYTES);
         const headers = new Headers({ 'Content-Type': 'text/plain' });
 
-        await expect(resolveApiRequestBody('-', 'POST', headers, createTestCliIo({ stdin: exactBody }))).resolves.toBe(exactBody);
+        await expect(resolveBodyText('-', 'POST', headers, createTestCliIo({ stdin: exactBody }))).resolves.toBe(exactBody);
         await expect(resolveApiRequestBody('-', 'POST', headers, createTestCliIo({ stdin: `${exactBody}a` }))).rejects.toMatchObject({
             code: 'CLI_REQUEST_INPUT_TOO_LARGE',
             exitCode: 3,
@@ -39,7 +63,7 @@ describe('resolveApiRequestBody', () => {
         }
 
         const textHeaders = new Headers({ 'Content-Type': 'text/plain' });
-        await expect(resolveApiRequestBody('not json', 'POST', textHeaders, createTestCliIo())).resolves.toBe('not json');
+        await expect(resolveBodyText('not json', 'POST', textHeaders, createTestCliIo())).resolves.toBe('not json');
         expect(textHeaders.get('Content-Type')).toBe('text/plain');
     });
 
@@ -78,14 +102,19 @@ describe('resolveApiRequestBody', () => {
     });
 
     it('fails locally for an empty or missing body file and invalid implicit JSON', async () => {
-        await expect(resolveApiRequestBody('@', 'POST', new Headers(), createTestCliIo())).rejects.toThrow(
-            'Body file path cannot be empty',
-        );
-        await expect(resolveApiRequestBody('@missing.json', 'POST', new Headers(), createTestCliIo())).rejects.toThrow(
-            'Body file could not be read: missing.json',
-        );
-        await expect(resolveApiRequestBody('invalid', 'POST', new Headers(), createTestCliIo())).rejects.toThrow(
-            'Request body must be valid JSON for the selected Content-Type',
-        );
+        await expect(resolveApiRequestBody('@', 'POST', new Headers(), createTestCliIo())).rejects.toMatchObject({
+            code: 'CLI_INPUT_FILE_PATH_EMPTY',
+            exitCode: 3,
+        });
+        await expect(resolveApiRequestBody('@missing.json', 'POST', new Headers(), createTestCliIo())).rejects.toMatchObject({
+            code: 'CLI_INPUT_UNREADABLE',
+            exitCode: 3,
+            message: 'The input file could not be read: missing.json',
+        });
+        await expect(resolveApiRequestBody('invalid', 'POST', new Headers(), createTestCliIo())).rejects.toMatchObject({
+            code: 'CLI_INPUT_JSON_INVALID',
+            exitCode: 3,
+            message: 'Request body must be valid JSON for the selected Content-Type',
+        });
     });
 });

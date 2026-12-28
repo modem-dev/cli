@@ -2,29 +2,32 @@ import { performance } from 'node:perf_hooks';
 import { z } from 'zod';
 import {
     CliExit,
-    createAuthenticationNextStep,
+    createRejectedCredentialRecovery,
     mapHttpStatusToExitCode,
     type CliFieldIssue,
     type CliNextStep,
 } from '../core/cli-errors.ts';
 import {
+    isJsonDeeperThan,
+    MAX_JSON_DEPTH,
     parseDecodedJsonText,
     redactDecodedJsonSecrets,
     redactKnownSecretText,
+    redactSecretBytes,
     sanitizeResponseContentType,
     summarizeOpaqueBody,
+    type DecodedJsonObject,
     type DecodedJsonValue,
     type OpaqueBodySummary,
 } from '../safety/secret-redaction.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { decodeUtf8Prefix } from '../safety/utf8-prefix.ts';
-import type { CliFetch, CliHttpResponse } from './http-contracts.ts';
+import type { CliHttpResponse, CliSessionFetch } from './http-contracts.ts';
 
 const MAX_SAFE_ERROR_DETAILS_BYTES = 16_384;
 const MAX_SAFE_ERROR_PRESENTATION_STRING_BYTES = 1_024;
 const MAX_SAFE_FIELD_ISSUES = 100;
 const MAX_SAFE_FIELD_ISSUE_BYTES = 16_384;
-const SENSITIVE_FIELD_NAME_PATTERN = /(?:api[_-]?key|authorization|cookie|credential|password|secret|token)/iu;
 const TRUNCATED_FIELD_ISSUE: CliFieldIssue = {
     path: '/',
     message: 'Additional server validation issues were omitted',
@@ -34,22 +37,35 @@ const TRUNCATED_FIELD_ISSUE: CliFieldIssue = {
 export const MAX_HTTP_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
 /** Maximum successful response body streamed to a raw output file. */
 export const MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES = 1024 * 1024 * 1024;
-/** Maximum wait for the API to return response headers. */
-export const HTTP_RESPONSE_HEADER_TIMEOUT_MS = 30_000;
+/** Maximum wait for response headers once a request has been sent, not counting the time to upload its body. */
+const HTTP_RESPONSE_HEADER_TIMEOUT_MS = 30_000;
+/**
+ * Maximum wait for a session to obtain or renew the credential a request needs. The session bounds each of its own
+ * steps and names the one that failed: a sign-in request takes at most 20 seconds and a wait for the credential lock
+ * 28, and renewing a sign-in can take four requests and two waits. This is past their sum, for a step that hangs
+ * without a deadline of its own.
+ */
+const HTTP_CREDENTIAL_TIMEOUT_MS = 180_000;
+/**
+ * Slowest upload waited for. `fetch` does not report when a body has been sent, so the wait for headers is
+ * extended by the time the body takes at this rate: about four minutes for the largest one.
+ */
+const MINIMUM_UPLOAD_BYTES_PER_SECOND = 64 * 1024;
 /** Maximum idle wait between response body chunks. */
-export const HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS = 30_000;
+const HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS = 30_000;
 /** Absolute deadline for consuming one response body after its headers arrive. */
-export const HTTP_RESPONSE_BODY_TOTAL_TIMEOUT_MS = 5 * 60_000;
+const HTTP_RESPONSE_BODY_TOTAL_TIMEOUT_MS = 5 * 60_000;
+/** The API's error envelope. Each field stands alone: one of an unexpected type is absent, and the rest are still read. */
 const apiErrorBodySchema = z.object({
-    code: z.string().optional(),
-    message: z.string().optional(),
+    code: z.string().optional().catch(undefined),
+    message: z.string().optional().catch(undefined),
     data: z
         .object({
-            fieldErrors: z.record(z.string(), z.array(z.string())).optional(),
-            formErrors: z.array(z.string()).optional(),
+            fieldErrors: z.record(z.string(), z.array(z.string()).catch([])).optional().catch(undefined),
+            formErrors: z.array(z.string()).optional().catch(undefined),
         })
-        .passthrough()
-        .optional(),
+        .optional()
+        .catch(undefined),
 });
 
 interface SafeApiErrorEnvelope {
@@ -62,19 +78,14 @@ interface SafeErrorBodyOmission extends OpaqueBodySummary {
     readonly omission_reason: 'safe_error_body_limit';
 }
 
-type SafeErrorDetails = DecodedJsonValue | OpaqueBodySummary | SafeErrorBodyOmission | undefined;
-
-/** Parses the recursive JSON values already-redacted failure details are made of. */
-const decodedJsonValueSchema: z.ZodType<DecodedJsonValue> = z.lazy(() =>
-    z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(decodedJsonValueSchema), z.record(z.string(), decodedJsonValueSchema)]),
-);
-
-/** Parses the keyed failure details a credential reason can be recorded beside. */
-const keyedSafeErrorDetailsSchema = z.record(z.string(), decodedJsonValueSchema);
+type SafeErrorObject = DecodedJsonObject | OpaqueBodySummary | SafeErrorBodyOmission;
+type SafeErrorDetails = DecodedJsonValue | SafeErrorObject | undefined;
 
 /** A 401's safe details: the credential reason beside whatever safe facts the response body yielded. */
 interface RejectedAuthDetails {
     readonly reason: 'rejected';
+    /** Where the refused credential came from, when that is not the stored sign-in. */
+    readonly source?: 'environment';
     readonly [name: string]: DecodedJsonValue | undefined;
 }
 
@@ -93,16 +104,18 @@ interface ClassifiedApiExitDetails {
 // The transport's shapes live in `http-contracts.ts` so the dependency-injection seam and the output
 // layer can depend on them without dragging in this module. Re-exported here so callers that also
 // use `sendApiRequest` / `classifyApiResponse` import everything from one place.
-export type { CliFetch, CliHttpResponse } from './http-contracts.ts';
+export type { CliHttpResponse } from './http-contracts.ts';
 
 export interface ClassifyApiResponseOptions {
     readonly secrets?: readonly string[];
+    /** The kind of credential the request carried, which decides how to recover when it is refused. */
+    readonly credentialKind?: 'api_key' | 'person';
     readonly idempotencyKey?: string;
     /** Disables retryability itself when repeating an ambiguous mutation could duplicate a side effect. */
     readonly allowRetry?: boolean;
 }
 
-interface SendApiRequestOptions {
+export interface SendApiRequestOptions {
     /** Streams successful response chunks to a staged sink instead of retaining them in memory. */
     readonly successfulBodyWriter?: (chunk: Uint8Array) => Promise<void>;
     /** Bounds successful response bytes written to a streaming sink without raising the buffered failure limit. */
@@ -127,9 +140,9 @@ export function parseApiResponseBody(headers: Headers, rawText: string): Decoded
     }
 }
 
-/** Performs one manual-redirect request with bounded headers/body reads and secret-safe failures. */
+/** Performs one manual-redirect request with bounded sign-in, upload, header and body waits and secret-safe failures. */
 export async function sendApiRequest(
-    fetchImplementation: CliFetch,
+    fetchImplementation: CliSessionFetch,
     requestUrl: URL,
     init: RequestInit,
     options: SendApiRequestOptions = {},
@@ -146,10 +159,12 @@ export async function sendApiRequest(
 
     let response: Response;
     try {
-        response = await waitForResponseHeaders(
-            fetchImplementation(requestUrl, { ...init, redirect: 'manual', signal: controller.signal }),
+        response = await fetchResponseHeaders(
+            fetchImplementation,
+            requestUrl,
+            { ...init, redirect: 'manual', signal: controller.signal },
             controller,
-            headerTimeoutMs,
+            headerTimeoutMs + measureUploadAllowanceMs(init.body),
             options.retryableTransportFailure ?? false,
         );
     } catch (cause) {
@@ -165,26 +180,31 @@ export async function sendApiRequest(
     try {
         if (options.successfulBodyWriter !== undefined && mapHttpStatusToExitCode(response.status) === 0) {
             const maximumSuccessfulBodyBytes = options.maximumSuccessfulBodyBytes ?? maximumBodyBytes;
-            await writeResponseBodyToSink(
+            await consumeResponseBody(
                 response,
                 maximumSuccessfulBodyBytes,
                 bodyIdleTimeoutMs,
                 bodyTotalTimeoutMs,
                 controller,
-                options.successfulBodyWriter,
                 options.retryableTransportFailure ?? false,
+                options.successfulBodyWriter,
             );
             return { status: response.status, headers: response.headers, rawText: '', parsedBody: undefined };
         }
-        const rawBytes = await readBoundedResponseBytes(
+        const chunks: Uint8Array[] = [];
+        await consumeResponseBody(
             response,
             maximumBodyBytes,
             bodyIdleTimeoutMs,
             bodyTotalTimeoutMs,
             controller,
             options.retryableTransportFailure ?? false,
+            async (chunk) => {
+                chunks.push(chunk);
+            },
         );
-        const rawText = Buffer.from(rawBytes).toString('utf8');
+        const rawBytes = Buffer.concat(chunks);
+        const rawText = rawBytes.toString('utf8');
         return {
             status: response.status,
             headers: response.headers,
@@ -208,71 +228,62 @@ export async function sendApiRequest(
 export function classifyApiResponse(response: CliHttpResponse, options: ClassifyApiResponseOptions = {}): CliHttpResponse {
     const exitCode = mapHttpStatusToExitCode(response.status);
     const secrets = options.secrets ?? [];
-    if (exitCode === 0) return sanitizeSuccessfulApiResponse(response, secrets);
+    if (exitCode === 0) {
+        return { ...redactApiResponseBody(response, secrets), headers: sanitizeResponseHeaders(response.headers, secrets) };
+    }
 
-    const decodedBody = decodeClassifiedApiResponseBody(response);
-    const decodedSafeDetails = createSafeErrorDetails(response, decodedBody, secrets);
-    const serializedSafeDetails = decodedBody === undefined ? undefined : JSON.stringify(decodedSafeDetails);
-    const safeDetails =
-        serializedSafeDetails !== undefined && Buffer.byteLength(serializedSafeDetails) > MAX_SAFE_ERROR_DETAILS_BYTES
-            ? {
-                  ...summarizeOpaqueBody(response.headers, response.rawBytes ?? response.rawText, secrets),
-                  omission_reason: 'safe_error_body_limit',
-              }
-            : decodedSafeDetails;
-    const serverError = createSafeServerError(decodedBody, secrets);
+    const { parsedBody } = response;
+    const safeDetails = createSafeErrorDetails(response, secrets);
+    const serverError = createSafeServerError(parsedBody, secrets);
     const retryable = options.allowRetry !== false && isRetryableHttpStatus(response.status);
     const retryAfter = sanitizeResponseMetadata(response.headers.get('retry-after'), secrets);
     const requestId = sanitizeResponseMetadata(response.headers.get('request-id') ?? response.headers.get('x-request-id'), secrets);
 
-    // A normal-command server 401 is the single public rejected-credential state. Raw `modem api` still
-    // preserves byte-faithful bytes: its wrapper writes the response body and reuses only the exit status.
-    const isRejectedAuth = response.status === 401;
+    // A normal-command server 401 is the single public rejected-credential state. `modem api`
+    // prints the response body itself and takes only the exit code from this failure.
+    const rejectedCredential = response.status === 401 ? createRejectedCredentialRecovery(options.credentialKind ?? 'person') : undefined;
     const exitDetails: ClassifiedApiExitDetails = {
-        code: isRejectedAuth ? 'CLI_AUTH_REQUIRED' : (serverError?.code ?? `HTTP_${response.status}`),
+        code: rejectedCredential !== undefined ? 'CLI_AUTH_REQUIRED' : (serverError?.code ?? `HTTP_${response.status}`),
         status: response.status,
         retryAfter,
         requestId,
         fieldIssues: serverError?.fieldIssues,
-        nextStep: isRejectedAuth ? createAuthenticationNextStep() : undefined,
+        nextStep: rejectedCredential?.nextStep,
     };
     if (retryable) exitDetails.retryable = true;
     if (retryable && options.idempotencyKey !== undefined) exitDetails.idempotencyKey = options.idempotencyKey;
-    if (isRejectedAuth) exitDetails.safeDetails = createRejectedAuthDetails(safeDetails);
-    else if (safeDetails !== undefined) exitDetails.safeDetails = safeDetails;
+    if (rejectedCredential !== undefined) {
+        const source = options.credentialKind === 'api_key' ? 'environment' : undefined;
+        exitDetails.safeDetails = createRejectedAuthDetails(safeDetails, source);
+    } else if (safeDetails !== undefined) exitDetails.safeDetails = safeDetails;
 
-    throw new CliExit(serverError?.message ?? `API request failed with status ${response.status}`, exitCode, exitDetails);
+    const message = rejectedCredential?.message ?? serverError?.message ?? `API request failed with status ${response.status}`;
+    throw new CliExit(message, exitCode, exitDetails);
 }
 
-/** Revalidates the raw JSON text behind a classifier response instead of trusting its unknown parsed-body seam. */
-function decodeClassifiedApiResponseBody(response: CliHttpResponse): DecodedJsonValue | undefined {
-    if (response.parsedBody === undefined) return undefined;
-    try {
-        return parseDecodedJsonText(response.rawText);
-    } catch {
-        return undefined;
-    }
+/** Replaces the secrets that occur in a response's body, returning `response` itself when none does. */
+export function redactApiResponseBody(response: CliHttpResponse, secrets: readonly string[]): CliHttpResponse {
+    const rawBytes = response.rawBytes ?? Buffer.from(response.rawText);
+    const redactedBytes = redactSecretBytes(rawBytes, secrets);
+    const parsedBody = response.parsedBody === undefined ? undefined : redactDecodedJsonSecrets(response.parsedBody, secrets);
+    if (redactedBytes === rawBytes && parsedBody === response.parsedBody) return response;
+    // A secret in decoded JSON may be spelled there with any escapes, so that body is serialized again without it.
+    const safeBytes = parsedBody === response.parsedBody ? redactedBytes : Buffer.from(JSON.stringify(parsedBody));
+    return { ...response, rawBytes: safeBytes, rawText: Buffer.from(safeBytes).toString('utf8'), parsedBody };
 }
 
-/** Exact-secret redacts every successful response field that can reach terminal or file output. */
-function sanitizeSuccessfulApiResponse(response: CliHttpResponse, secrets: readonly string[]): CliHttpResponse {
-    const decodedBody = decodeClassifiedApiResponseBody(response);
-    const safeHeaders = new Headers(response.headers);
+/** Redacts and bounds the response headers that can reach output, dropping what is unusable. */
+export function sanitizeResponseHeaders(headers: Headers, secrets: readonly string[]): Headers {
+    const safeHeaders = new Headers(headers);
     for (const name of ['request-id', 'x-request-id', 'retry-after']) {
-        const safeValue = sanitizeResponseMetadata(response.headers.get(name), secrets);
+        const safeValue = sanitizeResponseMetadata(headers.get(name), secrets);
         if (safeValue === undefined) safeHeaders.delete(name);
         else safeHeaders.set(name, safeValue);
     }
-    const safeContentType = sanitizeResponseContentType(response.headers, secrets);
+    const safeContentType = sanitizeResponseContentType(headers, secrets);
     if (safeContentType === undefined) safeHeaders.delete('content-type');
     else safeHeaders.set('content-type', safeContentType);
-
-    return {
-        status: response.status,
-        headers: safeHeaders,
-        rawText: redactKnownSecretText(response.rawText, secrets),
-        parsedBody: decodedBody === undefined ? undefined : redactDecodedJsonSecrets(decodedBody, secrets),
-    };
+    return safeHeaders;
 }
 
 /** Parses the typed API error envelope from the original body and redacts every retained string. */
@@ -282,38 +293,42 @@ function createSafeServerError(decodedBody: DecodedJsonValue | undefined, secret
 
     const { code, message, data } = parsedError.data;
     const safeError: SafeApiErrorEnvelope = {
-        code: code === undefined ? undefined : sanitizeServerErrorText(code, secrets),
+        code: code === undefined ? undefined : sanitizeServerErrorMessage(code, secrets),
         message: message === undefined ? undefined : sanitizeServerErrorMessage(message, secrets),
         fieldIssues: collectServerFieldIssues(data, secrets),
     };
     return safeError;
 }
 
-/** Recursively redacts a decoded JSON error; opaque and malformed bodies are represented only by digest metadata. */
-function createSafeErrorDetails(
-    response: CliHttpResponse,
-    decodedBody: DecodedJsonValue | undefined,
-    secrets: readonly string[],
-): SafeErrorDetails {
-    if (decodedBody !== undefined) return redactDecodedJsonSecrets(decodedBody, secrets);
-    if (response.rawText === '') return undefined;
-    return summarizeOpaqueBody(response.headers, response.rawBytes ?? response.rawText, secrets);
+/** Keeps a JSON error whole without its secrets; an opaque, oversized or absurdly nested one is only summarized. */
+function createSafeErrorDetails(response: CliHttpResponse, secrets: readonly string[]): SafeErrorDetails {
+    const { parsedBody } = response;
+    if (parsedBody === undefined && response.rawText === '') return undefined;
+    const summary = summarizeOpaqueBody(response.headers, response.rawBytes ?? response.rawText, secrets);
+    if (parsedBody === undefined) return summary;
+    if (!isJsonDeeperThan(parsedBody, MAX_JSON_DEPTH)) {
+        const safeBody = redactDecodedJsonSecrets(parsedBody, secrets);
+        if (Buffer.byteLength(JSON.stringify(safeBody)) <= MAX_SAFE_ERROR_DETAILS_BYTES) return safeBody;
+    }
+    return { ...summary, omission_reason: 'safe_error_body_limit' };
 }
 
 /**
  * Names the rejected-credential reason without discarding the response's own safe failure diagnostics.
  *
- * Section 11 adds `reason` to a 401; it does not narrow the failure protocol, so the already-redacted body
- * facts survive under the same keys every other status uses. `reason` is written last so a server body can
- * never redefine the CLI's own classification.
+ * The body's facts keep the keys every other status uses, and one that is not an object is kept under `body`.
+ * `reason` and `source` are written last so a server body can never redefine the CLI's own classification.
  */
-function createRejectedAuthDetails(safeDetails: SafeErrorDetails): RejectedAuthDetails {
-    if (safeDetails === undefined) return { reason: 'rejected' };
-    const keyedDetails = keyedSafeErrorDetailsSchema.safeParse(safeDetails);
-    if (keyedDetails.success) return { ...keyedDetails.data, reason: 'rejected' };
-    // A non-object body reaches the envelope under `body`, exactly as every other status reports it.
-    const bodyValue = decodedJsonValueSchema.safeParse(safeDetails);
-    return bodyValue.success ? { body: bodyValue.data, reason: 'rejected' } : { reason: 'rejected' };
+function createRejectedAuthDetails(safeDetails: SafeErrorDetails, source: 'environment' | undefined): RejectedAuthDetails {
+    const classification: RejectedAuthDetails = source === undefined ? { reason: 'rejected' } : { reason: 'rejected', source };
+    if (safeDetails === undefined) return classification;
+    if (isSafeErrorObject(safeDetails)) return { ...safeDetails, ...classification };
+    return { body: safeDetails, ...classification };
+}
+
+/** Narrows failure details to a keyed object, which a credential reason can be recorded beside. */
+function isSafeErrorObject(details: Exclude<SafeErrorDetails, undefined>): details is SafeErrorObject {
+    return Object(details) === details && !Array.isArray(details);
 }
 
 /** Converts oRPC's flattened Zod issues into redacted, bounded path/message pairs. */
@@ -342,11 +357,10 @@ function collectServerFieldIssues(data: z.infer<typeof apiErrorBodySchema>['data
         if (!Object.hasOwn(fieldErrors, field)) continue;
         const messages = fieldErrors[field];
         if (messages === undefined) continue;
-        const fieldContainsCredential = SENSITIVE_FIELD_NAME_PATTERN.test(field);
         for (const message of messages) {
             const retained = retainIssue({
                 path: `/${sanitizeServerErrorText(field, secrets)}`,
-                message: fieldContainsCredential ? '[REDACTED]' : sanitizeServerErrorText(message, secrets),
+                message: sanitizeServerErrorText(message, secrets),
                 code: 'server_validation',
             });
             if (!retained) break fieldIssueLoop;
@@ -402,50 +416,91 @@ function sanitizeResponseMetadata(value: string | null, secrets: readonly string
 function truncateUtf8(value: string, maximumBytes: number): string {
     const bytes = Buffer.from(value);
     if (bytes.byteLength <= maximumBytes) return value;
-    const suffix = '…[truncated]';
+    // ASCII, because response metadata is stored back into `Headers`, which accept nothing past U+00FF.
+    const suffix = '...[truncated]';
     const maximumPrefixBytes = Math.max(0, maximumBytes - Buffer.byteLength(suffix));
     return `${decodeUtf8Prefix(bytes, maximumPrefixBytes)?.content ?? ''}${suffix}`;
 }
 
-/** Waits for response headers and aborts the underlying request when the fixed deadline expires. */
-async function waitForResponseHeaders(
-    responsePromise: Promise<Response>,
+/** The extra time a request body may take to upload; only text and byte bodies are large enough to need any. */
+function measureUploadAllowanceMs(body: RequestInit['body']): number {
+    const text = z.string().safeParse(body);
+    const byteCount = text.success ? Buffer.byteLength(text.data) : body instanceof Uint8Array ? body.byteLength : 0;
+    return Math.floor(byteCount / MINIMUM_UPLOAD_BYTES_PER_SECOND) * 1_000;
+}
+
+/**
+ * Sends one request and waits for its response headers, aborting it when the deadline of the current phase
+ * expires. The session reports when it starts obtaining a credential and when it sends the request, and each
+ * phase starts its own deadline.
+ */
+async function fetchResponseHeaders(
+    fetchImplementation: CliSessionFetch,
+    requestUrl: URL,
+    init: RequestInit,
     controller: AbortController,
-    timeoutMs: number,
+    headerTimeoutMs: number,
     retryable: boolean,
 ): Promise<Response> {
     let timeout: NodeJS.Timeout | undefined;
+    let isSettled = false;
+    let rejectDeadline: (cause: CliExit) => void = () => undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+        rejectDeadline = reject;
+    });
+    const startPhase = (isAuthenticating: boolean): void => {
+        clearTimeout(timeout);
+        // A session that outlives its deadline goes on reporting; nothing waits for it any more.
+        if (isSettled) return;
+        timeout = setTimeout(
+            () => {
+                controller.abort();
+                rejectDeadline(isAuthenticating ? createCredentialTimeoutExit() : createHeaderTimeoutExit(headerTimeoutMs, retryable));
+            },
+            isAuthenticating ? HTTP_CREDENTIAL_TIMEOUT_MS : headerTimeoutMs,
+        );
+        timeout.unref?.();
+    };
+    startPhase(false);
     try {
-        return await Promise.race([
-            responsePromise,
-            new Promise<never>((_resolve, reject) => {
-                timeout = setTimeout(() => {
-                    controller.abort();
-                    reject(
-                        new CliExit(`API response headers exceeded the ${timeoutMs}ms timeout`, 1, {
-                            code: 'CLI_HTTP_HEADER_TIMEOUT',
-                            retryable,
-                            safeDetails: { timeout_ms: timeoutMs },
-                        }),
-                    );
-                }, timeoutMs);
-                timeout.unref?.();
-            }),
-        ]);
+        return await Promise.race([fetchImplementation(requestUrl, init, startPhase), deadline]);
     } finally {
-        if (timeout !== undefined) clearTimeout(timeout);
+        isSettled = true;
+        clearTimeout(timeout);
     }
 }
 
-/** Streams a bounded successful body to a reserved sink and cancels before an overflowing chunk is written. */
-async function writeResponseBodyToSink(
+/** Creates the failure for a request whose response headers never arrived. */
+function createHeaderTimeoutExit(timeoutMs: number, retryable: boolean): CliExit {
+    return new CliExit(`API response headers exceeded the ${timeoutMs}ms timeout`, 1, {
+        code: 'CLI_HTTP_HEADER_TIMEOUT',
+        retryable,
+        safeDetails: { timeout_ms: timeoutMs },
+    });
+}
+
+/** Creates the failure for a credential that could not be obtained in time. The server applied nothing, so any request can be repeated. */
+function createCredentialTimeoutExit(): CliExit {
+    return new CliExit(
+        `The stored sign-in could not be exchanged for an access token within ${HTTP_CREDENTIAL_TIMEOUT_MS}ms; nothing was changed`,
+        1,
+        {
+            code: 'CLI_CREDENTIAL_TIMEOUT',
+            retryable: true,
+            safeDetails: { timeout_ms: HTTP_CREDENTIAL_TIMEOUT_MS },
+        },
+    );
+}
+
+/** Hands a response body to `writeChunk` piece by piece, cancelling it on a byte overflow, a deadline or a failed write. */
+async function consumeResponseBody(
     response: Response,
     maximumBodyBytes: number,
     idleTimeoutMs: number,
     totalTimeoutMs: number,
     controller: AbortController,
-    writeChunk: (chunk: Uint8Array) => Promise<void>,
     retryable: boolean,
+    writeChunk: (chunk: Uint8Array) => Promise<void>,
 ): Promise<void> {
     if (response.body === null) return;
     const reader = response.body.getReader();
@@ -455,12 +510,9 @@ async function writeResponseBodyToSink(
         while (true) {
             const result = await readResponseChunk(reader, idleTimeoutMs, totalDeadline, totalTimeoutMs, controller, retryable);
             if (result.done) break;
-            if (result.value.byteLength > maximumBodyBytes - byteCount) {
-                await reader.cancel('response body byte limit exceeded').catch(() => undefined);
-                throw createHttpResponseTooLargeExit(maximumBodyBytes);
-            }
+            byteCount += result.value.byteLength;
+            if (byteCount > maximumBodyBytes) throw createHttpResponseTooLargeExit(maximumBodyBytes);
             await writeChunk(result.value);
-            byteCount += result.value.byteLength;
         }
     } catch (cause) {
         await reader.cancel(cause).catch(() => undefined);
@@ -468,43 +520,6 @@ async function writeResponseBodyToSink(
     } finally {
         reader.releaseLock();
     }
-}
-
-/** Reads raw response bytes incrementally, cancelling immediately on byte overflow or an idle body. */
-async function readBoundedResponseBytes(
-    response: Response,
-    maximumBodyBytes: number,
-    idleTimeoutMs: number,
-    totalTimeoutMs: number,
-    controller: AbortController,
-    retryable: boolean,
-): Promise<Uint8Array> {
-    if (response.body === null) return new Uint8Array();
-    const reader = response.body.getReader();
-    const totalDeadline = performance.now() + totalTimeoutMs;
-    const chunks: Uint8Array[] = [];
-    let byteCount = 0;
-    try {
-        while (true) {
-            const result = await readResponseChunk(reader, idleTimeoutMs, totalDeadline, totalTimeoutMs, controller, retryable);
-            if (result.done) break;
-            byteCount += result.value.byteLength;
-            if (byteCount > maximumBodyBytes) {
-                await reader.cancel('response body byte limit exceeded').catch(() => undefined);
-                throw createHttpResponseTooLargeExit(maximumBodyBytes);
-            }
-            chunks.push(result.value);
-        }
-    } catch (cause) {
-        await reader.cancel(cause).catch(() => undefined);
-        throw cause;
-    } finally {
-        reader.releaseLock();
-    }
-    return Buffer.concat(
-        chunks.map((chunk) => Buffer.from(chunk)),
-        byteCount,
-    );
 }
 
 /** Creates the stable response-too-large failure shared by in-memory and streamed body reads. */

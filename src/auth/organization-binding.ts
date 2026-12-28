@@ -34,7 +34,7 @@ export async function resolveCredentialOrganization(session: CliSession): Promis
             { method: 'GET', headers: { Accept: 'application/json' } },
             { retryableTransportFailure: true },
         ),
-        { secrets: session.secrets },
+        { secrets: session.secrets, credentialKind: session.kind },
     );
     const result = credentialIdentitySchema.safeParse(response.parsedBody);
     if (!result.success) throw createIdentityInvalid();

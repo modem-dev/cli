@@ -9,17 +9,10 @@ import {
     directoryLinkType,
     writeCliFailure,
     writeCliSuccess,
-    writeSuccessfulCliResponse,
+    writeRawCliResponseBody,
 } from './cli-output.ts';
 
 describe('CLI output', () => {
-    const response = {
-        status: 200,
-        headers: new Headers({ 'Request-Id': 'req_1' }),
-        rawText: '{"ok":true}',
-        parsedBody: { ok: true },
-    };
-
     it('writes the standard success envelope compactly for non-TTY callers with no informational stderr', () => {
         const io = createTestCliIo();
 
@@ -63,13 +56,6 @@ describe('CLI output', () => {
         expect(prettyIo.stdout.join('')).toBe(`${JSON.stringify(envelope, undefined, 2)}\n`);
     });
 
-    it('pretty prints JSON for a stdout TTY without informational stderr', () => {
-        const io = createTestCliIo({ stdoutIsTTY: true });
-        writeSuccessfulCliResponse(io, response, undefined);
-        expect(io.stdout.join('')).toBe('{\n  "ok": true\n}\n');
-        expect(io.stderr).toEqual([]);
-    });
-
     it('makes terminal response bodies inert while preserving piped bytes', () => {
         const hostileResponse = {
             status: 200,
@@ -78,52 +64,23 @@ describe('CLI output', () => {
             parsedBody: undefined,
         };
         const terminalIo = createTestCliIo({ stdoutIsTTY: true });
-        writeSuccessfulCliResponse(terminalIo, hostileResponse, undefined);
-        expect(terminalIo.stdout.join('')).toBe('before\\u001b[2Jafter\\u000dreplace\n');
+        writeRawCliResponseBody(terminalIo, hostileResponse);
+        expect(terminalIo.stdout.join('')).toBe('before\\u001b[2Jafter\\u000dreplace');
         expect(terminalIo.stderr).toEqual([]);
         expect(`${terminalIo.stdout.join('')}${terminalIo.stderr.join('')}`).not.toContain('\u001B');
 
         const pipedIo = createTestCliIo();
-        writeSuccessfulCliResponse(pipedIo, hostileResponse, undefined);
-        expect(pipedIo.stdout.join('')).toBe('before\u001B[2Jafter\rreplace\n');
+        writeRawCliResponseBody(pipedIo, hostileResponse);
+        expect(pipedIo.stdout.join('')).toBe('before\u001B[2Jafter\rreplace');
     });
 
     it('escapes C1 controls in structured JSON while preserving the parsed value', () => {
         const io = createTestCliIo({ stdoutIsTTY: true });
-        writeSuccessfulCliResponse(
-            io,
-            {
-                status: 200,
-                headers: new Headers(),
-                rawText: '{"value":"\u009B"}',
-                parsedBody: { value: '\u009B' },
-            },
-            'json',
-        );
+        writeCliSuccess(io, { value: '\u009B' }, {}, 'json');
 
         expect(io.stdout.join('')).not.toContain('\u009B');
         expect(io.stdout.join('')).toContain('\\u009b');
-        expect(JSON.parse(io.stdout.join(''))).toEqual({ value: '\u009B' });
-    });
-
-    it('preserves compact response text for piped output and explicit json', () => {
-        const pipedIo = createTestCliIo();
-        writeSuccessfulCliResponse(pipedIo, response, undefined);
-        expect(pipedIo.stdout.join('')).toBe('{"ok":true}\n');
-
-        const jsonIo = createTestCliIo({ stdoutIsTTY: true });
-        writeSuccessfulCliResponse(jsonIo, response, 'json');
-        expect(jsonIo.stdout.join('')).toBe('{"ok":true}\n');
-    });
-
-    it('keeps successful JSON and JSONL output terminated by exactly one newline', () => {
-        const jsonIo = createTestCliIo();
-        writeSuccessfulCliResponse(jsonIo, { ...response, rawText: '{"ok":true}\n\n', parsedBody: undefined }, 'json');
-        expect(jsonIo.stdout.join('')).toBe('{"ok":true}\n');
-
-        const jsonLinesIo = createTestCliIo();
-        writeSuccessfulCliResponse(jsonLinesIo, response, 'jsonl');
-        expect(jsonLinesIo.stdout.join('')).toBe('{"ok":true}\n');
+        expect(JSON.parse(io.stdout.join(''))).toMatchObject({ data: { value: '\u009B' } });
     });
 
     it('writes default failures compactly to stdout with transport facts in meta', () => {
@@ -342,6 +299,12 @@ describe('CLI child processes', () => {
         const result = await io.runCommand('modem-command-that-does-not-exist', []);
 
         expect(result).toMatchObject({ code: null, termination: 'spawn_error', errorCode: 'ENOENT' });
+    });
+
+    it('settles when a child cannot even be started, instead of throwing', async () => {
+        const result = await io.runCommand('echo', ['a\0b']);
+
+        expect(result).toEqual({ code: null, stdout: '', stderr: '', termination: 'spawn_error', errorCode: 'ERR_INVALID_ARG_VALUE' });
     });
 });
 

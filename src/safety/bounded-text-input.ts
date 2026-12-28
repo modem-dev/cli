@@ -1,15 +1,18 @@
 import { constants, lstat, open, readFile } from 'node:fs/promises';
-import { StringDecoder } from 'node:string_decoder';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliReadTextOptions } from '../core/cli-io.ts';
 
 /** Maximum UTF-8 source bytes accepted from request stdin or an `@file`. */
 export const MAX_REQUEST_INPUT_BYTES = 16 * 1024 * 1024;
 
-/** Reads UTF-8 file text, using a no-follow descriptor and incremental byte accounting when bounded. */
+/** Reads UTF-8 file text, with the bounds and refusals of {@link readFileBytesWithLimit} when a limit is given. */
 export async function readUtf8FileWithLimit(filePath: string, options?: CliReadTextOptions): Promise<string> {
     if (options?.maxBytes === undefined) return readFile(filePath, 'utf8');
+    return (await readFileBytesWithLimit(filePath, options.maxBytes)).toString('utf8');
+}
 
+/** Reads a regular file through a no-follow descriptor, refusing it once it passes `maximumBytes`. */
+export async function readFileBytesWithLimit(filePath: string, maximumBytes: number): Promise<Buffer<ArrayBuffer>> {
     const initialStats = await lstat(filePath);
     if (initialStats.isSymbolicLink()) throw createRequestInputSymlinkError(filePath);
     if (!initialStats.isFile()) throw createRequestInputNotRegularFileError(filePath);
@@ -19,7 +22,7 @@ export async function readUtf8FileWithLimit(filePath: string, options?: CliReadT
         fileHandle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
         const openedStats = await fileHandle.stat();
         if (!openedStats.isFile()) throw createRequestInputNotRegularFileError(filePath);
-        return await readBoundedUtf8Chunks(fileHandle.createReadStream({ autoClose: false }), options.maxBytes);
+        return await readBoundedBytes(fileHandle.createReadStream({ autoClose: false }), maximumBytes);
     } catch (cause) {
         if (cause instanceof CliExit) throw cause;
         if (isNodeErrorCode(cause, 'ELOOP')) throw createRequestInputSymlinkError(filePath);
@@ -29,20 +32,22 @@ export async function readUtf8FileWithLimit(filePath: string, options?: CliReadT
     }
 }
 
-/** Decodes chunks while enforcing the cumulative source-byte limit before retaining an overflowing chunk. */
+/** Collects chunks and decodes them as UTF-8, enforcing the cumulative source-byte limit. */
 export async function readBoundedUtf8Chunks(chunks: AsyncIterable<Uint8Array | string>, maximumBytes: number): Promise<string> {
-    const decoder = new StringDecoder('utf8');
-    let byteCount = 0;
-    let contents = '';
+    return (await readBoundedBytes(chunks, maximumBytes)).toString('utf8');
+}
 
+/** Collects chunks unchanged, refusing the first one that crosses the cumulative byte limit. */
+export async function readBoundedBytes(chunks: AsyncIterable<Uint8Array | string>, maximumBytes: number): Promise<Buffer<ArrayBuffer>> {
+    const retainedChunks: Buffer[] = [];
+    let byteCount = 0;
     for await (const streamChunk of chunks) {
-        const chunk = Buffer.isBuffer(streamChunk) ? streamChunk : Buffer.from(streamChunk);
+        const chunk = Buffer.from(streamChunk);
         byteCount += chunk.byteLength;
         if (byteCount > maximumBytes) throw createRequestInputTooLargeError(maximumBytes, byteCount);
-        contents += decoder.write(chunk);
+        retainedChunks.push(chunk);
     }
-
-    return contents + decoder.end();
+    return Buffer.concat(retainedChunks, byteCount);
 }
 
 /** Creates the stable refusal used when cumulative request input crosses its byte bound. */

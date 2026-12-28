@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 /**
- * Packs the CLI exactly as publishing would and proves the tarball is installable and runnable.
+ * Packs the CLI and proves the tarball is complete, installable and runnable.
  *
- * This is a release-time check rather than a unit test: it shells out to `pnpm pack`, which runs the
- * full `prepack` and takes the pnpm store lock, so it stays separate from the test suite. Run it
- * before `pnpm run release`; the things it catches are npm manifest normalization, a published manifest pnpm cannot resolve,
- * and a `files` list that omits an artifact the
- * CLI needs at runtime. It installs the tarball in a separate consumer project instead of borrowing
- * this checkout's node_modules, so missing production dependencies cannot be masked.
+ * This is a release-time check rather than a unit test: it runs `npm pack`, which runs the full `prepack`, and
+ * then a pnpm install that takes the store lock, so it stays separate from the test suite. CI runs it, and so does
+ * `pnpm run release`. It catches what npm's manifest normalization drops, a dependency specifier a consumer cannot
+ * resolve, and a `files` list that omits something the CLI needs. It installs the tarball in a separate consumer
+ * project instead of borrowing this checkout's node_modules, so missing production dependencies cannot be masked.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -38,8 +37,14 @@ try {
     const tarball = path.resolve(workspace, String(packedFilename));
     execFileSync('tar', ['xzf', String(tarball)], { cwd: workspace });
     const packedPackageDirectory = path.join(workspace, 'package');
+    const shipped = execFileSync('tar', ['tzf', String(tarball)], { encoding: 'utf8' })
+        .trim()
+        .split('\n');
+    // The license text is a condition of the MIT license, so a tarball without it must not be published.
+    check(shipped.includes('package/LICENSE'), 'packed tarball does not contain LICENSE');
     const manifest = JSON.parse(readFileSync(path.join(packedPackageDirectory, 'package.json'), 'utf8'));
     check(manifest.bin?.modem === 'dist/modem.js', 'npm stripped or rewrote the modem executable from the packed manifest');
+    check(manifest.license === 'MIT', 'the packed manifest does not declare the MIT license');
 
     // Concrete registry specifiers keep both npm and pnpm publish paths installable. Catch any
     // workspace-only dependency protocol before it reaches a release.
@@ -166,11 +171,8 @@ net.Socket.prototype.connect = () => {
         !/(?:from|import\()\s*["']@modelcontextprotocol/u.test(executable),
         'the packed executable imports the development-only MCP server library',
     );
-    const shipped = execFileSync('tar', ['tzf', String(tarball)], { encoding: 'utf8' })
-        .trim()
-        .split('\n');
     const unexpected = shipped.filter(
-        (entry) => !/^package\/(?:dist\/modem\.js|skills\/|package\.json$|README\.md$|LICENSE|CHANGELOG\.md$)/u.test(entry),
+        (entry) => !/^package\/(?:dist\/modem\.js|skills\/|package\.json$|README\.md$|LICENSE$|CHANGELOG\.md$)/u.test(entry),
     );
     check(unexpected.length === 0, `packed tarball ships unexpected files: ${unexpected.join(', ')}`);
 

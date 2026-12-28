@@ -1,6 +1,7 @@
 import { CliExit } from '../core/cli-errors.ts';
+import type { CliProtocolObject } from '../output/cli-output.ts';
 import { FakeModem } from '../testing/fake-modem.ts';
-import { McpClient, McpRequestAborted, type McpClientOptions } from './mcp-client.ts';
+import { McpClient, McpDeadlineReached, type McpClientOptions } from './mcp-client.ts';
 
 const MCP_URL = new URL('https://mcp.modem.dev/mcp');
 
@@ -12,11 +13,25 @@ function connect(fake: FakeModem, overrides: Partial<McpClientOptions> = {}): Pr
             headers.set('Authorization', `Bearer ${fake.apiKey}`);
             return fake.fetch(input, { ...init, headers });
         },
+        credentialKind: 'api_key',
         url: MCP_URL,
         secrets: [fake.apiKey],
         clientVersion: '9.9.9',
         ...overrides,
     });
+}
+
+/** One JSON-RPC message as a server-sent event. */
+function eventText(message: CliProtocolObject): string {
+    return `data: ${JSON.stringify({ jsonrpc: '2.0', ...message })}\n\n`;
+}
+
+function streamResponse(text: string): Response {
+    return new Response(text, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+function eventStream(...messages: CliProtocolObject[]): Response {
+    return streamResponse(messages.map(eventText).join(''));
 }
 
 describe('McpClient handshake', () => {
@@ -176,22 +191,29 @@ describe('McpClient failures', () => {
         });
     });
 
-    it('maps 401 to sign-in required', async () => {
-        const fake = new FakeModem();
+    it.each([
+        ['api_key', 401, 'refused the API key in MODEM_API_KEY; replace it, or unset it'],
+        ['api_key', 403, 'refused the API key in MODEM_API_KEY; replace it, or unset it'],
+        ['person', 401, 'signing in again will not help'],
+        ['person', 403, 'signing in again will not help'],
+    ] as const)(
+        'says the server refused a valid %s credential with %i, without a step that cannot help',
+        async (credentialKind, status, message) => {
+            const failure = connect(new FakeModem(), {
+                credentialKind,
+                fetch: async () => Response.json({ error: 'invalid_token' }, { status }),
+            });
 
-        const failure = McpClient.connect({
-            fetch: fake.fetch,
-            url: MCP_URL,
-            secrets: [],
-            clientVersion: '9.9.9',
-        });
-
-        await expect(failure).rejects.toMatchObject({
-            code: 'CLI_AUTH_REQUIRED',
-            exitCode: 2,
-            nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login'] },
-        });
-    });
+            await expect(failure).rejects.toMatchObject({
+                code: 'CLI_MCP_CREDENTIAL_REFUSED',
+                exitCode: 3,
+                status,
+                message: expect.stringContaining(message),
+                retryable: undefined,
+                nextStep: undefined,
+            });
+        },
+    );
 
     it('maps 503 and an unreachable server to a retryable unavailable failure', async () => {
         const fake = new FakeModem();
@@ -269,21 +291,305 @@ describe('McpClient failures', () => {
         expect(JSON.parse(fake.requestsTo('/mcp').at(-1)?.body ?? '')).toMatchObject({ id: 'srv-1', error: { code: -32601 } });
     });
 
-    it('turns an abort from the caller into McpRequestAborted', async () => {
+    it('answers a server ping and still returns the result, whatever happens to the reply', async () => {
         const fake = new FakeModem();
-        const controller = new AbortController();
-        const client = await connect(fake, {
-            signal: controller.signal,
+        const client = await connect(fake);
+        fake.failNext('/mcp', () => eventStream({ id: 'srv-1', method: 'ping' }, { id: 2, result: { content: [] } }));
+        // The reply to the ping is refused; it is a courtesy and must not cost the caller the answer.
+        fake.failNext('/mcp', () => new Response('nope', { status: 500 }));
+
+        expect(await client.callTool('modem_docs', { query: 'x' })).toEqual({ content: [], isError: false });
+        expect(JSON.parse(fake.requestsTo('/mcp').at(-1)?.body ?? '')).toEqual({ jsonrpc: '2.0', id: 'srv-1', result: {} });
+    });
+
+    it('skips an answer to another request and other event types while it waits for its own', async () => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        const other = eventText({ id: 41, result: { content: [{ type: 'text', text: 'not yours' }] } });
+        const own = eventText({ id: 2, result: { content: [{ type: 'text', text: 'yours' }] } });
+        fake.failNext('/mcp', () => streamResponse(`event: endpoint\ndata: ignored\n\n${other}${own}`));
+
+        expect((await client.callTool('modem_docs', { query: 'x' })).content).toEqual([{ type: 'text', text: 'yours' }]);
+    });
+
+    it('relays log messages that are text and ignores notifications it cannot show', async () => {
+        const fake = new FakeModem();
+        const progress: string[] = [];
+        const client = await connect(fake, { onProgress: (text) => progress.push(text) });
+        fake.failNext('/mcp', () =>
+            eventStream(
+                { method: 'notifications/message', params: { level: 'info', data: 'Reading 3 topics' } },
+                { method: 'notifications/message', params: { level: 'info', data: { nested: true } } },
+                { method: 'notifications/progress', params: { progressToken: 1, progress: 2 } },
+                { method: 'notifications/tools/list_changed' },
+                { id: 2, result: { content: [] } },
+            ),
+        );
+
+        await client.callTool('modem_docs', { query: 'x' });
+
+        expect(progress).toEqual(['Reading 3 topics']);
+    });
+
+    it.each([
+        ['an answer cut off in the body', 'application/json'],
+        ['an answer cut off in the event stream', 'text/event-stream'],
+    ])('reports %s as retryable, not as a malformed one', async (_name, contentType) => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        fake.failNext('/mcp', () => {
+            const body = new ReadableStream({
+                pull(controller) {
+                    controller.error(new Error('socket hang up'));
+                },
+            });
+            return new Response(body, { headers: { 'content-type': contentType } });
+        });
+
+        await expect(client.listTools()).rejects.toMatchObject({ code: 'CLI_MCP_UNAVAILABLE', retryable: true, exitCode: 1 });
+    });
+
+    it.each([
+        ['404 without a session', 404, 4],
+        ['400', 400, 3],
+    ])('maps %s to a request failure', async (_name, status, exitCode) => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        fake.failNext('/mcp', () => new Response('no', { status }));
+
+        await expect(client.listTools()).rejects.toMatchObject({ code: 'CLI_MCP_REQUEST_FAILED', status, exitCode });
+    });
+
+    it('says to upgrade when the server names the protocol version as the problem', async () => {
+        const fake = new FakeModem();
+        fake.failNext('/mcp', () =>
+            Response.json({ jsonrpc: '2.0', id: null, error: { code: -32022, message: 'Unsupported protocol version' } }, { status: 400 }),
+        );
+
+        await expect(connect(fake)).rejects.toMatchObject({
+            code: 'CLI_MCP_PROTOCOL_UNSUPPORTED',
+            safeDetails: { rpc_code: -32022, requested_protocol_version: '2025-06-18' },
+        });
+    });
+
+    it('maps an internal JSON-RPC error to exit 1: it is not the caller’s to fix', async () => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        fake.failNext('/mcp', () => Response.json({ jsonrpc: '2.0', id: 2, error: { code: -32603, message: 'Internal error' } }));
+
+        await expect(client.listTools()).rejects.toMatchObject({ code: 'CLI_MCP_REQUEST_FAILED', exitCode: 1 });
+    });
+
+    it('stops following a tool list that never ends', async () => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        let id = 1;
+        fake.failNext('/mcp', () => Response.json({ jsonrpc: '2.0', id: ++id, result: { tools: [], nextCursor: 'again' } }), 1_000);
+
+        await expect(client.listTools()).rejects.toMatchObject({ code: 'CLI_MCP_RESPONSE_INVALID' });
+        expect(fake.requestsTo('/mcp').length).toBeLessThan(100);
+    });
+
+    it('gives up when the server ends the new session too', async () => {
+        const fake = new FakeModem();
+        fake.mcpUseSessions = true;
+        const client = await connect(fake);
+        fake.onRequest = (request) => {
+            if (request.body.includes('tools/list')) fake.expireMcpSessions();
+        };
+
+        await expect(client.listTools()).rejects.toMatchObject({ code: 'CLI_MCP_RESPONSE_INVALID' });
+        expect(fake.requests.filter((request) => request.body.includes('tools/list'))).toHaveLength(2);
+    });
+
+    it('does not fail a finished command because the session could not be ended', async () => {
+        const fake = new FakeModem();
+        fake.mcpUseSessions = true;
+        const client = await connect(fake);
+        fake.failNext(
+            '/mcp',
+            () => {
+                throw new TypeError('fetch failed');
+            },
+            1,
+            'DELETE',
+        );
+
+        await expect(client.close()).resolves.toBeUndefined();
+    });
+
+    it('refuses an initialize answer and a tool list it cannot read', async () => {
+        const fake = new FakeModem();
+        fake.failNext('/mcp', () => Response.json({ jsonrpc: '2.0', id: 1, result: { hello: 'world' } }));
+        await expect(connect(fake)).rejects.toMatchObject({ code: 'CLI_MCP_RESPONSE_INVALID' });
+
+        const client = await connect(fake);
+        fake.failNext('/mcp', () => Response.json({ jsonrpc: '2.0', id: 2, result: { tools: 'none' } }));
+        await expect(client.listTools()).rejects.toMatchObject({ code: 'CLI_MCP_RESPONSE_INVALID' });
+    });
+});
+
+describe('McpClient answers that are not results', () => {
+    it.each([429, 503])('classifies HTTP %i by its status and keeps the JSON-RPC message as a detail', async (status) => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        fake.failNext('/mcp', () =>
+            Response.json(
+                { jsonrpc: '2.0', id: 2, error: { code: -32000, message: 'Slow down' } },
+                { status, headers: { 'retry-after': '7' } },
+            ),
+        );
+
+        await expect(client.listTools()).rejects.toMatchObject({
+            code: status === 429 ? 'CLI_RATE_LIMITED' : 'CLI_MCP_UNAVAILABLE',
+            exitCode: status === 429 ? 5 : 1,
+            status,
+            retryable: true,
+            retryAfter: status === 429 ? '7' : undefined,
+            safeDetails: { rpc_code: -32000, rpc_message: 'Slow down' },
+        });
+    });
+
+    it('asks fetch not to follow redirects and refuses one', async () => {
+        const redirectModes: (string | undefined)[] = [];
+
+        const failure = connect(new FakeModem(), {
             fetch: async (_input, init) => {
-                if (init?.signal?.aborted === true) throw new DOMException('aborted', 'AbortError');
-                return fake.fetch(_input, {
-                    ...init,
-                    headers: { ...Object.fromEntries(new Headers(init?.headers)), Authorization: `Bearer ${fake.apiKey}` },
-                });
+                redirectModes.push(init?.redirect);
+                return new Response(null, { status: 307, headers: { location: 'https://elsewhere.example/mcp' } });
             },
         });
-        controller.abort();
 
-        await expect(client.listTools()).rejects.toBeInstanceOf(McpRequestAborted);
+        await expect(failure).rejects.toMatchObject({
+            code: 'CLI_MCP_REQUEST_FAILED',
+            exitCode: 3,
+            status: 307,
+            message: 'The Modem MCP server answered with a redirect (HTTP 307), which this CLI does not follow',
+        });
+        expect(redirectModes).toEqual(['manual']);
+    });
+});
+
+describe('McpClient calls that were sent and never answered', () => {
+    async function loseAnswer(toolName: string): Promise<McpClient> {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        await client.listTools();
+        fake.failNext('/mcp', () => new Response('bad gateway', { status: 502 }));
+        expect(fake.tools.map((tool) => tool.name)).toContain(toolName);
+        return client;
+    }
+
+    it('does not offer a retry for a tool that may have changed something', async () => {
+        const client = await loseAnswer('modem_agent_invoke');
+
+        await expect(client.callTool('modem_agent_invoke', {})).rejects.toMatchObject({
+            code: 'CLI_MCP_UNAVAILABLE',
+            retryable: false,
+            safeDetails: { request_outcome: 'unknown' },
+        });
+    });
+
+    it('stays retryable for a tool the server marks read-only', async () => {
+        const client = await loseAnswer('modem_agent_get_run');
+
+        const failure = client.callTool('modem_agent_get_run', {});
+
+        await expect(failure).rejects.toMatchObject({ code: 'CLI_MCP_UNAVAILABLE', retryable: true, safeDetails: undefined });
+    });
+
+    it('stays retryable when the server refused the call before running it', async () => {
+        const fake = new FakeModem();
+        const client = await connect(fake);
+        fake.failNext('/mcp', () => new Response('', { status: 429 }));
+
+        await expect(client.callTool('modem_agent_invoke', {})).rejects.toMatchObject({ code: 'CLI_RATE_LIMITED', retryable: true });
+    });
+});
+
+describe('McpClient deadlines', () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    /** A 200 whose body sends `chunk` every ten seconds and never ends. */
+    function dripping(contentType: string, chunk: string): Response {
+        let timer: ReturnType<typeof setInterval> | undefined;
+        const body = new ReadableStream<Uint8Array>({
+            start: (controller) => {
+                timer = setInterval(() => controller.enqueue(new TextEncoder().encode(chunk)), 10_000);
+            },
+            cancel: () => clearInterval(timer),
+        });
+        return new Response(body, { headers: { 'content-type': contentType } });
+    }
+
+    /** Connects, then answers every later request with `answer`. */
+    async function connectThen(answer: () => Promise<Response>, overrides: Partial<McpClientOptions> = {}): Promise<McpClient> {
+        const fake = new FakeModem();
+        fake.mcpUseSessions = true;
+        let isConnected = false;
+        const client = await connect(fake, {
+            ...overrides,
+            fetch: (input, init) => {
+                if (isConnected) return answer();
+                const headers = new Headers(init?.headers);
+                headers.set('Authorization', `Bearer ${fake.apiKey}`);
+                return fake.fetch(input, { ...init, headers });
+            },
+        });
+        isConnected = true;
+        return client;
+    }
+
+    const neverAnswers = (): Promise<Response> => new Promise(() => undefined);
+
+    it('gives up on a server that never answers after 30 seconds', async () => {
+        const client = await connectThen(neverAnswers);
+
+        await Promise.all([
+            expect(client.listTools()).rejects.toMatchObject({
+                code: 'CLI_MCP_UNAVAILABLE',
+                retryable: true,
+                safeDetails: { timeout_ms: 30_000 },
+            }),
+            vi.advanceTimersByTimeAsync(30_000),
+        ]);
+    });
+
+    it.each([
+        ['application/json', ' '],
+        ['text/event-stream', ': keep-alive\n\n'],
+    ])('ends an endless %s answer after five minutes', async (contentType, chunk) => {
+        const client = await connectThen(async () => dripping(contentType, chunk));
+
+        await Promise.all([
+            expect(client.listTools()).rejects.toMatchObject({
+                code: 'CLI_MCP_UNAVAILABLE',
+                safeDetails: { timeout_ms: 300_000 },
+            }),
+            vi.advanceTimersByTimeAsync(300_000),
+        ]);
+    });
+
+    it("ends with the caller's deadline whatever keep-alives arrive, and sends nothing after it", async () => {
+        let remaining = 25_000;
+        const answer = vi.fn<() => Promise<Response>>(async () => dripping('text/event-stream', ': keep-alive\n\n'));
+        const client = await connectThen(answer, { remainingMs: () => remaining });
+
+        await Promise.all([expect(client.listTools()).rejects.toBeInstanceOf(McpDeadlineReached), vi.advanceTimersByTimeAsync(25_000)]);
+
+        remaining = 0;
+        await expect(client.listTools()).rejects.toBeInstanceOf(McpDeadlineReached);
+        expect(answer).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits at most two seconds for the server to end the session', async () => {
+        const client = await connectThen(neverAnswers);
+
+        await Promise.all([expect(client.close()).resolves.toBeUndefined(), vi.advanceTimersByTimeAsync(2_000)]);
     });
 });

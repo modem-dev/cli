@@ -68,7 +68,7 @@ describe.skipIf(claudeVersion === undefined)(describeTool('Claude Code', 'claude
         expect(installed).toMatchObject({
             state: 'installed',
             changed: true,
-            ran_argv: ['claude', 'mcp', 'add', '--transport', 'http', '--scope', 'user', 'modem', world.mcpUrl],
+            ran_argv: [['claude', 'mcp', 'add', '--transport', 'http', '--scope', 'user', 'modem', world.mcpUrl]],
         });
         expect(shown.code).toBe(0);
         expect(shown.output).toContain(world.mcpUrl);
@@ -136,7 +136,7 @@ describe.skipIf(claudeVersion === undefined)(describeTool('Claude Code', 'claude
         expect(removed).toMatchObject({
             state: 'absent',
             changed: true,
-            ran_argv: ['claude', 'mcp', 'remove', '--scope', 'user', 'modem'],
+            ran_argv: [['claude', 'mcp', 'remove', '--scope', 'user', 'modem']],
         });
         expect(shown.code).toBe(1);
         expect(await status()).toMatchObject({ state: 'absent' });
@@ -182,9 +182,27 @@ describe.skipIf(codexVersion === undefined)(describeTool('Codex', 'codex', codex
         expect((await readFile(configPath, 'utf8')).trim()).toBe(original.trim());
     });
 
-    it('reads what the real binary writes: its own "modem" entry is a conflict, left untouched', async () => {
-        const configPath = path.join(world.home, '.codex', 'config.toml');
+    it('keeps a server the real binary adds after install, through uninstall', async () => {
+        await world.modem('mcp', 'install', '--host', 'codex', '--scope', 'user');
+        expect((await world.tool('codex', ['mcp', 'add', 'echo', '--', 'echo', 'hello'])).code).toBe(0);
+
+        await world.modem('mcp', 'uninstall', '--host', 'codex', '--scope', 'user');
+
+        expect((await listServers()).map((server) => server.name)).toEqual(['echo']);
+    });
+
+    it('reads what the real binary writes: its own URL-only "modem" entry is repointed like one of ours', async () => {
         expect((await world.tool('codex', ['mcp', 'add', 'modem', '--url', world.otherUrl])).code).toBe(0);
+
+        expect(await world.modem('mcp', 'status', '--host', 'codex', '--scope', 'user')).toMatchObject({ state: 'different_url' });
+        await world.modem('mcp', 'install', '--host', 'codex', '--scope', 'user');
+
+        expect(await listServers()).toEqual([{ name: 'modem', transport: { type: 'streamable_http', url: world.mcpUrl } }]);
+    });
+
+    it('its own "modem" entry for a command is a conflict, left untouched', async () => {
+        const configPath = path.join(world.home, '.codex', 'config.toml');
+        expect((await world.tool('codex', ['mcp', 'add', 'modem', '--', 'echo', 'hello'])).code).toBe(0);
         const original = await readFile(configPath, 'utf8');
 
         const refused = await world.modemResult('mcp', 'install', '--host', 'codex', '--scope', 'user');

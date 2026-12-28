@@ -1,9 +1,31 @@
+import { z } from 'zod';
 import { TEST_CLI_HOME } from '../core/test-cli-io.ts';
 import { MODEM_CLI_SKILL_PATH, MODEM_CLI_VERSION } from '../package-assets.ts';
 import { createCliHarness } from '../testing/cli-harness.ts';
 import { SKILL_COPY_MARKER_FILE } from './skill-copy.ts';
 
 describe('modem status', () => {
+    it('still reports everything else when one coding agent’s directory cannot be inspected', async () => {
+        const harness = createCliHarness({ signedIn: false });
+        await harness.run('mcp', 'install', '--host', 'cursor', '--scope', 'user');
+        const { inspectPath } = harness.io;
+        Object.assign(harness.io, {
+            inspectPath: async (candidate: string) => {
+                // What the real filesystem answers when `.cursor` is a regular file.
+                if (candidate.startsWith('/workspace/.cursor/')) throw Object.assign(new Error('not a directory'), { code: 'ENOTDIR' });
+                return inspectPath(candidate);
+            },
+        });
+
+        const result = await harness.run('status');
+
+        expect(result.exitCode).toBe(0);
+        expect(result.data()).toMatchObject({
+            mcp: { hosts: [{ host: 'cursor', scope: 'user' }] },
+            skill: [{ host: 'cursor', scope: 'project', state: 'conflict' }],
+        });
+    });
+
     it('reports a finished setup as ready with nothing mandatory left', async () => {
         const harness = createCliHarness();
         harness.fake.connectIntegration('slack');
@@ -160,5 +182,216 @@ describe('modem status', () => {
                 '',
             ].join('\n'),
         );
+    });
+});
+
+describe('modem status when part of Modem does not answer', () => {
+    it('says it could not check, not that the person is signed out', async () => {
+        const harness = createCliHarness({ io: { stdoutIsTTY: true } });
+        harness.fake.failNext('/v1/whoami', () => Response.json({ message: 'down' }, { status: 503 }), 10);
+
+        const json = await harness.run('status', '--json');
+        const text = await harness.run('status');
+
+        expect(json.exitCode).toBe(0);
+        expect(json.data()).toMatchObject({
+            ready: false,
+            auth: { state: 'error', code: 'HTTP_503' },
+            mcp: { state: 'unknown' },
+            next_steps: expect.arrayContaining([{ step: 'check_again', detail: expect.any(String), argv: ['modem', 'status'] }]),
+        });
+        expect(text.stdout).toContain('[ ] Sign-in: could not be checked (HTTP_503)');
+        expect(text.stdout).toContain('[ ] Integrations: unknown');
+        expect(text.stdout).toContain('[ ] MCP server: not checked');
+        expect(harness.storedCredential()).toBeDefined();
+    });
+
+    it('does not say nothing is connected when the integrations could not be listed', async () => {
+        const harness = createCliHarness({ io: { stdoutIsTTY: true } });
+        harness.fake.failNext('/v1/integrations', () => Response.json({ message: 'down' }, { status: 503 }), 10);
+        harness.fake.failNext('/mcp', () => Response.json({ error: 'down' }, { status: 503 }), 10);
+
+        const json = await harness.run('status', '--json');
+        const text = await harness.run('status');
+
+        expect(json.data()).toMatchObject({
+            ready: false,
+            auth: { state: 'signed_in' },
+            integrations: { state: 'unknown', code: 'HTTP_503' },
+        });
+        expect(JSON.stringify(json.data().next_steps)).not.toContain('connect_integration');
+        expect(text.stdout).toContain('[ ] MCP server: unreachable (CLI_MCP_UNAVAILABLE)');
+    });
+
+    it('works with an API key and no home directory: nothing it needs is stored', async () => {
+        const harness = createCliHarness({ signedIn: false, io: { env: { HOME: undefined, MODEM_API_KEY: 'modem_fake_ci_key' } } });
+
+        const result = await harness.run('status', '--json');
+
+        expect(result.exitCode).toBe(0);
+        expect(result.data()).toMatchObject({ auth: { state: 'api_key' } });
+    });
+});
+
+describe('modem status for a profile', () => {
+    it('names the profile and reads only its sign-in', async () => {
+        const harness = createCliHarness({ io: { stdoutIsTTY: true } });
+        await harness.run('profile', 'add', 'staging');
+
+        const json = await harness.run('--profile', 'staging', 'status', '--json');
+        const text = await harness.run('--profile', 'staging', 'status');
+
+        expect(json.data()).toMatchObject({
+            profile: 'staging',
+            auth: { state: 'signed_out' },
+            next_steps: expect.arrayContaining([
+                { step: 'sign_in', detail: 'Sign in to Modem', argv: ['modem', '--profile', 'staging', 'auth', 'login'] },
+            ]),
+        });
+        expect(text.stdout).toContain('Profile: staging');
+        expect(text.stdout).toContain('modem --profile staging auth login');
+        expect((await harness.run('status', '--json')).data().profile).toBeUndefined();
+    });
+});
+
+describe('modem status: what it tells the person to do', () => {
+    const stepSchema = z.object({ step: z.string(), detail: z.string(), argv: z.array(z.string()) });
+    const steps = async (harness: ReturnType<typeof createCliHarness>) =>
+        z.array(stepSchema).parse((await harness.run('status', '--json')).data().next_steps);
+
+    it.each(['modem_revoked_key', 'not-a-modem-key'])(
+        'says to replace or unset a refused MODEM_API_KEY (%s), not to sign in',
+        async (key) => {
+            const harness = createCliHarness({ io: { stdoutIsTTY: true, env: { MODEM_API_KEY: key } } });
+
+            const result = await steps(harness);
+            const text = await harness.run('status');
+
+            expect(result[0]).toEqual({
+                step: 'replace_api_key',
+                detail: expect.stringMatching(/unset or replace it/u),
+                argv: ['modem', 'status'],
+            });
+            expect(JSON.stringify(result)).not.toContain('login');
+            expect(text.stdout).toContain('[ ] Sign-in: MODEM_API_KEY was not accepted');
+        },
+    );
+
+    it('names no integration to connect when none can be', async () => {
+        const harness = createCliHarness();
+        harness.fake.integrations = harness.fake.integrations.filter((row) => row.state === 'locked');
+
+        const result = await harness.run('status');
+
+        expect(result.data()).toMatchObject({ ready: false, integrations: { state: 'none_connected', connectable: [] } });
+        expect(JSON.stringify(result.data().next_steps)).not.toContain('connect');
+    });
+
+    it('says to check again when the integrations could not be read', async () => {
+        const harness = createCliHarness();
+        harness.fake.failNext('/v1/integrations', () => Response.json({ message: 'down' }, { status: 503 }), 10);
+
+        expect((await steps(harness))[0]).toMatchObject({ step: 'check_again', argv: ['modem', 'status'] });
+    });
+
+    it.each([401, 403])('is not ready while the MCP server refuses the credential the API accepts with %i', async (status) => {
+        const harness = createCliHarness({ io: { stdoutIsTTY: true } });
+        harness.fake.connectIntegration('slack');
+        harness.fake.failNext('/mcp', () => Response.json({ error: 'Unauthorized' }, { status }), 10);
+
+        const json = await harness.run('status', '--json');
+        const text = await harness.run('status');
+
+        expect(json.data()).toMatchObject({
+            ready: false,
+            mcp: { state: 'refused', code: 'CLI_MCP_CREDENTIAL_REFUSED', message: expect.any(String) },
+            next_steps: expect.arrayContaining([expect.objectContaining({ step: 'check_again', detail: expect.stringContaining('MCP') })]),
+        });
+        expect(text.stdout).toContain('Modem setup is not finished.');
+        expect(text.stdout).toContain('[ ] MCP server: refused this credential');
+    });
+
+    it('is not ready while the sign-in server refuses a token for the MCP server', async () => {
+        const harness = createCliHarness();
+        harness.fake.connectIntegration('slack');
+        harness.fake.onRequest = (request) => {
+            const isForMcp = new URLSearchParams(request.body).get('resource')?.endsWith('/mcp') === true;
+            if (request.path !== '/oauth2/token' || !isForMcp) return;
+            harness.fake.failNext('/oauth2/token', () => Response.json({ error: 'invalid_target' }, { status: 400 }));
+        };
+
+        const result = await harness.run('status');
+
+        expect(result.data()).toMatchObject({ ready: false, mcp: { state: 'refused', code: 'CLI_SIGN_IN_REFUSED' } });
+    });
+
+    it('says to replace an API key the MCP server refuses, never to sign in', async () => {
+        const harness = createCliHarness({ io: { env: { MODEM_API_KEY: 'modem_fake_ci_key' } } });
+        harness.fake.connectIntegration('slack');
+        harness.fake.failNext('/mcp', () => Response.json({ error: 'Unauthorized' }, { status: 401 }), 10);
+
+        const status = await harness.run('status');
+        const question = await harness.run('ask', 'hello');
+
+        expect(status.data()).toMatchObject({
+            ready: false,
+            auth: { state: 'api_key' },
+            mcp: { state: 'refused', code: 'CLI_MCP_CREDENTIAL_REFUSED' },
+            next_steps: expect.arrayContaining([expect.objectContaining({ step: 'replace_api_key', argv: ['modem', 'status'] })]),
+        });
+        expect(question.exitCode).toBe(3);
+        expect(question.envelope().error).toMatchObject({
+            code: 'CLI_MCP_CREDENTIAL_REFUSED',
+            message: expect.stringContaining('replace it, or unset it to use a stored sign-in'),
+        });
+        expect(question.envelope()).not.toHaveProperty('next_steps');
+        expect(status.stdout + question.stdout).not.toContain('login');
+    });
+
+    it('reports what stands in the way of the skill and how to clear it', async () => {
+        const conflictPath = `${TEST_CLI_HOME}/.agents/skills/modem-cli`;
+        const linkPath = `${TEST_CLI_HOME}/.cursor/skills/modem-cli`;
+        const harness = createCliHarness({
+            io: { stdoutIsTTY: true, files: { [`${conflictPath}/SKILL.md`]: 'mine', '/elsewhere/SKILL.md': 'other' } },
+        });
+        harness.fake.connectIntegration('slack');
+        harness.io.links.set(linkPath, '/elsewhere');
+
+        const json = await harness.run('status', '--json');
+        const text = await harness.run('status');
+
+        expect(json.data()).toMatchObject({
+            skill: [
+                { host: 'agents', scope: 'user', path: conflictPath, state: 'conflict' },
+                { host: 'cursor', scope: 'user', path: linkPath, state: 'stale_link' },
+            ],
+            next_steps: [
+                {
+                    step: 'resolve_skill_conflict',
+                    detail: expect.stringContaining(`${conflictPath} was not written by this CLI; move or delete it by hand`),
+                    argv: ['modem', 'skill', 'install', '--scope', 'user', '--host', 'agents'],
+                },
+                { step: 'resolve_skill_conflict', detail: expect.stringContaining('is a link to something else') },
+            ],
+        });
+        expect(text.stdout).toContain('[ ] Skill installed for: no coding agent (optional)');
+        expect(text.stdout).toContain('[ ] Skill not usable for: agents (user, conflict)');
+
+        // Once a skill is installed somewhere, what is at another path is reported but asks for nothing.
+        await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude');
+        expect(await steps(harness)).toEqual([]);
+    });
+
+    it('recommends the install that repairs a link that points at nothing', async () => {
+        const harness = createCliHarness();
+        harness.fake.connectIntegration('slack');
+        harness.io.links.set(`${TEST_CLI_HOME}/.claude/skills/modem-cli`, '/gone/skills/modem-cli');
+
+        const [step] = await steps(harness);
+        const repaired = await harness.run(...(step?.argv.slice(1) ?? []));
+
+        expect(step).toMatchObject({ step: 'install_skill', detail: expect.stringContaining('points at nothing') });
+        expect(repaired.exitCode).toBe(0);
+        expect(await steps(harness)).toEqual([]);
     });
 });

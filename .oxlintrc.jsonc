@@ -1,68 +1,66 @@
+// `rules` lists what differs from the categories. Print the resolved set with `pnpm exec oxlint --print-config`.
 {
     "$schema": "./node_modules/oxlint/configuration_schema.json",
-    "plugins": ["import", "jest", "vitest", "promise"],
+    // This list REPLACES oxlint's default plugins, so every plugin a rule below belongs to must be named here:
+    // a rule from a plugin that is missing is ignored without a message.
+    "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "vitest", "promise", "node"],
     "jsPlugins": [{ "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" }],
     "categories": {
-        "correctness": "warn",
-        "suspicious": "off",
-        "pedantic": "off",
-        "perf": "off",
-        "restriction": "off",
-        "style": "off",
-        "nursery": "off",
+        "correctness": "error",
     },
     "env": {
         "builtin": true,
     },
     "options": {
-        "reportUnusedDisableDirectives": "off",
+        "reportUnusedDisableDirectives": "error",
         "denyWarnings": true,
-        // Match the Modem repository's type-aware pipeline through oxlint-tsgolint v7.
         "typeAware": true,
+        // `pnpm typecheck` owns compiler errors.
         "typeCheck": false,
     },
-    "ignorePatterns": [
-        "**/dist",
-        "**/node_modules",
-        "**/.wrangler",
-        "**/migrations/meta",
-        "**/.turbo",
-        "**/.conductor",
-        "**/.dev.vars",
-        "**/.env",
-        "**/worker-configuration.d.ts",
-        "**/.next",
-        "**/env.d.ts",
-        ".agent/**",
-        ".agents/**",
-        ".claude/**",
-        ".codex/**",
-        ".continue/**",
-        ".cursor/**",
-        ".deepsec/**",
-        ".gemini/**",
-        ".opencode/**",
-        ".pi/**",
-        ".roo/**",
-        ".windsurf/**",
-        "tools/oxlint/anti-slop/**",
-    ],
+    "ignorePatterns": ["**/dist", "**/node_modules"],
     "rules": {
-        "anti-slop/no-chained-type-assertions": "error",
-        "anti-slop/no-conditional-empty-object-spread": "error",
-        "anti-slop/no-known-value-widening": "error",
-        "anti-slop/no-module-mocking": "error",
-        "anti-slop/no-object-parameters": "error",
-        "anti-slop/no-reflect-apply": "error",
-        "anti-slop/no-reflect-get": "error",
+        // Async: a promise nobody awaits is an exit code reported before the work finished.
+        "typescript/no-floating-promises": "error",
+        "typescript/no-misused-promises": "error",
+        "typescript/await-thenable": "error",
+        "typescript/return-await": ["error", "error-handling-correctness-only"],
+        "typescript/only-throw-error": "error",
+
+        // Types.
+        "typescript/switch-exhaustiveness-check": "error",
+        "typescript/consistent-type-imports": ["error", { "fixStyle": "inline-type-imports" }],
+        "typescript/no-explicit-any": "error",
+        "typescript/no-non-null-assertion": "error",
+        "typescript/ban-ts-comment": "error",
+        "typescript/no-deprecated": "error",
+        "typescript/no-unsafe-argument": "error",
+        "typescript/no-unsafe-assignment": "error",
+        "typescript/no-unsafe-call": "error",
+        "typescript/no-unsafe-member-access": "error",
+        "typescript/no-unsafe-return": "error",
+        "typescript/unified-signatures": "error",
+        "typescript/prefer-as-const": "error",
         "anti-slop/no-runtime-typeof": "error",
-        "anti-slop/no-shape-in-symbol-names": "error",
         "anti-slop/no-unknown-parameters": "error",
         "anti-slop/no-unknown-returns": "error",
-        "anti-slop/no-unknown-type-aliases": "error",
         "anti-slop/no-unsafe-dictionary-type": "error",
-        "anti-slop/no-widen-then-assert": "error",
         "anti-slop/require-safety-comment-for-type-assertion": "error",
+        // `Reflect.get` and `Reflect.apply` return `any`, which steps around every rule above.
+        "eslint/no-restricted-globals": ["error", { "name": "Reflect", "message": "Its results are untyped; access the value directly." }],
+
+        // The process is reached through `CliIo` only, so the whole CLI can be driven in-process by tests.
+        "eslint/no-console": "error",
+        "node/no-process-env": "error",
+        "unicorn/no-process-exit": "error",
+
+        // Modules and names.
+        "import/no-cycle": "error",
+        "unicorn/prefer-node-protocol": "error",
+        "unicorn/filename-case": ["error", { "cases": { "kebabCase": true } }],
+
+        "eslint/eqeqeq": "error",
+        "eslint/operator-assignment": "error",
         "eslint/no-unused-vars": [
             "error",
             {
@@ -73,65 +71,59 @@
                 "caughtErrorsIgnorePattern": "^_",
             },
         ],
-        "eslint/operator-assignment": "warn",
-        "eslint/no-script-url": "off",
-        "unicorn/no-array-for-each": "off",
         "unicorn/no-new-array": "error",
-        "unicorn/filename-case": [
-            "error",
-            {
-                "cases": {
-                    "kebabCase": true,
-                },
-            },
-        ],
-        "unicorn/numeric-separators-style": "off",
-        "unicorn/prefer-at": "warn",
-        "unicorn/no-useless-fallback-in-spread": "off",
+        // Copying a Map's keys before deleting from it is deliberate, not redundant.
         "unicorn/no-useless-spread": "off",
-        "unicorn/prefer-string-starts-ends-with": "off",
-        "unicorn/no-thenable": "off",
-        "typescript/no-non-null-assertion": "warn",
-        "typescript/prefer-as-const": "warn",
-        "typescript/only-throw-error": "warn",
-        "typescript/unified-signatures": "error",
-        "typescript/no-explicit-any": "warn",
-        "jest/expect-expect": "off",
-        "vitest/expect-expect": "off",
-        "import/namespace": "off",
-        "jest/no-standalone-expect": [
-            "warn",
-            {
-                "additionalTestBlockFunctions": ["fcTest.prop"],
-            },
-        ],
-        "vitest/no-standalone-expect": [
-            "warn",
-            {
-                "additionalTestBlockFunctions": ["fcTest.prop"],
-            },
-        ],
-        // Type-aware pipeline is active; enable these rules after their separate behavior-focused burn-down.
-        "typescript/no-floating-promises": "off",
-        "typescript/await-thenable": "off",
-        // Auto-enabled by tsgolint v7 when `options.typeAware` is true — pin off until then.
-        "typescript/unbound-method": "off",
-        "typescript/no-base-to-string": "off",
-        "typescript/restrict-template-expressions": "off",
-        "typescript/no-redundant-type-constituents": "off",
-        "typescript/no-duplicate-type-constituents": "off",
-        "typescript/no-misused-spread": "off",
-        "typescript/require-array-sort-compare": "off",
-        "typescript/no-useless-default-assignment": "off",
-        "typescript/no-extra-non-null-assertion": "off",
-        "vitest/require-mock-type-parameters": "off",
+        "unicorn/prefer-at": "error",
+
+        // Tests.
+        "anti-slop/no-module-mocking": "error",
+        "vitest/no-focused-tests": "error",
+        "vitest/no-disabled-tests": "error",
+        "vitest/no-identical-title": "error",
     },
     "overrides": [
         {
-            "files": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"],
+            // The IO boundary: the one production file that touches the real process environment.
+            "files": ["src/output/cli-output.ts"],
+            "rules": { "node/no-process-env": "off" },
+        },
+        {
+            // Tests and test support read parsed JSON and stringify `fetch` inputs in assertions, and spawn real processes.
+            "files": ["**/*.test.ts", "**/test-*.ts", "src/testing/**", "src/e2e/**", "src/hosts/**"],
             "rules": {
+                "node/no-process-env": "off",
+                "typescript/no-base-to-string": "off",
                 "typescript/no-explicit-any": "off",
-                "eslint/no-unsafe-optional-chaining": "off",
+                "typescript/no-unsafe-argument": "off",
+                "typescript/no-unsafe-assignment": "off",
+                "typescript/no-unsafe-member-access": "off",
+                "typescript/no-unsafe-return": "off",
+                "typescript/unbound-method": "off",
+            },
+        },
+        {
+            // Untyped JavaScript run by a developer or CI, never shipped.
+            "files": ["scripts/**"],
+            "rules": {
+                "node/no-process-env": "off",
+                "typescript/no-unsafe-argument": "off",
+                "typescript/no-unsafe-assignment": "off",
+                "typescript/no-unsafe-call": "off",
+                "typescript/no-unsafe-member-access": "off",
+                "typescript/no-unsafe-return": "off",
+                "typescript/restrict-template-expressions": "off",
+            },
+        },
+        {
+            // The plugin walks an untyped syntax tree, so it inspects node shapes instead of decoding them.
+            "files": ["tools/oxlint/**"],
+            "rules": {
+                "anti-slop/no-runtime-typeof": "off",
+                "anti-slop/no-unknown-parameters": "off",
+                "anti-slop/no-unsafe-dictionary-type": "off",
+                "anti-slop/require-safety-comment-for-type-assertion": "off",
+                "typescript/switch-exhaustiveness-check": "off",
             },
         },
     ],

@@ -1,11 +1,19 @@
-import { Command, InvalidArgumentError } from 'commander';
+import { type Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
-import { LOGIN_RESUME_ARGV } from '../auth/agent-claim.ts';
+import { LOGIN_RESUME_ARGV, type PendingSignIn } from '../auth/agent-claim.ts';
 import { revokeAgentIdentity } from '../auth/agent-registration.ts';
 import { MODEM_API_KEY_ENVIRONMENT_VARIABLE, PersonCliSession, resolveCliSession } from '../auth/cli-session.ts';
-import { deletePendingLogin, deleteStoredCredential, readStoredCredential } from '../auth/credential-store.ts';
+import {
+    acquireCredentialLock,
+    deletePendingLogin,
+    deleteStoredCredential,
+    readCredentialToEnd,
+    readStoredCredential,
+    type StoredPersonCredential,
+} from '../auth/credential-store.ts';
 import { readSignedInIdentity, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import { renderIdentityText, renderPendingSignInText, signInWithAgentRegistration, type SignInRequest } from '../auth/sign-in.ts';
+import { SYSTEM_CLI_CLOCK } from '../core/cli-clock.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
 import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
@@ -23,6 +31,10 @@ interface AuthLoginOptions extends SignInCommandOptions {
     readonly code?: string;
 }
 
+interface AuthLogoutOptions extends CommandOutputOptions {
+    readonly local?: boolean;
+}
+
 /** Why a sign-in could not finish, for a person reading the failure. */
 const PENDING_MESSAGES = {
     code: 'The sign-in is waiting for the code the page shows; open the link, approve, then resume with the code',
@@ -34,7 +46,7 @@ const PENDING_MESSAGES = {
 interface LogoutPayload {
     /** Whether a stored credential was present and removed. */
     readonly removed: boolean;
-    /** Whether AuthKit ended the registration. A sign-in is only deleted once it has. */
+    /** Whether AuthKit ended the registration: false only with `--local`, which deletes a sign-in without asking it to. */
     readonly revoked?: boolean;
     /**
      * The removed file held an org API key from CLI 0.2.x. Deleting the file does not revoke the key; that is
@@ -58,7 +70,7 @@ export function registerAuthCommands(program: Command, dependencies: CliCommandD
             'finish with --resume --code',
         )
             .option('--resume', 'finish the sign-in waiting for its code instead of starting a new one')
-            .option('--code <code>', 'the code the sign-in page showed (with --resume, or to skip the prompt)')
+            .option('--code <code>', 'the code the sign-in page showed; finishes the sign-in waiting for it, as --resume does')
             .option('--force', 'start a new sign-in even when one is already stored')
             .addHelpText(
                 'after',
@@ -94,8 +106,11 @@ A link lasts five minutes; --resume without a code after that prints a new one.
     });
 
     addCommandOutputOptions(
-        authCommand.command('logout').description('End the stored sign-in on the server and delete it from this machine'),
-    ).action(async (options: CommandOutputOptions) => {
+        authCommand
+            .command('logout')
+            .description('End the stored sign-in on the server and delete it from this machine')
+            .option('--local', 'only delete it from this machine; it stays valid on the server until it expires'),
+    ).action(async (options: AuthLogoutOptions) => {
         await executeAuthLogout(options, dependencies);
     });
 }
@@ -116,14 +131,7 @@ export async function executeSignIn(
     dependencies: CliCommandDependencies,
 ): Promise<void> {
     const outcome = await signInWithAgentRegistration(dependencies, request);
-    if (outcome.status === 'pending' && outcome.unfinished === true) {
-        throw new CliExit(PENDING_MESSAGES[outcome.waiting_for], 6, {
-            code: 'CLI_LOGIN_PENDING',
-            retryable: true,
-            safeDetails: { verification_url: outcome.verification_url, expires_at: outcome.expires_at, waiting_for: outcome.waiting_for },
-            nextStep: { action: 'resume', argv: LOGIN_RESUME_ARGV },
-        });
-    }
+    if (outcome.status === 'pending' && outcome.unfinished === true) throw createLoginPending(outcome);
     try {
         if (outcome.status === 'pending') {
             await writeCommandResult(dependencies.io, { operationId, payload: outcome, renderText: renderPendingSignInText }, options);
@@ -134,6 +142,22 @@ export async function executeSignIn(
         if (outcome.status === 'pending') throw cause;
         throw createAppliedLocalStateOutputFailure(cause, { local_state_outcome: 'applied', credential_state: 'stored' });
     }
+}
+
+/** A sign-in that could not finish here: exit 6 with what a pending result carries and the command that resumes it. */
+export function createLoginPending(pending: PendingSignIn): CliExit {
+    return new CliExit(PENDING_MESSAGES[pending.waiting_for], 6, {
+        code: 'CLI_LOGIN_PENDING',
+        retryable: true,
+        safeDetails: {
+            verification_url: pending.verification_url,
+            email: pending.email,
+            expires_at: pending.expires_at,
+            waiting_for: pending.waiting_for,
+            resume_argv: pending.resume_argv,
+        },
+        nextStep: { action: 'resume', argv: LOGIN_RESUME_ARGV },
+    });
 }
 
 /** Reports who is signed in and the organization requests act in. */
@@ -174,35 +198,54 @@ async function executeAuthStatus(options: CommandOutputOptions, dependencies: Cl
  * Revokes a person's registration at the AuthKit issuer that made it, then deletes the stored sign-in and any
  * pending one. The sign-in is deleted only once AuthKit answers 200; when it cannot be reached the command
  * fails and keeps the sign-in, so it can be retried rather than left alive on the server with no local trace.
+ * `--local` accepts that trace being lost, for when the server will never answer.
  */
-async function executeAuthLogout(options: CommandOutputOptions, dependencies: CliCommandDependencies): Promise<void> {
+async function executeAuthLogout(options: AuthLogoutOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
-    const stored = await readStoredCredential(io);
-    let payload: LogoutPayload;
-    if (stored.status === 'ok' && 'person' in stored.credential) {
-        const person = stored.credential.person;
-        try {
-            await revokeAgentIdentity(dependencies.fetchImplementation, person.authkit, person.refresh_token);
-        } catch (cause) {
-            throw new CliExit('The sign-in could not be revoked, so it was kept on this machine; try `modem auth logout` again', 1, {
-                code: 'CLI_SIGN_OUT_FAILED',
-                retryable: true,
-                nextStep: { action: 'sign_out', argv: ['modem', 'auth', 'logout'] },
-                cause,
-            });
-        }
-        payload = { removed: await deleteStoredCredential(io), revoked: true };
-    } else {
-        payload = { removed: await deleteStoredCredential(io) };
-        if (payload.removed && stored.status === 'ok' && 'api_key' in stored.credential)
-            payload = { ...payload, api_key_still_valid: true };
-    }
+    let payload = await endStoredSignIn(options, dependencies);
     await deletePendingLogin(io);
     if (io.env[MODEM_API_KEY_ENVIRONMENT_VARIABLE]?.trim()) payload = { ...payload, environment_api_key_active: true };
     try {
         await writeCommandResult(io, { operationId: 'auth.logout', payload, renderText: renderLogoutText }, options);
     } catch (cause) {
         throw createAppliedLocalStateOutputFailure(cause, { local_state_outcome: 'applied', credential_state: 'absent' });
+    }
+}
+
+/**
+ * Ends and deletes the stored credential under the refresh lock, so another command cannot rotate the
+ * registration between the read and the delete and leave it signed in.
+ */
+async function endStoredSignIn(options: AuthLogoutOptions, dependencies: CliCommandDependencies): Promise<LogoutPayload> {
+    const { io } = dependencies;
+    const present = await readStoredCredential(io);
+    if (present.status === 'error' && present.reason === 'missing') return { removed: false };
+    const release = await acquireCredentialLock(io, dependencies.clock ?? SYSTEM_CLI_CLOCK);
+    try {
+        const stored = await readCredentialToEnd(io);
+        if (stored === undefined) return { removed: await deleteStoredCredential(io) };
+        if ('api_key' in stored) return { removed: await deleteStoredCredential(io), api_key_still_valid: true };
+        if (options.local !== true) await revokeStoredSignIn(stored.person, dependencies);
+        return { removed: await deleteStoredCredential(io), revoked: options.local !== true };
+    } finally {
+        await release();
+    }
+}
+
+async function revokeStoredSignIn(person: StoredPersonCredential, dependencies: CliCommandDependencies): Promise<void> {
+    try {
+        await revokeAgentIdentity(dependencies.fetchImplementation, person.authkit, person.refresh_token);
+    } catch (cause) {
+        throw new CliExit(
+            'The sign-in could not be revoked, so it was kept on this machine; try `modem auth logout` again, or delete it without revoking it with `modem auth logout --local`',
+            1,
+            {
+                code: 'CLI_SIGN_OUT_FAILED',
+                retryable: true,
+                nextStep: { action: 'sign_out', argv: ['modem', 'auth', 'logout'] },
+                cause,
+            },
+        );
     }
 }
 
@@ -214,6 +257,7 @@ function renderLogoutText(payload: LogoutPayload): string {
               ? 'Signed out; the stored credential was removed from this machine.'
               : 'No stored sign-in was found.',
     ];
+    if (payload.revoked === false) lines.push('It was not revoked, so it stays valid on the server until it expires.');
     if (payload.api_key_still_valid === true) {
         lines.push('The removed file held an API key, which is still valid; revoke it in the dashboard if it is no longer needed.');
     }

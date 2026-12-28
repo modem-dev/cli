@@ -6,9 +6,10 @@ import { writeCommandPayload } from '../output/command-output.ts';
 import { addCommandOutputOptions, type CommandOutputOptions } from '../output/output-options.ts';
 import { agentJsonValueSchema, type AgentJsonObject, type AgentJsonValue } from './agent-command-invocation.ts';
 import { supportsDashboardUrl } from './agent-response.ts';
+import { getEnforcedInputSchema } from './command-input-validation.ts';
 import {
     findAgentCommandDefinition,
-    findTopicArchiveShortcutDefinition,
+    findTopicArchiveDefinition,
     TOPIC_ARCHIVE_OPERATION_ID,
     type AgentCatalog,
     type AgentCatalogExclusion,
@@ -23,33 +24,61 @@ interface AgentCommandShortcut {
     readonly client_side?: boolean;
 }
 
+/** A shortcut with the contract `modem describe` shows for it. */
+interface DescribedShortcut {
+    readonly listing: AgentCommandShortcut;
+    readonly operationId: string;
+    readonly description: AgentJsonObject;
+}
+
+/** The input schema of a command that takes no `--input`. */
+const NO_INPUT_SCHEMA = { type: 'object', properties: {}, additionalProperties: false } as const;
+
 /**
  * Lists the shortcuts registered beside one resource's generated actions under one catalog.
- *
- * The topic archive shortcuts follow the same resolution registration uses, so discovery never advertises
- * a shortcut that was not registered or names an operation it does not execute through. With the dedicated
- * archive operation in the catalog, `topics archive` is a generated action rather than a shortcut.
+ * `topics unarchive` is registered only when the catalog has the archive operation it executes through, so it
+ * is listed under the same condition.
  */
-function listResourceShortcuts(catalog: AgentCatalog, resource: string): readonly AgentCommandShortcut[] {
+function listResourceShortcuts(catalog: AgentCatalog, resource: string): readonly DescribedShortcut[] {
     if (resource !== 'topics') return [];
-    const shortcuts: AgentCommandShortcut[] = [];
-    const archiveOperationId = findTopicArchiveShortcutDefinition(catalog)?.operationId;
-    if (archiveOperationId !== undefined) {
-        if (archiveOperationId !== TOPIC_ARCHIVE_OPERATION_ID) {
-            shortcuts.push({
-                command: 'topics archive',
-                argv: ['modem', 'topics', 'archive', '<topicId>'],
-                canonical_operation_id: archiveOperationId,
-            });
-        }
-        shortcuts.push({
+    const urlShortcut: DescribedShortcut = {
+        listing: { command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>'], client_side: true },
+        operationId: 'topics.url',
+        description: {
+            command: 'topics url',
+            summary: 'Print the Modem dashboard URL for a topic',
+            path_parameters: [{ name: 'topicId', schema: { type: 'string', format: 'uuid' } }],
+            input_required: false,
+            input_schema: NO_INPUT_SCHEMA,
+            output_schema: {
+                type: 'object',
+                properties: {
+                    topic_id: { type: 'string', format: 'uuid' },
+                    organization_slug: { type: 'string' },
+                    dashboard_url: { type: 'string', format: 'uri' },
+                },
+                required: ['topic_id', 'organization_slug', 'dashboard_url'],
+            },
+        },
+    };
+    const archive = findTopicArchiveDefinition(catalog);
+    if (archive === undefined) return [urlShortcut];
+    const unarchiveShortcut: DescribedShortcut = {
+        listing: {
             command: 'topics unarchive',
             argv: ['modem', 'topics', 'unarchive', '<topicId>'],
-            canonical_operation_id: archiveOperationId,
-        });
-    }
-    shortcuts.push({ command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'], client_side: true });
-    return shortcuts;
+            canonical_operation_id: archive.operationId,
+        },
+        operationId: archive.operationId,
+        description: {
+            ...describeCommand(archive),
+            command: 'topics unarchive',
+            summary: `Unarchive a topic through ${archive.command}`,
+            input_schema: NO_INPUT_SCHEMA,
+            input_default: { archived: false },
+        },
+    };
+    return [unarchiveShortcut, urlShortcut];
 }
 
 /**
@@ -119,8 +148,15 @@ export function registerAgentCommandDescription(
     ).action(async (resource: string, action: string | undefined, options: CommandOutputOptions) => {
         const catalog = readCatalog();
         const definition = findAgentCommandDefinition(catalog, resource, action);
-        if (definition === undefined) {
-            const candidates = filterAgentCommandDefinitions(catalog, resource).map(({ command }) => command);
+        const shortcuts = listResourceShortcuts(catalog, resource);
+        const shortcut = shortcuts.find(({ listing }) => listing.command === `${resource} ${action}`);
+        const described =
+            definition === undefined ? shortcut : { operationId: definition.operationId, description: describeCommand(definition) };
+        if (described === undefined) {
+            const candidates = [
+                ...filterAgentCommandDefinitions(catalog, resource).map(({ command }) => command),
+                ...shortcuts.map(({ listing }) => listing.command),
+            ];
             if (action === undefined) {
                 throw new CliExit(`Action required for command resource: ${resource}`, 3, {
                     code: 'CLI_COMMAND_ACTION_REQUIRED',
@@ -128,16 +164,16 @@ export function registerAgentCommandDescription(
                     nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', resource] },
                 });
             }
-            throw new CliExit(`Unknown command: ${[resource, action].filter(Boolean).join(' ')}`, 3, {
-                code: 'CLI_COMMAND_UNKNOWN',
+            throw new CliExit(`Unknown command: ${resource} ${action}`, 3, {
+                code: 'CLI_COMMAND_ACTION_UNKNOWN',
                 safeDetails: { candidates },
                 nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', resource] },
             });
         }
         await writeCommandPayload(dependencies.io, {
-            payload: describeCommand(definition),
+            payload: described.description,
             meta: {
-                operation_id: definition.operationId,
+                operation_id: described.operationId,
                 schema_version: catalog.provenance.apiVersion,
                 catalog_source: catalog.provenance.source,
             },
@@ -170,9 +206,9 @@ function listResourceActions(catalog: AgentCatalog, resource: string) {
         command: definition.command,
         summary: definition.helpSummary,
         side_effect: definition.sideEffect,
-        capabilities: getAgentCommandCapabilities(catalog, definition),
+        capabilities: getAgentCommandCapabilities(definition),
     }));
-    const shortcuts = listResourceShortcuts(catalog, resource);
+    const shortcuts = listResourceShortcuts(catalog, resource).map(({ listing }) => listing);
     if (shortcuts.length === 0) return { resource, actions };
     return { resource, actions, shortcuts };
 }
@@ -189,7 +225,7 @@ function describeCommand(definition: AgentCommandDefinition): AgentJsonObject {
         // Whether `--input` itself is mandatory cannot be inferred from input_schema: an operation can require
         // a request body while every property in it is optional, so the contract states it explicitly.
         input_required: definition.inputRequired,
-        input_schema: parseCatalogJsonValue(definition, definition.inputSchema),
+        input_schema: getEnforcedInputSchema(definition),
         output_schema: parseCatalogJsonValue(definition, definition.outputSchema),
     };
     // When `--input` is optional because the CLI supplies one, the contract states exactly what is sent.
@@ -226,14 +262,14 @@ function createJsonlDiscoveryContract() {
 }
 
 /** Lists execution features supported by one generated command without repeating their implementation details. */
-function getAgentCommandCapabilities(catalog: AgentCatalog, definition: AgentCommandDefinition): readonly string[] {
+function getAgentCommandCapabilities(definition: AgentCommandDefinition): readonly string[] {
     return [
         'output_file',
         'jq',
         ...(definition.sideEffect === 'mutation' ? ['dry_run', 'idempotency'] : []),
         ...(definition.paginated ? ['pagination', 'all_pages', 'jsonl'] : []),
         ...(supportsDashboardUrl(definition) ? ['dashboard_url'] : []),
-        ...(findTopicArchiveShortcutDefinition(catalog)?.operationId === definition.operationId ? ['archive_shortcuts'] : []),
+        ...(definition.operationId === TOPIC_ARCHIVE_OPERATION_ID ? ['archive_shortcuts'] : []),
     ];
 }
 
@@ -251,8 +287,8 @@ function filterAgentCommandDefinitions(catalog: AgentCatalog, resource: string):
     if (matches.length > 0) return matches;
     const resources = [...new Set(definitions.map((definition) => definition.resource))];
     throw new CliExit(`Unknown command resource: ${resource}; expected ${resources.join(', ')}`, 3, {
-        code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
-        safeDetails: { resources },
+        code: 'CLI_COMMAND_UNKNOWN',
+        safeDetails: { candidates: resources },
         nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list'] },
     });
 }

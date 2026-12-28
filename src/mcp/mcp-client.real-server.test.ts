@@ -40,6 +40,7 @@ function createRealServerFetch(options: Parameters<typeof createMcpHandler>[1]):
 function connect(fetch: CliFetch): Promise<McpClient> {
     return McpClient.connect({
         fetch,
+        credentialKind: 'api_key',
         url: new URL('https://mcp.modem.dev/mcp'),
         secrets: [],
         clientVersion: '9.9.9',

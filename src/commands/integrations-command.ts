@@ -118,16 +118,15 @@ export function renderIntegrationTable(rows: readonly IntegrationRow[], pin: Arg
             { field: 'slug', heading: 'slug' },
             { field: 'name', heading: 'name' },
             { field: 'state', heading: 'state' },
-            { field: 'detail', heading: 'detail' },
+            { field: 'detail', heading: 'detail', whole: true },
         ],
     );
 }
 
 function describeIntegrationRow(row: IntegrationRow, pin: ArgvPinner): string {
     if (row.state === 'connected') {
-        const issues = row.healthIssues ?? [];
-        const health = issues.length > 0 ? ` — ${issues.length} health issue${issues.length === 1 ? '' : 's'}` : '';
-        return `${row.externalName ?? 'connected'}${health}`;
+        const health = row.healthIssues.map((issue) => issue.message).join('; ');
+        return `${row.externalName ?? 'connected'}${health === '' ? '' : ` — ${health}`}`;
     }
     if (row.state === 'locked') return row.requiredPlan === undefined ? 'requires a higher plan' : `requires the ${row.requiredPlan} plan`;
     return row.connectUrl === undefined ? 'connect in the dashboard' : renderArgv(pin(['modem', 'integrations', 'connect', row.slug]));

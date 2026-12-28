@@ -56,7 +56,7 @@ describe('pinning every command in a result payload', () => {
         const payload = {
             status: 'pending',
             resume_argv: RESUME,
-            ran_argv: ['claude', 'mcp', 'add', 'modem'],
+            ran_argv: [['claude', 'mcp', 'add', 'modem']],
             organizations: [
                 { slug: 'acme', use_argv: ['modem', 'org', 'switch', 'acme'] },
                 { slug: 'sso', use_argv: undefined },
@@ -76,7 +76,7 @@ describe('pinning every command in a result payload', () => {
         expect(pinProfileInPayload(payload, BY_FLAG)).toEqual({
             status: 'pending',
             resume_argv: PINNED_RESUME,
-            ran_argv: ['claude', 'mcp', 'add', 'modem'],
+            ran_argv: [['claude', 'mcp', 'add', 'modem']],
             organizations: [{ slug: 'acme', use_argv: ['modem', '--profile', 'staging', 'org', 'switch', 'acme'] }, { slug: 'sso' }],
             next_steps: [
                 { step: 'sign_in', argv: ['modem', '--profile', 'staging', 'auth', 'login'] },

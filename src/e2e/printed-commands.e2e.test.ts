@@ -125,7 +125,7 @@ describe.each([
 
         const started = await runSelected('auth', 'login', '--email', 'ada@example.test', '--no-wait', '--format', 'text');
         const [resume] = printedCommandLines(started.stdout);
-        expect(started.stdout).toContain(`Then run: modem --profile ${PROFILE} auth login --resume --code '<code>'`);
+        expect(started.stdout).toContain(`template: modem --profile ${PROFILE} auth login --resume --code '<code>'`);
         const resumed = await runAsPrinted([...withCode(resume ?? [], fake.approveClaim()), '--format', 'text']);
         expect(resumed.exitCode).toBe(0);
 

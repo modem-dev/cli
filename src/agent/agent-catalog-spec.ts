@@ -16,6 +16,8 @@ export interface AgentCatalogSpec {
     readonly source: AgentCatalogSource;
     /** The document as JSON text. */
     readonly text: string;
+    /** The file it was read from, named in failures. */
+    readonly path?: string;
 }
 
 /** The committed `openapi/openapi.json`, which the build inlines into the executable. */
@@ -27,20 +29,30 @@ export const BUNDLED_AGENT_CATALOG_SPEC: AgentCatalogSpec = {
 /**
  * Reads the spec named by `MODEM_CATALOG_FILE`, or returns undefined when the variable is unset or blank.
  *
- * The override is caller configuration, so a file that cannot be read fails the command with exit 3 and
- * `CLI_CATALOG_FILE_INVALID` rather than falling back to the bundled spec. What the file holds is checked
- * when the catalog is derived from it.
+ * A file that cannot be read returns the `CLI_CATALOG_FILE_INVALID` failure (exit 3) instead of throwing it:
+ * the command tree reports it from every command that needs the catalog, and the other commands still run.
+ * The CLI never falls back to the bundled spec. What the file holds is checked when the catalog is derived.
  */
-export async function readAgentCatalogOverride(io: CliIo): Promise<AgentCatalogSpec | undefined> {
+export async function readAgentCatalogOverride(io: CliIo): Promise<AgentCatalogSpec | CliExit | undefined> {
     const overridePath = io.env[CATALOG_FILE_ENVIRONMENT_VARIABLE]?.trim();
     if (!overridePath) return undefined;
     const absolutePath = path.resolve(overridePath);
     try {
-        return { source: 'local_file', text: await io.readFile(absolutePath, { maxBytes: MAX_CATALOG_FILE_BYTES }) };
+        return {
+            source: 'local_file',
+            path: absolutePath,
+            text: await io.readFile(absolutePath, { maxBytes: MAX_CATALOG_FILE_BYTES }),
+        };
     } catch (cause) {
-        throw new CliExit(`The OpenAPI catalog file named by ${CATALOG_FILE_ENVIRONMENT_VARIABLE} could not be read: ${absolutePath}`, 3, {
-            code: 'CLI_CATALOG_FILE_INVALID',
-            cause,
-        });
+        const reason = cause instanceof Error ? cause.message : 'the read failed';
+        return new CliExit(
+            `The OpenAPI catalog file named by ${CATALOG_FILE_ENVIRONMENT_VARIABLE} could not be read: ${absolutePath} (${reason})`,
+            3,
+            {
+                code: 'CLI_CATALOG_FILE_INVALID',
+                safeDetails: { path: absolutePath, reason },
+                cause,
+            },
+        );
     }
 }

@@ -29,6 +29,17 @@ import { isSafeEndpointUrl, type ModemOrigins } from './cli-config.ts';
 export const MODEM_AUTHKIT_DOMAIN_ENVIRONMENT_VARIABLE = 'MODEM_AUTHKIT_DOMAIN';
 
 const JWT_BEARER_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:jwt-bearer';
+/** How long one sign-in request may wait for response headers, and then for the whole body. */
+const SIGN_IN_HEADER_TIMEOUT_MS = 15_000;
+const SIGN_IN_BODY_TIMEOUT_MS = 5_000;
+/** The longest one sign-in request can take. A process refreshing or revoking holds the credential lock for this long. */
+export const SIGN_IN_REQUEST_DEADLINE_MS = SIGN_IN_HEADER_TIMEOUT_MS + SIGN_IN_BODY_TIMEOUT_MS;
+/** How the HTTP transport names a deadline that passed, in terms of an API request. */
+const HTTP_DEADLINE_CODES: ReadonlySet<string> = new Set([
+    'CLI_HTTP_HEADER_TIMEOUT',
+    'CLI_HTTP_BODY_TIMEOUT',
+    'CLI_HTTP_BODY_TOTAL_TIMEOUT',
+]);
 /** Bound on a server-supplied error message retained for display. */
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 /** Names this client to AuthKit, so its logs can tell the CLI from a browser. */
@@ -294,12 +305,29 @@ function toAgentIdentity(parsed: z.infer<typeof identitySchema>): AgentIdentity 
 }
 
 function sendDiscoveryRequest(fetchImplementation: CliFetch, url: URL): Promise<CliHttpResponse> {
-    return sendApiRequest(
-        fetchImplementation,
-        url,
-        { method: 'GET', headers: { Accept: 'application/json', 'User-Agent': CLI_USER_AGENT } },
-        { retryableTransportFailure: true },
-    );
+    return sendSignInRequest(fetchImplementation, url, {
+        method: 'GET',
+        headers: { Accept: 'application/json', 'User-Agent': CLI_USER_AGENT },
+    });
+}
+
+/** Sends one sign-in request within {@link SIGN_IN_REQUEST_DEADLINE_MS}, reporting a missed deadline as the sign-in service's. */
+async function sendSignInRequest(fetchImplementation: CliFetch, url: URL, init: RequestInit): Promise<CliHttpResponse> {
+    try {
+        return await sendApiRequest(fetchImplementation, url, init, {
+            retryableTransportFailure: true,
+            headerTimeoutMs: SIGN_IN_HEADER_TIMEOUT_MS,
+            bodyTotalTimeoutMs: SIGN_IN_BODY_TIMEOUT_MS,
+        });
+    } catch (cause) {
+        if (!(cause instanceof CliExit) || !HTTP_DEADLINE_CODES.has(cause.code)) throw cause;
+        throw new CliExit('The sign-in service did not answer in time; try again shortly', 1, {
+            code: 'CLI_SIGN_IN_SERVICE_UNAVAILABLE',
+            retryable: true,
+            safeDetails: cause.safeDetails,
+            cause,
+        });
+    }
 }
 
 function sendAgentAuthJson(fetchImplementation: CliFetch, url: string, body: Record<string, string>): Promise<CliHttpResponse> {
@@ -320,12 +348,11 @@ async function sendAgentAuthRequest(
     contentType: string,
     body: string,
 ): Promise<CliHttpResponse> {
-    const response = await sendApiRequest(
-        fetchImplementation,
-        new URL(url),
-        { method: 'POST', headers: { 'Content-Type': contentType, Accept: 'application/json', 'User-Agent': CLI_USER_AGENT }, body },
-        { retryableTransportFailure: true },
-    );
+    const response = await sendSignInRequest(fetchImplementation, new URL(url), {
+        method: 'POST',
+        headers: { 'Content-Type': contentType, Accept: 'application/json', 'User-Agent': CLI_USER_AGENT },
+        body,
+    });
     const error = readErrorBody(response);
     if (response.status === 429 || error?.code === 'rate_limit_exceeded') {
         const retryAfterSeconds = error?.retryAfter ?? parseRetryAfterHeader(response.headers.get('retry-after'));

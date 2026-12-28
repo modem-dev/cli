@@ -29,8 +29,9 @@ export interface FakeIntegration {
     displayName: string;
     state: 'connected' | 'not-connected' | 'available' | 'locked';
     requiredPlan?: string;
-    healthIssues: string[];
-    events7d: number;
+    healthIssues: { code: string; message: string; severity: 'error' | 'warning' }[];
+    /** Null for a plan-locked integration and for one that produces no ingest messages. */
+    events7d: number | null;
     externalName?: string;
     connectedAt?: string;
     settingsUrl: string;
@@ -55,7 +56,7 @@ export interface FakeRequestRecord {
 export interface FakeTool {
     readonly name: string;
     readonly description: string;
-    readonly inputSchema: CliProtocolObject;
+    readonly inputSchema?: CliProtocolObject;
     readonly annotations?: { readonly readOnlyHint?: boolean; readonly destructiveHint?: boolean };
 }
 
@@ -119,6 +120,26 @@ interface Fault {
     remaining: number;
     readonly respond: () => Response | Promise<Response>;
 }
+
+/** One topic as `GET /v1/topics` returns it. */
+const FAKE_TOPIC = {
+    id: '11111111-1111-4111-8111-111111111111',
+    title: 'SSO login loop',
+    summary: 'Customers are sent back to the login page after SSO.',
+    priority: 'high',
+    issueType: 'bug_report',
+    lifecycleState: 'open',
+    lifecycleStateConfidence: 0.9,
+    linkedTicket: null,
+    keywords: ['sso'],
+    sources: ['slack'],
+    authors: [],
+    persons: [],
+    eventCount: 3,
+    messageCount: 3,
+    staffResponseGroupCount: 0,
+    totalGroupCount: 1,
+};
 
 const FAKE_API_KEY = 'modem_fake_ci_key';
 /** Agent access tokens live five minutes. */
@@ -243,7 +264,13 @@ export class FakeModem {
     integrations: FakeIntegration[] = [
         createIntegration('slack', 'Slack'),
         createIntegration('linear', 'Linear'),
-        { ...createIntegration('salesforce', 'Salesforce'), state: 'locked', requiredPlan: 'enterprise', connectUrl: undefined },
+        {
+            ...createIntegration('salesforce', 'Salesforce'),
+            state: 'locked',
+            requiredPlan: 'enterprise',
+            events7d: null,
+            connectUrl: undefined,
+        },
     ];
     tools: FakeTool[] = [...DEFAULT_TOOLS];
 
@@ -422,6 +449,8 @@ export class FakeModem {
         };
         this.requests.push(record);
         this.onRequest?.(record);
+        // As a real `fetch` does, a request aborted while in flight rejects instead of answering.
+        request.signal.throwIfAborted();
         const fault = this.#faults.find(
             (candidate) =>
                 candidate.remaining > 0 &&
@@ -636,7 +665,7 @@ export class FakeModem {
         }
         if (url.pathname === '/v1/integrations' && request.method === 'GET') return this.#listIntegrations(url);
         if (url.pathname === '/v1/topics' && request.method === 'GET') {
-            return json({ data: [{ id: 'topic_1', title: 'SSO login loop', priority: 'high' }], totalCount: 1, page: 1, limit: 20 });
+            return json({ data: [FAKE_TOPIC], totalCount: 1, page: 1, limit: 20 });
         }
         return json({ code: 'NOT_FOUND', message: 'Not found' }, 404);
     }

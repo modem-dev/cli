@@ -142,7 +142,6 @@ describe('modem auth login: the claim', () => {
                 email: EMAIL,
                 authkit: { issuer: 'https://authkit.modem.test' },
                 workos_organization_id: 'org_01ACME',
-                organization: { id: 'org_1', slug: 'acme', name: 'Acme' },
             },
         });
         expect(JSON.stringify(harness.storedCredential())).not.toMatch(/access_token|fake_signature|cat_claim_/u);
@@ -196,7 +195,17 @@ describe('modem auth login: the claim', () => {
 
         expect(pending.exitCode).toBe(6);
         expect(pending.envelope()).toMatchObject({
-            error: { code: 'CLI_LOGIN_PENDING', retryable: true, details: { waiting_for: 'approval' } },
+            error: {
+                code: 'CLI_LOGIN_PENDING',
+                retryable: true,
+                details: {
+                    waiting_for: 'approval',
+                    email: EMAIL,
+                    verification_url: expect.stringContaining('/cli/agent-claim?token='),
+                    expires_at: expect.any(String),
+                    resume_argv: RESUME_ARGV,
+                },
+            },
             next_steps: [{ action: 'resume', argv: RESUME_ARGV }],
         });
         expect(once.exitCode).toBe(6);
@@ -307,6 +316,64 @@ describe('modem auth login: the claim', () => {
         expect(terminal.io.commands[0]?.args[0]).toMatch(CLAIM_LINK);
         expect(noOpen.io.commands).toEqual([]);
         expect(agent.io.commands).toEqual([]);
+    });
+
+    it('shows the link before it tries to open a browser, which may hang', async () => {
+        const shownWhenOpened: string[] = [];
+        const harness = createCliHarness({
+            signedIn: false,
+            io: {
+                stderrIsTTY: true,
+                runCommand: () => {
+                    shownWhenOpened.push(harness.io.stderr.join(''));
+                    return { code: 0, stdout: '', stderr: '' };
+                },
+            },
+        });
+
+        const result = await harness.run('auth', 'login', '--email', EMAIL, '--no-wait');
+
+        expect(result.data()).toMatchObject({ browser_opened: true });
+        expect(shownWhenOpened).toEqual([expect.stringMatching(CLAIM_LINK)]);
+    });
+
+    it('finishes the pending sign-in with --code alone, instead of replacing the claim the code is for', async () => {
+        const harness = createCliHarness({ signedIn: false });
+        await harness.run('auth', 'login', '--email', EMAIL, '--no-wait');
+
+        const result = await harness.run('auth', 'login', '--code', harness.fake.approveClaim());
+
+        expect(result.exitCode).toBe(0);
+        expect(result.data()).toMatchObject({ status: 'signed_in', already_signed_in: false });
+        expect(harness.fake.claims).toHaveLength(1);
+    });
+
+    it('refuses --code when no sign-in is waiting for one, registering nothing', async () => {
+        const harness = createCliHarness({ signedIn: false });
+
+        const result = await harness.run('auth', 'login', '--email', EMAIL, '--code', 'BCDF-GHJK');
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error).toMatchObject({
+            code: 'CLI_LOGIN_RESUME_UNKNOWN',
+            message: expect.stringContaining('No Modem sign-in is in progress'),
+        });
+        expect(harness.fake.requests).toEqual([]);
+    });
+
+    it('registers nothing when the claim could not be stored', async () => {
+        const harness = createCliHarness({ signedIn: false });
+        Object.assign(harness.io, {
+            writeFile: async () => {
+                throw new Error('EACCES: permission denied');
+            },
+        });
+
+        const result = await harness.run('auth', 'login', '--email', EMAIL, '--no-wait');
+
+        expect(result.exitCode).toBe(1);
+        expect(result.envelope().error).toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED', retryable: false });
+        expect(harness.fake.requests).toEqual([]);
     });
 
     it('without a terminal or --code, exits 6 with the resume command instead of waiting', async () => {
@@ -447,6 +514,63 @@ describe('modem auth logout', () => {
         });
         expect(harness.storedCredential()).toBeDefined();
         expect((await harness.run('auth', 'logout')).data()).toEqual({ removed: true, revoked: true });
+    });
+
+    it('deletes the sign-in without revoking it with --local, and says it stays valid on the server', async () => {
+        const harness = createCliHarness();
+        const terminal = createCliHarness({ io: { stdoutIsTTY: true } });
+        harness.fake.failNext('/oauth2/revoke', () => new Response('upstream down', { status: 502 }));
+
+        const refused = await harness.run('auth', 'logout');
+        const local = await harness.run('auth', 'logout', '--local');
+
+        expect(refused.envelope().error?.message).toContain('modem auth logout --local');
+        expect(local.exitCode).toBe(0);
+        expect(local.data()).toEqual({ removed: true, revoked: false });
+        expect(harness.fake.requestsTo('/oauth2/revoke')).toHaveLength(1);
+        expect(harness.storedCredential()).toBeUndefined();
+        expect((await terminal.run('auth', 'logout', '--local')).stdout).toBe(
+            'Signed out; the stored credential was removed from this machine.\nIt was not revoked, so it stays valid on the server until it expires.\n',
+        );
+    });
+
+    it('waits for another command’s refresh, then revokes the identity that refresh stored', async () => {
+        const harness = createCliHarness();
+        harness.fake.expireAssertions();
+        const spent = JSON.stringify(harness.storedCredential()).match(/rt_\d+_fake_refresh_token/u)?.[0];
+        let logout: ReturnType<typeof harness.run> | undefined;
+        harness.fake.onRequest = (request) => {
+            if (request.path !== '/agent/identity') return;
+            harness.fake.onRequest = undefined;
+            logout = harness.run('auth', 'logout');
+        };
+
+        await harness.run('auth', 'status');
+        await logout;
+
+        expect(harness.storedCredential()).toBeUndefined();
+        expect(new URLSearchParams(harness.fake.requestsTo('/oauth2/revoke')[0]?.body).get('token')).not.toBe(spent);
+        expect(harness.fake.revokedSessions).toEqual(['agent_reg_1']);
+    });
+
+    it('reports a sign-in it could not delete as a local failure', async () => {
+        const harness = createCliHarness();
+        const { removeFile } = harness.io;
+        Object.assign(harness.io, {
+            removeFile: async (filePath: string) => {
+                if (filePath === TEST_CLI_CREDENTIAL_PATH) throw new Error('EPERM: operation not permitted');
+                await removeFile(filePath);
+            },
+        });
+
+        const result = await harness.run('auth', 'logout');
+
+        expect(result.exitCode).toBe(1);
+        expect(result.envelope().error).toMatchObject({
+            code: 'CLI_CREDENTIAL_WRITE_FAILED',
+            retryable: false,
+            details: { path: TEST_CLI_CREDENTIAL_PATH },
+        });
     });
 
     it('revokes at the issuer that made the sign-in, whatever MODEM_AUTHKIT_DOMAIN names now', async () => {

@@ -6,6 +6,15 @@ export interface CliCommandRoute {
     readonly commandPath: readonly string[];
     readonly unknownCommand?: string;
     readonly candidates?: readonly string[];
+    /** Why the commands that could have matched are missing, when they could not be built. */
+    readonly unavailable?: CliExit;
+}
+
+const missingSubcommandFailures = new WeakMap<Command, CliExit>();
+
+/** Records why some sub-commands of `parent` could not be built, so naming one reports that and not a typo. */
+export function setMissingSubcommandFailure(parent: Command, failure: CliExit): void {
+    missingSubcommandFailures.set(parent, failure);
 }
 
 /** Resolves leading command names without interpreting leaf positional arguments or options. */
@@ -20,6 +29,7 @@ export function resolveCliCommandRoute(program: Command, arguments_: readonly st
                 commandPath,
                 unknownCommand: argument,
                 candidates: command.commands.map((candidate) => candidate.name()),
+                unavailable: missingSubcommandFailures.get(command),
             };
         }
         commandPath.push(childCommand.name());
@@ -30,6 +40,7 @@ export function resolveCliCommandRoute(program: Command, arguments_: readonly st
 
 /** Creates a routing error that teaches the noun-first command convention and points to local help. */
 export function createUnknownCommandError(route: CliCommandRoute): CliExit {
+    if (route.unavailable !== undefined) return route.unavailable;
     const helpCommand = ['modem', ...route.commandPath, '--help'];
     const scope = route.commandPath.join(' ');
     const message =
@@ -43,7 +54,7 @@ export function createUnknownCommandError(route: CliCommandRoute): CliExit {
     });
 }
 
-/** Rewrites legacy root or group positional help into the one canonical suffix --help argv. */
+/** Rewrites positional help (`modem help topics`, `modem topics help`) into the one canonical suffix --help argv. */
 export function createCanonicalHelpArgv(program: Command, arguments_: readonly string[]): string[] | undefined {
     if (arguments_[0] === 'help') return ['modem', ...arguments_.slice(1), '--help'];
     const rootCommand = program.commands.find((command) => command.name() === arguments_[0]);

@@ -2,6 +2,12 @@
     "compilerOptions": {
         "strict": true,
         "noUncheckedIndexedAccess": true,
+        "noFallthroughCasesInSwitch": true,
+        "noImplicitOverride": true,
+        "noImplicitReturns": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "verbatimModuleSyntax": true,
         "noEmit": true,
         "target": "ES2022",
         "rootDir": ".",
@@ -9,18 +15,12 @@
         "moduleResolution": "bundler",
         "allowImportingTsExtensions": true,
         "erasableSyntaxOnly": true,
-        "allowSyntheticDefaultImports": true,
-        "esModuleInterop": true,
         "skipLibCheck": true,
         "resolveJsonModule": true,
-        "isolatedModules": true,
         "types": ["node", "vitest/globals"],
-        "declaration": true,
-        "declarationMap": true,
-        "sourceMap": true,
         "incremental": true,
         "tsBuildInfoFile": "node_modules/.cache/tsconfig.tsbuildinfo"
     },
-    "include": ["bin", "src", "types", "vitest.config.ts"],
+    "include": ["bin", "src", "tools", "types", "*.config.ts"],
     "exclude": ["node_modules"]
 }

@@ -1,34 +1,26 @@
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { CliExit } from '../core/cli-errors.ts';
 import type { AgentCatalogSource, AgentCatalogSpec } from './agent-catalog-spec.ts';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+/** Path item fields that are not operations. Every other field but an `x-` extension is an HTTP method. */
+const NON_OPERATION_PATH_ITEM_FIELDS: ReadonlySet<string> = new Set(['summary', 'description', 'servers', 'parameters']);
+/** Header parameters OpenAPI says are described elsewhere; the CLI sends each of them itself. */
+const IMPLICIT_HEADER_NAMES: ReadonlySet<string> = new Set(['accept', 'content-type', 'authorization']);
 const MAX_COMMAND_HELP_SUMMARY_LENGTH = 100;
-/** The dedicated archive operation, which the generated `topics archive` command and the unarchive shortcut execute through. */
+/** The dedicated archive operation, which `topics archive` and `topics unarchive` execute through. */
 export const TOPIC_ARCHIVE_OPERATION_ID = 'topics.archive';
-/**
- * Hand-written sub-command names, keyed by resource, each mapped to the one operation allowed to claim it.
- *
- * A name mapped to `undefined` belongs to a hand-written command outright. A name mapped to an operation id is
- * one the CLI registers itself only until the spec carries that operation; any other claimant is excluded.
- * The CLI always registers these resources as groups, so no operation can claim one as a single root command.
- */
-const BUILT_IN_RESOURCE_ACTION_OPERATION_IDS: ReadonlyMap<string, ReadonlyMap<string, string | undefined>> = new Map([
-    [
-        'topics',
-        new Map([
-            ['archive', TOPIC_ARCHIVE_OPERATION_ID],
-            ['unarchive', undefined],
-            ['url', undefined],
-        ]),
-    ],
-    ['integrations', new Map([['connect', undefined]])],
+/** Sub-command names, keyed by resource, that belong to hand-written commands and no operation can claim. */
+const BUILT_IN_RESOURCE_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+    ['topics', new Set(['unarchive', 'url'])],
+    ['integrations', new Set(['connect'])],
 ]);
 /** Command tokens Commander registers unambiguously: lowercase kebab-case words, no option or argument syntax. */
 const COMMAND_TOKEN_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 /** Path parameter names safe to interpolate into a Commander `<argument>` declaration. */
 const PATH_PARAMETER_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/u;
+/** One `{name}` placeholder in an OpenAPI path template. */
+const PATH_PLACEHOLDER_PATTERN = /\{([^{}]*)\}/gu;
 /** Command registration binds one positional argument, so an operation with more has no CLI shape. */
 const MAX_COMMAND_PATH_PARAMETERS = 1;
 /** Control and format characters removed from spec prose before it is printed as command help. */
@@ -37,20 +29,18 @@ const httpMethodSchema = z.enum(HTTP_METHODS);
 const unknownRecordSchema = z.record(z.string(), z.unknown());
 const openApiDocumentSchema = z.object({
     openapi: z.string().min(1),
-    info: z.object({
-        title: z.string().min(1),
-        version: z.string().min(1),
-    }),
+    info: z.object({ version: z.string().min(1) }),
     paths: z.record(z.string(), z.record(z.string(), z.unknown())),
 });
 const openApiParameterSchema = z.object({
     in: z.enum(['path', 'query', 'header', 'cookie']),
     name: z.string(),
     required: z.boolean().optional(),
-    schema: z.unknown(),
+    style: z.string().optional(),
+    schema: z.unknown().optional(),
 });
-/** One OpenAPI operation parameter inspected while generating agent command input schemas. */
-export type AgentOpenApiParameter = z.infer<typeof openApiParameterSchema>;
+const pathItemParametersSchema = z.array(openApiParameterSchema).default([]);
+type AgentOpenApiParameter = z.infer<typeof openApiParameterSchema>;
 const openApiOperationSchema = z.object({
     operationId: z.string().min(1),
     summary: z.string().min(1).optional(),
@@ -59,34 +49,34 @@ const openApiOperationSchema = z.object({
     requestBody: z
         .object({
             required: z.boolean().optional(),
-            content: z.record(z.string(), z.object({ schema: z.unknown() })),
+            content: z.record(z.string(), z.object({ schema: z.unknown().optional() })),
         })
         .optional(),
     responses: z.record(
         z.string(),
         z.object({
-            content: z.record(z.string(), z.object({ schema: z.unknown() })).optional(),
+            content: z.record(z.string(), z.object({ schema: z.unknown().optional() })).optional(),
         }),
     ),
 });
+type OpenApiOperation = z.infer<typeof openApiOperationSchema>;
 /** Reads the operation id off an operation that failed the full schema, so its exclusion can still name it. */
 const openApiOperationIdSchema = z.object({ operationId: z.string().min(1) });
 /** Reads the declared property names of an object JSON Schema without asserting anything else about it. */
 const declaredSchemaPropertiesSchema = z.object({ properties: z.record(z.string(), z.unknown()) });
 
+/** Reads the JSON types a schema declares; a schema that declares none accepts every type. */
+const declaredSchemaTypesSchema = z.object({
+    type: z.union([z.string().transform((type) => [type]), z.array(z.string())]).optional(),
+});
+
 /** HTTP methods represented by the public OpenAPI command catalog. */
-export type AgentCommandMethod = z.infer<typeof httpMethodSchema>;
+type AgentCommandMethod = z.infer<typeof httpMethodSchema>;
 
 /** One positional path parameter accepted before command options. */
 export interface AgentPathParameter {
     readonly name: string;
     readonly schema: unknown;
-}
-
-/** Curated example attached to generated command metadata. */
-export interface AgentCommandExample {
-    readonly description: string;
-    readonly argv: readonly string[];
 }
 
 /** Input the CLI sends for a command when the caller supplies none. */
@@ -99,7 +89,6 @@ export interface AgentCommandDefinition {
     readonly resource: string;
     readonly action?: string;
     readonly command: string;
-    readonly argv: readonly string[];
     readonly operationId: string;
     readonly description: string;
     readonly helpSummary: string;
@@ -113,34 +102,41 @@ export interface AgentCommandDefinition {
     readonly inputSchema: unknown;
     readonly outputSchema: unknown;
     readonly sideEffect: 'none' | 'mutation';
-    readonly idempotency: 'unsupported' | 'optional';
     readonly paginated: boolean;
-    readonly examples: readonly AgentCommandExample[];
 }
 
 /**
  * Why one spec operation produced no generated command.
  *
- * - `operation_invalid`: the operation object is not a usable OpenAPI operation.
+ * - `operation_invalid`: the operation, or its path item, is not something the CLI can read.
+ * - `method_unsupported`: the CLI sends no requests with its HTTP method.
+ * - `operation_id_unsupported`: its operation id has more than a resource and an action.
  * - `command_name_unusable`: no resource or action token it derives can be registered as a command name.
  * - `built_in_command`: its derived name belongs to a command the CLI registers itself.
  * - `command_name_conflict`: another operation derives the same command name.
  * - `resource_shape_conflict`: its resource would be both a single root command and a group of actions.
- * - `path_parameters_unsupported`: it has more path parameters than a command binds, or one with an unusable name.
- * - `input_constraint_mismatch`: it no longer has the query parameters a hand-written CLI constraint needs.
+ * - `path_parameters_unsupported`: it has more path parameters than a command binds, one with an unusable name, or a
+ *   placeholder in its path that no parameter declares.
+ * - `input_unsupported`: it takes input a command cannot send, such as a body that is not a JSON object, a required
+ *   header, or a required query parameter beside a body.
+ * - `input_constraint_mismatch`: it does not take the input a hand-written CLI constraint or default needs.
  */
 export type AgentCatalogExclusionReason =
     | 'operation_invalid'
+    | 'method_unsupported'
+    | 'operation_id_unsupported'
     | 'command_name_unusable'
     | 'built_in_command'
     | 'command_name_conflict'
     | 'resource_shape_conflict'
     | 'path_parameters_unsupported'
+    | 'input_unsupported'
     | 'input_constraint_mismatch';
 
 /** One spec operation left out of the generated command set. It stays reachable through `modem api`. */
 export interface AgentCatalogExclusion {
-    readonly method: AgentCommandMethod;
+    /** The HTTP method in upper case, or `*` for a path item whose operations are in another document. */
+    readonly method: string;
     readonly path: string;
     readonly operationId?: string;
     /** The command name the operation derived, when it derived one. */
@@ -151,11 +147,7 @@ export interface AgentCatalogExclusion {
 /** Which spec a catalog was derived from. */
 export interface AgentCatalogProvenance {
     readonly source: AgentCatalogSource;
-    readonly openapiVersion: string;
-    readonly apiTitle: string;
     readonly apiVersion: string;
-    /** SHA-256 of the document's compact JSON serialization, so it identifies the contents whatever the file's formatting. */
-    readonly sha256: string;
 }
 
 /** The generated commands one spec yields, the operations it carries that yield none, and which spec that was. */
@@ -168,13 +160,12 @@ export interface AgentCatalog {
 
 interface CommandOverlay {
     readonly argv?: readonly string[];
-    readonly examples?: readonly AgentCommandExample[];
     readonly defaultInput?: AgentCommandDefaultInput;
 }
 
 /** Where one spec operation sits in the document, kept so an exclusion can still name it. */
 interface AgentCatalogOperationSource {
-    readonly method: AgentCommandMethod;
+    readonly method: string;
     readonly path: string;
     readonly operationId?: string;
 }
@@ -184,6 +175,8 @@ interface BuiltAgentCatalogOperation extends AgentCatalogOperationSource {
     readonly definition: AgentCommandDefinition;
     /** True when the command name was assigned by hand in the overlay rather than derived from the spec. */
     readonly curatedName: boolean;
+    /** False when the operation takes input a command cannot send. */
+    readonly inputSupported: boolean;
 }
 
 /** One spec operation no definition could be built for, and why. */
@@ -204,104 +197,15 @@ const EXACTLY_ONE_QUERY_CONSTRAINTS = {
 const exactlyOneQueryConstraintByOperationId = new Map<string, ExactlyOneQueryConstraint>(Object.entries(EXACTLY_ONE_QUERY_CONSTRAINTS));
 
 const COMMAND_OVERLAY = {
-    'companies.createCompanies': {
-        argv: ['companies', 'create'],
-        examples: [
-            {
-                description: 'Validate one company creation before sending it',
-                argv: ['modem', 'companies', 'create', '--input', '{"companies":[{"domain":"acme.example","name":"Acme"}]}', '--dry-run'],
-            },
-        ],
-    },
-    'companies.bulkUpdate': {
-        examples: [
-            {
-                description: 'Validate a company batch update before sending it',
-                argv: ['modem', 'companies', 'bulk-update', '--input', '{"companies":[{"companyId":"123","isVip":true}]}', '--dry-run'],
-            },
-        ],
-    },
-    'people.createPeople': {
-        argv: ['people', 'create'],
-        examples: [
-            {
-                description: 'Validate one person creation before sending it',
-                argv: [
-                    'modem',
-                    'people',
-                    'create',
-                    '--input',
-                    '{"people":[{"displayName":"Ada Lovelace","primaryEmail":"ada@example.com"}]}',
-                    '--dry-run',
-                ],
-            },
-        ],
-    },
-    'people.bulkUpdate': {
-        examples: [
-            {
-                description: 'Validate a person batch update before sending it',
-                argv: ['modem', 'people', 'bulk-update', '--input', '{"people":[{"personId":"123","isVip":true}]}', '--dry-run'],
-            },
-        ],
-    },
-    'identities.identify': {
-        argv: ['identify'],
-        examples: [
-            {
-                description: 'Validate an identity upsert before sending it',
-                argv: [
-                    'modem',
-                    'identify',
-                    '--input',
-                    '{"identifications":[{"person":{"displayName":"Ada Lovelace","email":"ada@example.com"}}]}',
-                    '--dry-run',
-                ],
-            },
-        ],
-    },
-    'topics.getTopicPersons': {
-        argv: ['topics', 'get-people'],
-    },
-    'topics.archive': {
-        // The spec requires a body because one route both archives and restores. The command is named for
-        // archiving, so a bare `modem topics archive <topicId>` archives, as it did before the route existed.
-        defaultInput: { archived: true },
-    },
-    'topics.update': {
-        examples: [
-            {
-                description: 'Validate a topic mutation without sending it',
-                argv: ['modem', 'topics', 'update', '<topicId>', '--input', '{"priority":"high"}', '--dry-run'],
-            },
-            {
-                description: 'Validate topic archive sugar without sending it',
-                argv: ['modem', 'topics', 'archive', '<topicId>', '--reason', 'Duplicate topic', '--dry-run'],
-            },
-            {
-                description: 'Validate topic unarchive sugar without sending it',
-                argv: ['modem', 'topics', 'unarchive', '<topicId>', '--dry-run'],
-            },
-        ],
-    },
-    'whoami.get': {
-        // A single-operation resource reads better as a bare verb than `modem whoami get`.
-        argv: ['whoami'],
-        examples: [
-            {
-                description: 'Confirm which organization the active credential belongs to',
-                argv: ['modem', 'whoami', '--json'],
-            },
-        ],
-    },
-    'topics.list': {
-        examples: [
-            {
-                description: 'Stream every matching topic as JSON Lines',
-                argv: ['modem', 'topics', 'list', '--input', '{"search":"billing"}', '--format', 'jsonl'],
-            },
-        ],
-    },
+    'companies.createCompanies': { argv: ['companies', 'create'] },
+    'people.createPeople': { argv: ['people', 'create'] },
+    'identities.identify': { argv: ['identify'] },
+    'topics.getTopicPersons': { argv: ['topics', 'get-people'] },
+    // The spec requires a body because one route both archives and restores. The command is named for
+    // archiving, so a bare `modem topics archive <topicId>` archives.
+    [TOPIC_ARCHIVE_OPERATION_ID]: { defaultInput: { archived: true } },
+    // A single-operation resource reads better as a bare verb than `modem whoami get`.
+    'whoami.get': { argv: ['whoami'] },
 } satisfies Readonly<Record<string, CommandOverlay>>;
 const commandOverlayByOperationId = new Map<string, CommandOverlay>(Object.entries(COMMAND_OVERLAY));
 
@@ -321,16 +225,18 @@ export function deriveAgentCatalog(spec: AgentCatalogSpec, builtInCommandNames: 
     try {
         parsedJson = JSON.parse(spec.text);
     } catch (cause) {
-        throw new CliExit(`${specLabel} OpenAPI command catalog is invalid`, 1, {
+        throw new CliExit(`${specLabel} OpenAPI command catalog is not valid JSON`, 1, {
             code: 'CLI_CATALOG_INVALID',
+            safeDetails: { reason: cause instanceof Error ? cause.message : 'not valid JSON' },
             cause,
         });
     }
 
     const documentResult = openApiDocumentSchema.safeParse(parsedJson);
     if (!documentResult.success) {
-        throw new CliExit(`${specLabel} OpenAPI command catalog is invalid`, 1, {
+        throw new CliExit(`${specLabel} OpenAPI command catalog is not an OpenAPI document`, 1, {
             code: 'CLI_CATALOG_INVALID',
+            safeDetails: { reason: z.prettifyError(documentResult.error) },
             fieldIssues: documentResult.error.issues.map((issue) => ({
                 path: issue.path.join('.'),
                 message: issue.message,
@@ -341,19 +247,7 @@ export function deriveAgentCatalog(spec: AgentCatalogSpec, builtInCommandNames: 
 
     const operations: AgentCatalogOperation[] = [];
     for (const [pathname, pathItem] of Object.entries(documentResult.data.paths)) {
-        for (const [rawMethod, rawOperation] of Object.entries(pathItem)) {
-            const methodResult = httpMethodSchema.safeParse(rawMethod.toUpperCase());
-            if (!methodResult.success) continue;
-            const source = { method: methodResult.data, path: pathname };
-            const operationResult = openApiOperationSchema.safeParse(rawOperation);
-            if (operationResult.success) {
-                operations.push(readAgentCatalogOperation(source, operationResult.data));
-                continue;
-            }
-            const operationIdResult = openApiOperationIdSchema.safeParse(rawOperation);
-            const unreadable = { ...source, unbuiltReason: 'operation_invalid' } as const;
-            operations.push(operationIdResult.success ? { ...unreadable, operationId: operationIdResult.data.operationId } : unreadable);
-        }
+        operations.push(...readPathItemOperations(pathname, pathItem));
     }
 
     const exclusionReasons = resolveAgentCatalogExclusions(operations, builtInCommandNames);
@@ -376,10 +270,7 @@ export function deriveAgentCatalog(spec: AgentCatalogSpec, builtInCommandNames: 
         exclusions,
         provenance: {
             source: spec.source,
-            openapiVersion: documentResult.data.openapi,
-            apiTitle: documentResult.data.info.title,
             apiVersion: documentResult.data.info.version,
-            sha256: createHash('sha256').update(JSON.stringify(parsedJson)).digest('hex'),
         },
     };
 }
@@ -389,15 +280,54 @@ export function findAgentCommandDefinition(catalog: AgentCatalog, resource: stri
     return catalog.definitions.find((definition) => definition.resource === resource && definition.action === action);
 }
 
-/**
- * Finds the operation the hand-written topic archive shortcuts execute through.
- *
- * That is the dedicated archive operation whenever the catalog carries it. A catalog without that route
- * (an override holding an older spec) falls back to `topics update`, which accepts the same `archived` and
- * `archivedReason` fields, so the shortcuts keep working against either.
- */
-export function findTopicArchiveShortcutDefinition(catalog: AgentCatalog): AgentCommandDefinition | undefined {
-    return findAgentCommandDefinition(catalog, 'topics', 'archive') ?? findAgentCommandDefinition(catalog, 'topics', 'update');
+/** Finds the operation `topics unarchive` executes through; without it the CLI has no such command. */
+export function findTopicArchiveDefinition(catalog: AgentCatalog): AgentCommandDefinition | undefined {
+    return catalog.definitions.find((definition) => definition.operationId === TOPIC_ARCHIVE_OPERATION_ID);
+}
+
+/** Reads every operation of one path item, whatever its method, so none is dropped without a record. */
+function readPathItemOperations(pathname: string, pathItem: z.output<typeof unknownRecordSchema>): readonly AgentCatalogOperation[] {
+    const sharedParameters = pathItemParametersSchema.safeParse(pathItem.parameters);
+    return Object.entries(pathItem)
+        .filter(([field]) => !NON_OPERATION_PATH_ITEM_FIELDS.has(field) && !field.startsWith('x-'))
+        .flatMap(([field, rawOperation]): readonly AgentCatalogOperation[] => {
+            if (field === '$ref') return [{ method: '*', path: pathname, unbuiltReason: 'operation_invalid' }];
+            // OpenAPI 3.2 lists methods it has no field for by name, under this one.
+            const additional = field === 'additionalOperations' ? unknownRecordSchema.safeParse(rawOperation) : undefined;
+            const operations = additional?.success ? Object.entries(additional.data) : [[field, rawOperation] as const];
+            return operations.map(([method, operation]) =>
+                readPathItemOperation(
+                    pathname,
+                    method.toUpperCase(),
+                    openApiOperationSchema.safeParse(operation).data,
+                    openApiOperationIdSchema.safeParse(operation).data?.operationId,
+                    sharedParameters.data,
+                ),
+            );
+        });
+}
+
+/** Builds one operation with its path item's parameters merged in, or records why it cannot be read. */
+function readPathItemOperation(
+    pathname: string,
+    method: string,
+    operation: OpenApiOperation | undefined,
+    operationId: string | undefined,
+    sharedParameters: readonly AgentOpenApiParameter[] | undefined,
+): AgentCatalogOperation {
+    const location = { method, path: pathname };
+    const source = operationId === undefined ? location : { ...location, operationId };
+    const methodResult = httpMethodSchema.safeParse(method);
+    if (!methodResult.success) return { ...source, unbuiltReason: 'method_unsupported' };
+    if (operation === undefined || sharedParameters === undefined) return { ...source, unbuiltReason: 'operation_invalid' };
+    const ownParameters = operation.parameters ?? [];
+    const inheritedParameters = sharedParameters.filter(
+        (shared) => !ownParameters.some((own) => own.name === shared.name && own.in === shared.in),
+    );
+    return readAgentCatalogOperation(pathname, methodResult.data, {
+        ...operation,
+        parameters: [...inheritedParameters, ...ownParameters],
+    });
 }
 
 /**
@@ -405,25 +335,79 @@ export function findTopicArchiveShortcutDefinition(catalog: AgentCatalog): Agent
  *
  * Nothing here throws: an operation this CLI cannot name or constrain is that operation's problem alone.
  */
-function readAgentCatalogOperation(
-    location: Pick<AgentCatalogOperationSource, 'method' | 'path'>,
-    operation: z.infer<typeof openApiOperationSchema>,
-): AgentCatalogOperation {
-    const source = { ...location, operationId: operation.operationId };
-    const pathname = location.path;
-    const curatedArgv = commandOverlayByOperationId.get(operation.operationId)?.argv;
-    const commandArgv = curatedArgv ?? deriveCommandArgv(operation.operationId, pathname);
+function readAgentCatalogOperation(pathname: string, method: AgentCommandMethod, operation: OpenApiOperation): AgentCatalogOperation {
+    const source = { method, path: pathname, operationId: operation.operationId };
+    const overlay = commandOverlayByOperationId.get(operation.operationId);
+    if (overlay?.argv === undefined && operation.operationId.split('.').length > 2) {
+        return { ...source, unbuiltReason: 'operation_id_unsupported' };
+    }
+    const commandArgv = overlay?.argv ?? deriveCommandArgv(operation.operationId, pathname);
     const resource = commandArgv[0];
     if (resource === undefined) return { ...source, unbuiltReason: 'command_name_unusable' };
     const exactlyOneFields = getAgentExactlyOneQueryFields(operation.operationId);
-    if (exactlyOneFields !== undefined && findUnusableExactlyOneQueryField(operation.parameters ?? [], exactlyOneFields) !== undefined) {
+    if (exactlyOneFields !== undefined && !hasExactlyOneQueryFields(operation.parameters ?? [], exactlyOneFields)) {
+        return { ...source, unbuiltReason: 'input_constraint_mismatch' };
+    }
+    if (overlay?.defaultInput !== undefined && !acceptsDefaultInput(operation, overlay.defaultInput)) {
         return { ...source, unbuiltReason: 'input_constraint_mismatch' };
     }
     return {
         ...source,
-        definition: createAgentCommandDefinition(pathname, location.method, operation, resource, commandArgv),
-        curatedName: curatedArgv !== undefined,
+        definition: createAgentCommandDefinition(pathname, method, operation, resource, commandArgv),
+        curatedName: overlay?.argv !== undefined,
+        inputSupported: hasSupportedInput(method, operation),
     };
+}
+
+/** True when a body declares every field the CLI sends by default. */
+function acceptsDefaultInput(operation: OpenApiOperation, defaultInput: AgentCommandDefaultInput): boolean {
+    const declared = declaredSchemaPropertiesSchema.safeParse(operation.requestBody?.content['application/json']?.schema);
+    return declared.success && Object.keys(defaultInput).every((field) => Object.hasOwn(declared.data.properties, field));
+}
+
+/**
+ * True when a command can send everything the operation requires, in the form the operation expects.
+ *
+ * `--input` is one JSON object, sent either as a JSON body or as query parameters. An optional parameter the
+ * CLI cannot send does not exclude an operation: the request is correct without it.
+ */
+function hasSupportedInput(method: AgentCommandMethod, operation: OpenApiOperation): boolean {
+    const parameters = operation.parameters ?? [];
+    const unsendableParameter = parameters.some((parameter) => {
+        switch (parameter.in) {
+            case 'path':
+                return parameter.schema === undefined;
+            case 'query':
+                return operation.requestBody === undefined ? !isSupportedQueryParameter(parameter) : parameter.required === true;
+            case 'header':
+                return parameter.required === true && !isHeaderSentByCli(method, parameter.name.toLowerCase());
+            case 'cookie':
+                return parameter.required === true;
+        }
+    });
+    if (unsendableParameter) return false;
+    if (operation.requestBody === undefined) return true;
+    // `fetch` refuses a GET with a body.
+    if (method === 'GET') return false;
+    const bodySchema = unknownRecordSchema.safeParse(operation.requestBody.content['application/json']?.schema);
+    return bodySchema.success && (readDeclaredTypes(bodySchema.data)?.includes('object') ?? true);
+}
+
+/** True for the headers every generated request carries. */
+function isHeaderSentByCli(method: AgentCommandMethod, headerName: string): boolean {
+    return IMPLICIT_HEADER_NAMES.has(headerName) || (method !== 'GET' && headerName === 'idempotency-key');
+}
+
+/** Arrays and objects are sent in bracket notation, which only the `deepObject` style describes. */
+function isSupportedQueryParameter(parameter: AgentOpenApiParameter): boolean {
+    if (parameter.schema === undefined) return false;
+    const types = readDeclaredTypes(parameter.schema) ?? [];
+    return parameter.style === 'deepObject' || !(types.includes('array') || types.includes('object'));
+}
+
+/** Reads the JSON types a schema declares, or undefined when it declares none. */
+function readDeclaredTypes(schema: AgentOpenApiParameter['schema']): readonly string[] | undefined {
+    return declaredSchemaTypesSchema.safeParse(schema).data?.type;
 }
 
 /** Describes one excluded operation for discovery, naming the command it would have been when it derived one. */
@@ -438,7 +422,7 @@ function createAgentCatalogExclusion(operation: AgentCatalogOperation, reason: A
 function createAgentCommandDefinition(
     pathname: string,
     method: AgentCommandMethod,
-    operation: z.infer<typeof openApiOperationSchema>,
+    operation: OpenApiOperation,
     resource: string,
     commandArgv: readonly string[],
 ): AgentCommandDefinition {
@@ -468,7 +452,6 @@ function createAgentCommandDefinition(
     const definition = {
         resource,
         command: commandArgv.join(' '),
-        argv: ['modem', ...commandArgv, ...pathParameters.map(({ name }) => `<${name}>`), ...(inputRequired ? ['--input', '<json>'] : [])],
         operationId: operation.operationId,
         description,
         helpSummary: deriveAgentCommandHelpSummary(summary, description),
@@ -480,9 +463,7 @@ function createAgentCommandDefinition(
         inputSchema,
         outputSchema,
         sideEffect,
-        idempotency: sideEffect === 'mutation' ? 'optional' : 'unsupported',
         paginated: outputSchemaResult.success && isPaginatedOperation(queryParameters, outputSchemaResult.data),
-        examples: overlay?.examples ?? [],
     } satisfies AgentCommandDefinition;
     const action = commandArgv[1];
     const namedDefinition = action === undefined ? definition : { ...definition, action };
@@ -520,7 +501,7 @@ export function deriveAgentCommandHelpSummary(summary: string | undefined, descr
 
 /** Derives predictable kebab-case command tokens from an oRPC operation id. */
 function deriveCommandArgv(operationId: string, pathname: string): readonly string[] {
-    const [operationResource, operationAction] = operationId.split('.', 2);
+    const [operationResource, operationAction] = operationId.split('.');
     const pathResource = pathname.split('/').filter(Boolean)[0];
     const resource = pathResource ?? operationResource;
     if (!resource) return [];
@@ -534,10 +515,8 @@ export function getAgentExactlyOneQueryFields(operationId: string): readonly [st
 }
 
 /** Builds one JSON object schema from OpenAPI query parameters plus typed CLI-only constraints. */
-export function createAgentQueryInputSchema(operationId: string, operationParameters: readonly AgentOpenApiParameter[]) {
+function createAgentQueryInputSchema(operationId: string, operationParameters: readonly AgentOpenApiParameter[]) {
     const exactlyOneFields = getAgentExactlyOneQueryFields(operationId);
-    if (exactlyOneFields !== undefined) assertExactlyOneQueryParameters(operationId, operationParameters, exactlyOneFields);
-
     const queryParameters = operationParameters.filter((parameter) => parameter.in === 'query');
     const properties = Object.fromEntries(queryParameters.map((parameter) => [parameter.name, parameter.schema]));
     const required = queryParameters.filter((parameter) => parameter.required === true).map((parameter) => parameter.name);
@@ -556,29 +535,11 @@ export function createAgentQueryInputSchema(operationId: string, operationParame
     return required.length === 0 ? { ...schema, oneOf } : { ...schema, required, oneOf };
 }
 
-/** Fails schema construction when a constrained field is missing, duplicated, or no longer a query parameter. */
-function assertExactlyOneQueryParameters(
-    operationId: string,
-    operationParameters: readonly AgentOpenApiParameter[],
-    fields: readonly [string, string],
-): void {
-    const field = findUnusableExactlyOneQueryField(operationParameters, fields);
-    if (field === undefined) return;
-    throw new CliExit(
-        `CLI exactly-one query constraint is invalid for ${operationId}: ${field} must appear exactly once as a query parameter`,
-        1,
-        { code: 'CLI_CATALOG_INVALID' },
-    );
-}
-
-/** Returns the first constrained field that does not appear exactly once as a query parameter, if any. */
-function findUnusableExactlyOneQueryField(
-    operationParameters: readonly AgentOpenApiParameter[],
-    fields: readonly [string, string],
-): string | undefined {
-    return fields.find((field) => {
+/** True when each constrained field appears exactly once, as a query parameter. */
+function hasExactlyOneQueryFields(operationParameters: readonly AgentOpenApiParameter[], fields: readonly [string, string]): boolean {
+    return fields.every((field) => {
         const matches = operationParameters.filter((parameter) => parameter.name === field);
-        return matches.length !== 1 || matches[0]?.in !== 'query';
+        return matches.length === 1 && matches[0]?.in === 'query';
     });
 }
 
@@ -591,7 +552,7 @@ function findUnusableExactlyOneQueryField(
  * in order, each over what the previous one left:
  *
  * 1. An operation that cannot be a command on its own — no definition, an unregistrable token, a name the
- *    CLI registers itself, path parameters a command cannot bind — is excluded.
+ *    CLI registers itself, path parameters a command cannot bind, input it cannot send — is excluded.
  * 2. A command name claimed by several operations goes to the one whose name was curated by hand; with no
  *    single curated claimant none of them gets it, so a request can never be silently rerouted.
  * 3. A resource is either one root command or a group of actions. Given both, a curated root keeps the
@@ -611,7 +572,7 @@ function resolveAgentCatalogExclusions(
             exclusionReasons.set(operation, operation.unbuiltReason);
             continue;
         }
-        const reason = findUnregistrableCommandReason(operation.definition, builtInCommandNames);
+        const reason = findUnregistrableCommandReason(operation, builtInCommandNames);
         if (reason === undefined) builtOperations.push(operation);
         else exclusionReasons.set(operation, reason);
     }
@@ -651,37 +612,24 @@ function resolveAgentCatalogExclusions(
 
 /** Returns why one definition cannot be registered as a command regardless of what else the spec carries. */
 function findUnregistrableCommandReason(
-    definition: AgentCommandDefinition,
+    { definition, inputSupported }: BuiltAgentCatalogOperation,
     builtInCommandNames: ReadonlySet<string>,
 ): AgentCatalogExclusionReason | undefined {
     const tokens = definition.action === undefined ? [definition.resource] : [definition.resource, definition.action];
     if (!tokens.every((token) => COMMAND_TOKEN_PATTERN.test(token))) return 'command_name_unusable';
     if (builtInCommandNames.has(definition.resource)) return 'built_in_command';
-    const isBuiltIn =
-        definition.action === undefined
-            ? BUILT_IN_RESOURCE_ACTION_OPERATION_IDS.has(definition.resource)
-            : isBuiltInResourceAction(definition, definition.action);
+    const builtInActions = BUILT_IN_RESOURCE_ACTIONS.get(definition.resource);
+    // The CLI always registers these resources as groups, so no operation can claim one as a root command either.
+    const isBuiltIn = definition.action === undefined ? builtInActions !== undefined : builtInActions?.has(definition.action);
     if (isBuiltIn) return 'built_in_command';
     if (definition.pathParameters.length > MAX_COMMAND_PATH_PARAMETERS) return 'path_parameters_unsupported';
     if (!definition.pathParameters.every(({ name }) => PATH_PARAMETER_NAME_PATTERN.test(name))) return 'path_parameters_unsupported';
-    return undefined;
-}
-
-/**
- * True when a hand-written sub-command owns this action name and the definition is not the operation it wraps.
- *
- * The wrapped operation must also be one the hand-written sugar can drive: `topics archive` sends a body
- * carrying `archived`. An operation that reuses the id with another contract is a different operation
- * as far as the CLI is concerned, so the name stays with the hand-written command.
- */
-function isBuiltInResourceAction(definition: AgentCommandDefinition, action: string): boolean {
-    const builtInActions = BUILT_IN_RESOURCE_ACTION_OPERATION_IDS.get(definition.resource);
-    if (builtInActions === undefined || !builtInActions.has(action)) return false;
-    if (builtInActions.get(action) !== definition.operationId) return true;
-    if (definition.defaultInput === undefined) return true;
-    const declaredProperties = declaredSchemaPropertiesSchema.safeParse(definition.inputSchema);
-    if (!declaredProperties.success) return true;
-    return !Object.keys(definition.defaultInput).every((field) => Object.hasOwn(declaredProperties.data.properties, field));
+    const placeholders = [...definition.path.matchAll(PATH_PLACEHOLDER_PATTERN)].map((match) => match[1]);
+    const declaredNames = definition.pathParameters.map(({ name }) => name);
+    if (placeholders.length !== declaredNames.length || !declaredNames.every((name) => placeholders.includes(name))) {
+        return 'path_parameters_unsupported';
+    }
+    return inputSupported ? undefined : 'input_unsupported';
 }
 
 /** Detects the uniform public list envelope and page controls without a manual endpoint list. */

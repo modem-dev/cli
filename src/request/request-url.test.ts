@@ -7,6 +7,11 @@ describe('resolveApiRequestUrl', () => {
         ['/topics', 'https://api.test/api/v1/topics'],
         ['topics', 'https://api.test/api/v1/topics'],
         ['topics?existing=one', 'https://api.test/api/v1/topics?existing=one'],
+        ['/topics/100%25', 'https://api.test/api/v1/topics/100%25'],
+        ['/topics/%252e%252e/x', 'https://api.test/api/v1/topics/%252e%252e/x'],
+        ['/topics/a%2Fb', 'https://api.test/api/v1/topics/a%2Fb'],
+        ['/a:b', 'https://api.test/api/v1/a:b'],
+        ['/topics/a:b', 'https://api.test/api/v1/topics/a:b'],
     ])('joins %s beneath the preserved API root', (path, expected) => {
         expect(resolveApiRequestUrl(baseUrl, path, []).href).toBe(expected);
     });
@@ -28,24 +33,16 @@ describe('resolveApiRequestUrl', () => {
         '//evil.test/path',
         '../admin',
         '%2e%2e/admin',
-        '%252e%252e/admin',
-        '%252525252e%252525252e/admin',
-        'topics%2f..%2fadmin',
+        '%2E./admin',
+        '/topics/../admin',
+        '/topics/.',
+        '.\t./admin',
         'topics#fragment',
         'topics?value=#fragment',
         'topics%broken',
         'topics\\admin',
     ])('rejects path escape %s', (path) => {
         expect(() => resolveApiRequestUrl(baseUrl, path, [])).toThrow(/Request path/u);
-    });
-
-    it('rejects traversal that remains encoded after the decoding limit', () => {
-        let deeplyEncodedTraversal = '../admin';
-        for (let encodePass = 0; encodePass < 9; encodePass += 1) {
-            deeplyEncodedTraversal = encodeURIComponent(deeplyEncodedTraversal);
-        }
-
-        expect(() => resolveApiRequestUrl(baseUrl, deeplyEncodedTraversal, [])).toThrow(/exceeds 8/u);
     });
 
     it.each(['missing-equals', '=value'])('rejects malformed query entry %s', (queryEntry) => {

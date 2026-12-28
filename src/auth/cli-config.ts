@@ -43,6 +43,27 @@ export function resolveModemOrigins(io: CliIo): ModemOrigins {
     return { apiUrl, appUrl, mcpUrl };
 }
 
+/** The three origins a stored sign-in, finished or pending, was made against. */
+export interface SignInOrigins {
+    readonly app_origin: string;
+    readonly api_origin: string;
+    readonly mcp_origin: string;
+}
+
+/** The origins of the deployment this invocation addresses, as a sign-in records them. */
+export function describeSignInOrigins(origins: ModemOrigins): SignInOrigins {
+    return { app_origin: origins.appUrl.origin, api_origin: origins.apiUrl.origin, mcp_origin: origins.mcpUrl.origin };
+}
+
+/** True when a stored sign-in was made against exactly the deployment this invocation addresses. */
+export function isSignInFor(stored: SignInOrigins, origins: ModemOrigins): boolean {
+    return (
+        stored.app_origin === origins.appUrl.origin &&
+        stored.api_origin === origins.apiUrl.origin &&
+        stored.mcp_origin === origins.mcpUrl.origin
+    );
+}
+
 /**
  * Parses one endpoint, refusing anything that could send a token somewhere unintended. `label` names what
  * supplied the value (an environment variable or a `profile add` option) in the failure.

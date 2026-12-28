@@ -91,44 +91,14 @@ describe('published CLI executable', () => {
         expect(result.stderr).toEqual(Buffer.alloc(0));
     });
 
-    it('emits one safe envelope when malformed raw HTTP failure JSON encodes a request secret', () => {
+    it('emits one safe envelope when a raw HTTP failure body repeats the credential', () => {
         const apiKey = 'modem_process_secret';
-        const encodedSecret = [...apiKey].map((character) => `\\u${character.codePointAt(0)?.toString(16).padStart(4, '0')}`).join('');
-        const result = runBuiltRawApiFailure(Buffer.from(`{"message":"${encodedSecret}"`), apiKey);
+        const result = runBuiltRawApiFailure(Buffer.from(`Rejected ${apiKey}`), apiKey, 'text/plain');
 
-        expect(result.error).toBeUndefined();
-        expect(result.status).toBe(1);
-        expect(result.stderr).toEqual(Buffer.alloc(0));
-        const stdout = result.stdout.toString('utf8');
-        expect(JSON.parse(stdout)).toMatchObject({
-            protocol_version: '1',
-            ok: false,
-            error: { retryable: true },
-        });
-        expect(stdout).not.toContain(apiKey);
-        expect(stdout).not.toContain(encodedSecret);
-    });
-
-    it('emits one safe envelope when alternate-encoding raw bytes contain a request secret', () => {
-        const apiKey = 'modem_utf16_secret';
-        const result = runBuiltRawApiFailure(Buffer.from(`Rejected ${apiKey}`, 'utf16le'), apiKey, 'text/plain; charset=utf-16le');
-
-        expect(result.error).toBeUndefined();
-        expect(result.status).toBe(1);
-        expect(result.stderr).toEqual(Buffer.alloc(0));
-        const stdout = result.stdout.toString('utf8');
-        expect(JSON.parse(stdout)).toMatchObject({ protocol_version: '1', ok: false });
-        expect(stdout).not.toContain(apiKey);
-    });
-
-    it('fails closed for charset-free binary failure bytes whose encoding is ambiguous', () => {
-        const apiKey = 'modem_binary_secret';
-        const result = runBuiltRawApiFailure(Buffer.from(`Rejected ${apiKey}`, 'utf16le'), apiKey, 'application/octet-stream');
-
-        expect(result.error).toBeUndefined();
         expect(result.status).toBe(1);
         expect(result.stderr).toEqual(Buffer.alloc(0));
         expect(JSON.parse(result.stdout.toString('utf8'))).toMatchObject({ protocol_version: '1', ok: false });
+        expect(result.stdout.toString('utf8')).not.toContain(apiKey);
     });
 });
 
@@ -140,7 +110,7 @@ describe('publishable package', () => {
         expect(manifest.version).not.toContain('-');
         expect(manifest.publishConfig).toEqual({ access: 'public' });
         expect(manifest.scripts.prepublishOnly).toBeUndefined();
-        expect(manifest.scripts.release).toBe('pnpm run verify:pack && pnpm publish --access public');
+        expect(manifest.scripts.release).toBe('node scripts/release.mjs');
         expect(Object.keys(manifest.scripts).filter((scriptName) => scriptName.startsWith('release'))).toEqual(['release']);
         expect(manifest.modem.commandSpecVersion).toBe('2');
     });

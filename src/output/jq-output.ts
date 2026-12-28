@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
 import { CliExit } from '../core/cli-errors.ts';
-import type { CliIo } from '../core/cli-io.ts';
+import type { CliCommandResult, CliIo } from '../core/cli-io.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import type { CliSuccessEnvelope } from './cli-output.ts';
 
@@ -18,22 +18,28 @@ export function addJqOutputOption(command: Command): Command {
 }
 
 /** Rejects jq with JSONL before a command reads input, authenticates, or emits records. */
-export function assertJqOutputCompatible(actionCommand: Command): void {
+function assertJqOutputCompatible(actionCommand: Command): void {
     if (actionCommand.getOptionValue('jq') === undefined || actionCommand.getOptionValue('format') !== 'jsonl') return;
     throw new CliExit('--jq cannot be combined with --format jsonl', 3, { code: 'CLI_JQ_JSONL_CONFLICT' });
 }
 
 /** Runs the system jq executable against one complete success envelope and returns its exact stdout. */
 export async function projectCliSuccessWithJq(io: CliIo, envelope: CliSuccessEnvelope, expression: string): Promise<string> {
-    const result = await io.runCommand('jq', ['--', expression], {
-        stdin: JSON.stringify(envelope),
-        timeoutMs: JQ_EXECUTION_TIMEOUT_MS,
-        maximumOutputBytes: MAX_JQ_OUTPUT_BYTES,
-        env: createJqEnvironment(io.env),
-    });
-    if (result.termination === 'spawn_error' && result.errorCode === 'ENOENT') {
-        throw new CliExit('The system jq executable was not found', 1, { code: 'CLI_JQ_NOT_FOUND' });
+    let result: CliCommandResult;
+    try {
+        // jq 1.6 refuses `--` before its filter; the leading space keeps an expression that starts with `-` from
+        // being read as an option, and jq ignores it.
+        result = await io.runCommand('jq', [` ${expression}`], {
+            stdin: JSON.stringify(envelope),
+            timeoutMs: JQ_EXECUTION_TIMEOUT_MS,
+            maximumOutputBytes: MAX_JQ_OUTPUT_BYTES,
+            env: createJqEnvironment(io.env),
+        });
+    } catch (cause) {
+        // Node throws, rather than reporting a failed child, for some executables it cannot start.
+        throw createJqUnavailable(cause);
     }
+    if (result.termination === 'spawn_error') throw createJqUnavailable(undefined, result.errorCode);
     if (result.code !== 0) {
         const safeDetails = {
             ...(result.termination === undefined ? { jq_exit_code: result.code } : { termination: result.termination }),
@@ -45,6 +51,12 @@ export async function projectCliSuccessWithJq(io: CliIo, envelope: CliSuccessEnv
         });
     }
     return result.stdout;
+}
+
+/** Creates the failure for a jq executable that is missing or that this machine cannot run. */
+function createJqUnavailable(cause: unknown, errorCode?: string): CliExit {
+    const message = errorCode === 'ENOENT' ? 'The system jq executable was not found' : 'The system jq executable could not be run';
+    return new CliExit(message, 1, { code: 'CLI_JQ_NOT_FOUND', safeDetails: { spawn_error: errorCode }, cause });
 }
 
 /**

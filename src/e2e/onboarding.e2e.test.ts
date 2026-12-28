@@ -136,7 +136,7 @@ describe('onboarding as a coding agent with no terminal', () => {
         expect(answer.data()).toMatchObject({ status: 'completed', text: 'Three customers asked about SSO this week.' });
 
         // The OpenAPI-derived commands and the raw passthrough work with the same sign-in.
-        expect((await run('topics', 'list')).envelope()).toMatchObject({ ok: true, data: [{ id: 'topic_1' }] });
+        expect((await run('topics', 'list')).envelope()).toMatchObject({ ok: true, data: [{ title: 'SSO login loop' }] });
         expect((await run('api', 'GET', '/whoami')).exitCode).toBe(0);
 
         // Reversible.
@@ -474,7 +474,7 @@ describe('onboarding telemetry, profiles and the claude CLI, end to end', () => 
         const status = await world.run(['status', '--json'], { env });
 
         const addArgv = ['claude', 'mcp', 'add', '--transport', 'http', '--scope', 'user', 'modem', `${world.server.origin}/mcp`];
-        expect(installed.data()).toMatchObject({ state: 'installed', changed: true, ran_argv: addArgv, path: config });
+        expect(installed.data()).toMatchObject({ state: 'installed', changed: true, ran_argv: [addArgv], path: config });
         expect(again.data()).toMatchObject({ state: 'installed', changed: false });
         expect(printed.data()).toMatchObject({ state: 'manual', changed: false, manual_argv: addArgv });
         // One call in all: state comes from the file, so nothing but the change itself starts the binary.

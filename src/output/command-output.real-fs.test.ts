@@ -23,34 +23,110 @@ async function getTestFileHandlePrototype(probePath: string): Promise<ShortWrite
 }
 
 describe('real filesystem command output containment', () => {
-    afterEach(() => {
-        vi.unstubAllEnvs();
-    });
-
-    it('rejects an output path beneath a detectable symlink or junction parent', async () => {
+    it('writes beneath a linked directory, which the caller chose', async () => {
         const root = await mkdtemp(path.join(tmpdir(), 'modem-output-parent-'));
         const realParent = path.join(root, 'real-parent');
         const linkedParent = path.join(root, 'linked-parent');
-        await mkdir(path.join(realParent, 'nested'), { recursive: true });
+        await mkdir(realParent);
         await symlink(realParent, linkedParent, process.platform === 'win32' ? 'junction' : 'dir');
-        const io = createProcessCliIo(() => undefined);
+        const io = { ...createProcessCliIo(() => undefined), writeStdout: () => undefined };
 
         try {
-            await expect(assertCommandOutputWritable(io, path.join(linkedParent, 'nested', 'result.json'))).rejects.toMatchObject({
-                code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
+            const outputFile = path.join(linkedParent, 'nested', 'result.json');
+            await assertCommandOutputWritable(io, outputFile);
+            await writeCommandPayload(io, { payload: { id: 1 }, outputFile, format: 'json' });
+            expect(JSON.parse(await readFile(path.join(realParent, 'nested', 'result.json'), 'utf8'))).toMatchObject({ data: { id: 1 } });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('refuses before any request a path no file can be created at', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-output-parent-'));
+        const io = createProcessCliIo(() => undefined);
+        try {
+            await writeFile(path.join(root, 'notes.txt'), 'x');
+            await symlink(path.join(root, 'nowhere'), path.join(root, 'dangling'));
+            const refusal = (reason: string, parent: string) => ({
+                code: 'CLI_OUTPUT_PATH_INVALID',
+                exitCode: 3,
+                safeDetails: { reason, parent: path.join(root, parent) },
+            });
+
+            await expect(assertCommandOutputWritable(io, path.join(root, 'notes.txt', 'a', 'out.json'))).rejects.toMatchObject(
+                refusal('not_a_directory', 'notes.txt'),
+            );
+            await expect(assertCommandOutputWritable(io, path.join(root, 'dangling', 'out.json'))).rejects.toMatchObject(
+                refusal('not_a_directory', 'dangling'),
+            );
+            await expect(assertCommandOutputWritable(io, path.join(root, 'new', 'deep', 'out.json'))).resolves.toBeUndefined();
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('refuses before any request a path beneath a read-only directory', async () => {
+        // Windows has no such mode, and root may write anywhere.
+        if (process.platform === 'win32' || process.getuid?.() === 0) return;
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-output-read-only-'));
+        const parent = path.join(root, 'read-only');
+        try {
+            await mkdir(parent, { mode: 0o500 });
+
+            await expect(
+                assertCommandOutputWritable(
+                    createProcessCliIo(() => undefined),
+                    path.join(parent, 'new', 'out.json'),
+                ),
+            ).rejects.toMatchObject({ code: 'CLI_OUTPUT_PATH_INVALID', safeDetails: { reason: 'not_writable', parent } });
+        } finally {
+            await rm(root, { recursive: true, force: true });
+        }
+    });
+
+    it('writes response bytes that are not UTF-8 unchanged and hashes exactly them', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-output-bytes-'));
+        const outputFile = path.join(root, 'image.png');
+        const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+        const stdout: string[] = [];
+        const io = { ...createProcessCliIo(() => undefined), writeStdout: (text: string) => stdout.push(text) };
+        try {
+            const reservation = await reserveRawCommandOutput(io, outputFile);
+            await reservation.write(bytes);
+            await reservation.complete();
+
+            expect(new Uint8Array(await readFile(outputFile))).toEqual(bytes);
+            expect(JSON.parse(stdout.join(''))).toMatchObject({
+                format: 'raw',
+                byte_count: bytes.byteLength,
+                sha256: createHash('sha256').update(bytes).digest('hex'),
             });
         } finally {
             await rm(root, { recursive: true, force: true });
         }
     });
 
-    it('allows an ordinary descendant through the trusted POSIX /tmp platform alias', async () => {
-        if (process.platform === 'win32') return;
-        const root = await mkdtemp('/tmp/modem-output-alias-');
-        vi.stubEnv('TMPDIR', undefined);
-        const io = createProcessCliIo(() => undefined);
+    it('abort removes the staged file at any stage, more than once, and keeps a completed one', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-output-abort-'));
+        const io = { ...createProcessCliIo(() => undefined), writeStdout: () => undefined };
+        const reserve = (name: string) => reserveRawCommandOutput(io, path.join(root, name));
         try {
-            await expect(assertCommandOutputWritable(io, path.join(root, 'result.json'))).resolves.toBeUndefined();
+            const untouched = await reserve('untouched');
+            await untouched.abort();
+
+            const writing = await reserve('writing');
+            const write = writing.write(new Uint8Array(1024 * 1024)).catch(() => undefined);
+            await Promise.all([writing.abort(), writing.abort(), write]);
+            await writing.abort();
+            expect(await readdir(root)).toEqual([]);
+            await expect(writing.write(new Uint8Array(1))).rejects.toMatchObject({ code: 'CLI_OUTPUT_WRITE_FAILED' });
+            await expect(writing.complete()).rejects.toMatchObject({ code: 'CLI_OUTPUT_WRITE_FAILED' });
+
+            const completed = await reserve('completed');
+            await completed.write(new Uint8Array([1]));
+            await completed.complete();
+            await completed.abort();
+            expect(await readdir(root)).toEqual(['completed']);
         } finally {
             await rm(root, { recursive: true, force: true });
         }
@@ -166,6 +242,7 @@ describe('real filesystem command output containment', () => {
         const root = await mkdtemp(path.join(tmpdir(), 'modem-output-explicit-'));
         const outputPath = path.join(root, 'result.json');
         const linkedPath = path.join(root, 'linked.json');
+        await symlink(path.join(root, 'elsewhere.json'), linkedPath);
         const originalUmask = process.umask(0o777);
         const stdout: string[] = [];
         const io = { ...createProcessCliIo(() => undefined), writeStdout: (text: string) => stdout.push(text) };
@@ -188,7 +265,6 @@ describe('real filesystem command output containment', () => {
             await expect(
                 writeCommandPayload(io, { payload: { records: [{ id: 'topic-1' }] }, outputFile: outputPath, format: 'json' }),
             ).rejects.toMatchObject({ code: 'CLI_OUTPUT_EXISTS' });
-            await symlink(path.join(root, 'elsewhere.json'), linkedPath);
             await expect(writeCommandPayload(io, { payload: {}, outputFile: linkedPath, format: 'json' })).rejects.toMatchObject({
                 code: 'CLI_OUTPUT_SYMLINK_REJECTED',
             });

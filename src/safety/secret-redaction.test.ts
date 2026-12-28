@@ -1,44 +1,34 @@
 import {
-    createDecodedJsonRedactionResult,
-    decodedJsonContainsKnownSecret,
-    jsonEscapedTextContainsKnownSecret,
-    percentEncodedTextContainsKnownSecret,
+    createSecretByteRedactor,
+    isJsonDeeperThan,
     parseDecodedJsonText,
     redactDecodedJsonSecrets,
     redactKnownSecretText,
+    redactSecretBytes,
     summarizeOpaqueBody,
     type DecodedJsonValue,
 } from './secret-redaction.ts';
 
 describe('decoded secret redaction', () => {
-    it('finds known secrets after JSON escape sequences have been decoded', () => {
-        const secret = 'quoted-"and\\escaped';
-        const decoded = parseDecodedJsonText(JSON.stringify({ message: `Rejected ${secret}` }));
-
-        expect(decodedJsonContainsKnownSecret(decoded, [secret])).toBe(true);
-    });
-
-    it('distinguishes an escaped secret in malformed JSON from an innocent backslash', () => {
-        expect(jsonEscapedTextContainsKnownSecret('{"message":"\\u0073\\u0065\\u0063\\u0072\\u0065\\u0074"', ['secret'])).toBe(true);
-        expect(jsonEscapedTextContainsKnownSecret('{"path":"C:\\temp"', ['secret'])).toBe(false);
-    });
-
-    it('finds a known secret after mixed percent escapes are decoded', () => {
-        expect(percentEncodedTextContainsKnownSecret('Rejected abc%2Fdef-secret', ['abc/def-secret'])).toBe(true);
-        expect(percentEncodedTextContainsKnownSecret('Progress 50%', ['secret'])).toBe(false);
-    });
-
-    it('redacts JSON-escaped credentials after decoding and credential-shaped fields recursively', () => {
+    it('redacts JSON-escaped credentials after decoding, and nothing for the name of its field', () => {
         const decoded = parseDecodedJsonText(
-            '{"message":"Bearer modem\\u005ftest\\u005fkey","field_modem_test_key":"named secret","nested":{"password":"unknown"},"items":[{"token":"value"}]}',
+            '{"message":"Bearer modem\\u005ftest\\u005fkey","field_modem_test_key":"named","nextPageToken":"abc","total_tokens":12,"items":[{"password":"value"}]}',
         );
 
         expect(redactDecodedJsonSecrets(decoded, ['modem_test_key'])).toEqual({
             message: 'Bearer [REDACTED]',
-            'field_[REDACTED]': 'named secret',
-            nested: { password: '[REDACTED]' },
-            items: [{ token: '[REDACTED]' }],
+            'field_[REDACTED]': 'named',
+            nextPageToken: 'abc',
+            total_tokens: 12,
+            items: [{ password: 'value' }],
         });
+    });
+
+    it('returns the same value when no secret occurs in it', () => {
+        const decoded = parseDecodedJsonText('{"token":"abc","list":[1,null,true]}');
+
+        expect(redactDecodedJsonSecrets(decoded, ['modem_test_key'])).toBe(decoded);
+        expect(redactDecodedJsonSecrets(decoded, [''])).toBe(decoded);
     });
 
     it('ignores empty secret values instead of replacing every string boundary', () => {
@@ -54,67 +44,32 @@ describe('decoded secret redaction', () => {
         expect(redactKnownSecretText(value, secrets)).toBe('[REDACTED]');
     });
 
-    it('safely truncates roughly 2,000 nesting levels without retaining secrets', () => {
-        let deeplyNested: DecodedJsonValue = { message: 'known-secret' };
-        for (let depth = 0; depth < 2_000; depth += 1) deeplyNested = { nested: deeplyNested };
+    it('keeps every value of a wide and of a deep document while redacting it', () => {
+        const wide = Array.from({ length: 50_000 }, (_, index) => ({ index }));
+        let deep: DecodedJsonValue = 'known-secret';
+        for (let depth = 0; depth < 100_000; depth += 1) deep = [deep];
 
-        const redacted = redactDecodedJsonSecrets({ password: 'field-secret', deeplyNested }, ['known-secret']);
-        const serialized = JSON.stringify(redacted);
-
-        expect(serialized).toContain('"password":"[REDACTED]"');
-        expect(serialized).toContain('[TRUNCATED]');
-        expect(serialized).not.toContain('field-secret');
-        expect(serialized).not.toContain('known-secret');
+        expect(redactDecodedJsonSecrets([...wide, 'known-secret'], ['known-secret'])).toEqual([...wide, '[REDACTED]']);
+        let innermost: any = redactDecodedJsonSecrets(deep, ['known-secret']);
+        for (let depth = 0; depth < 100_000; depth += 1) innermost = innermost[0];
+        expect(innermost).toBe('[REDACTED]');
     });
 
-    it('replaces a node-exhausting subtree instead of retaining its contents', () => {
-        const veryWide = Object.fromEntries(
-            Array.from({ length: 10_000 }, (_, index) => [`field_${index}`, index === 9_999 ? 'known-secret' : index]),
-        );
+    it('measures nesting without recursing', () => {
+        const deep = parseDecodedJsonText(`${'['.repeat(100_000)}${']'.repeat(100_000)}`);
 
-        const redacted = redactDecodedJsonSecrets({ credential: 'field-secret', veryWide }, ['known-secret']);
-        const serialized = JSON.stringify(redacted);
-
-        expect(redacted).toEqual({ credential: '[REDACTED]', veryWide: '[TRUNCATED]' });
-        expect(serialized).not.toContain('field-secret');
-        expect(serialized).not.toContain('known-secret');
-    });
-
-    it('reports whether a source subtree was truncated without changing exact in-budget results', () => {
-        expect(createDecodedJsonRedactionResult({ name: 'safe' }, [])).toEqual({
-            redactedValue: { name: 'safe' },
-            wasTruncated: false,
-        });
-
-        const nodeExhaustingValue = Array.from({ length: 10_000 }, (_, index) => ({ index }));
-        const result = createDecodedJsonRedactionResult(nodeExhaustingValue, []);
-
-        expect(result.wasTruncated).toBe(true);
-        expect(JSON.stringify(result.redactedValue)).toContain('[TRUNCATED]');
-    });
-
-    it('retains only a bounded sentinel for very wide compact objects and arrays', () => {
-        const propertyCount = 50_000;
-        const compactObject = parseDecodedJsonText(
-            `{${Array.from({ length: propertyCount }, (_, index) => `"field_${index}":${index}`).join(',')}}`,
-        );
-        const compactArray = parseDecodedJsonText(`[${'0,'.repeat(propertyCount - 1)}0]`);
-
-        for (const decoded of [compactObject, compactArray]) {
-            const result = createDecodedJsonRedactionResult(decoded, []);
-            const serialized = JSON.stringify(result.redactedValue);
-
-            expect(result.wasTruncated).toBe(true);
-            expect(result.redactedValue).toBe('[TRUNCATED]');
-            expect(Buffer.byteLength(serialized)).toBeLessThan(32);
-        }
+        expect(isJsonDeeperThan(deep, 100_000)).toBe(false);
+        expect(isJsonDeeperThan(deep, 99_999)).toBe(true);
+        expect(isJsonDeeperThan({ a: [{ b: 1 }] }, 3)).toBe(false);
+        expect(isJsonDeeperThan({ a: [{ b: 1 }] }, 2)).toBe(true);
+        expect(isJsonDeeperThan('text', 0)).toBe(false);
     });
 
     it('keeps redacted keys safely serializable when decoded names collide or use __proto__', () => {
         const decoded = parseDecodedJsonText('{"known-secret":"first","[REDACTED]":"last","__proto__":{"polluted":true}}');
-        const result = createDecodedJsonRedactionResult(decoded, ['known-secret']);
+        const redacted = redactDecodedJsonSecrets(decoded, ['known-secret']);
 
-        expect(JSON.stringify(result.redactedValue)).toBe('{"[REDACTED]":"last","__proto__":{"polluted":true}}');
+        expect(JSON.stringify(redacted)).toBe('{"[REDACTED]":"last","__proto__":{"polluted":true}}');
         expect(Object.prototype).not.toHaveProperty('polluted');
     });
 
@@ -140,5 +95,70 @@ describe('decoded secret redaction', () => {
             expect(summary).not.toHaveProperty('content_type');
             expect(JSON.stringify(summary)).not.toContain('known-secret');
         }
+    });
+});
+
+describe('redacting a body as bytes', () => {
+    const SECRET = 'modem_fake_secret';
+
+    it('changes only the secret, whatever the other bytes are', () => {
+        const body = Buffer.concat([Buffer.from([0xff, 0x00, 0x80]), Buffer.from(SECRET), Buffer.from([0xfe])]);
+
+        expect(redactSecretBytes(body, [SECRET])).toEqual(
+            Buffer.concat([Buffer.from([0xff, 0x00, 0x80]), Buffer.from('[REDACTED]'), Buffer.from([0xfe])]),
+        );
+        expect(redactSecretBytes(body, ['absent'])).toBe(body);
+    });
+
+    it('finds a secret as a JSON string spells it', () => {
+        expect(Buffer.from(redactSecretBytes(Buffer.from(JSON.stringify({ a: 'x"y\\z' })), ['x"y\\z'])).toString()).toBe(
+            '{"a":"[REDACTED]"}',
+        );
+    });
+
+    const RESERVED = "a b/c+d=e'(f)*~g";
+    it.each([
+        ['encodeURIComponent', "a%20b%2Fc%2Bd%3De'(f)*~g"],
+        ['a strict URI encoder', 'a%20b%2Fc%2Bd%3De%27%28f%29%2A~g'],
+        ['a form encoder', 'a+b%2Fc%2Bd%3De%27%28f%29*%7Eg'],
+        ['a form encoder writing lower-case hex', 'a+b%2fc%2bd%3de%27%28f%29*%7eg'],
+    ])('finds a secret as %s spells it', (_name, spelling) => {
+        expect(redactKnownSecretText(`?q=${spelling}&r=1`, [RESERVED])).toBe('?q=[REDACTED]&r=1');
+        expect(Buffer.from(redactSecretBytes(Buffer.from(`?q=${spelling}&r=1`), [RESERVED])).toString()).toBe('?q=[REDACTED]&r=1');
+    });
+
+    it.each([1, 2, 3, 16, 100])('keeps UTF-16 text aligned around secrets split across chunks of %i bytes', (chunkSize) => {
+        for (const encode of [(text: string) => Buffer.from(text, 'utf16le'), (text: string) => Buffer.from(text, 'utf16le').swap16()]) {
+            const body = encode(`x${SECRET}${SECRET}é ${SECRET}y`);
+            const redactor = createSecretByteRedactor(() => [SECRET]);
+            const parts: Uint8Array[] = [];
+            for (let start = 0; start < body.length; start += chunkSize) {
+                parts.push(redactor.redact(body.subarray(start, start + chunkSize)));
+            }
+            parts.push(redactor.finish());
+
+            expect(Buffer.concat(parts)).toEqual(encode('x[REDACTED][REDACTED]é [REDACTED]y'));
+        }
+    });
+
+    it.each([1, 2, 7, 16, 17, 100])('finds a secret split across chunks of %i bytes and loses no other byte', (chunkSize) => {
+        const body = Buffer.concat([
+            Buffer.from(`${SECRET}modem_fake_`),
+            Buffer.from([0x80, 0xff]),
+            Buffer.from(`${SECRET}${SECRET}modem_fake_secre`),
+        ]);
+        const redactor = createSecretByteRedactor(() => [SECRET, 'fake']);
+        const parts: Uint8Array[] = [];
+        for (let start = 0; start < body.length; start += chunkSize) parts.push(redactor.redact(body.subarray(start, start + chunkSize)));
+        parts.push(redactor.finish());
+
+        expect(Buffer.concat(parts)).toEqual(Buffer.from(redactSecretBytes(body, [SECRET, 'fake'])));
+        expect(Buffer.concat(parts).toString('latin1')).not.toContain('fake');
+    });
+
+    it('redacts overlapping secrets as one, leaving no fragment of either', () => {
+        const redacted = redactKnownSecretText('x abcdef y', ['abcd', 'cdef']);
+
+        expect(redacted).toBe('x [REDACTED] y');
     });
 });

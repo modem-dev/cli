@@ -20,6 +20,8 @@ export interface CliProcessResult {
     readonly exitCode: number | null;
     readonly signal: NodeJS.Signals | null;
     readonly stdout: string;
+    /** Exactly what `stdout` decodes, for output that is not text. */
+    readonly stdoutBytes: Buffer;
     readonly stderr: string;
     envelope(): z.infer<typeof envelopeSchema>;
     data(): CliProtocolObject;
@@ -35,7 +37,11 @@ export interface RunningCli {
 
 /** How one CLI process is started. */
 export interface CliProcessOptions {
-    readonly stdin?: string;
+    readonly stdin?: string | Uint8Array;
+    /** Leave stdin open with nothing on it, as a terminal nobody types into. */
+    readonly keepStdinOpen?: boolean;
+    /** A `/bin/sh` script that runs the CLI as `"$@"`, for redirections and limits only a shell can set. */
+    readonly shell?: string;
     readonly env?: Record<string, string>;
     /**
      * Leave out the variables that point the CLI at the fake server, so only a stored profile can. Such a
@@ -73,16 +79,19 @@ export async function createCliWorld(): Promise<CliWorld> {
         // Telemetry is off unless a test turns it on, so request logs hold only what each test is about.
         const base = { PATH: process.env.PATH ?? '', HOME: home, MODEM_TELEMETRY: '0' };
         const env = options.withoutServerEnvironment === true ? { ...base, ...options.env } : { ...base, ...server.env, ...options.env };
-        const child = spawn(process.execPath, [BUILT_CLI_PATH, ...argv], {
+        const commandLine = [process.execPath, BUILT_CLI_PATH, ...argv] as const;
+        const [program, ...programArguments] =
+            options.shell === undefined ? commandLine : (['/bin/sh', '-c', options.shell, 'sh', ...commandLine] as const);
+        const child = spawn(program, programArguments, {
             cwd: project,
             env,
             stdio: 'pipe',
         });
-        let stdout = '';
+        const stdoutChunks: Buffer[] = [];
         let stderr = '';
         const stderrWaiters: { text: string; resolve: () => void; reject: (cause: Error) => void }[] = [];
         child.stdout.on('data', (chunk: Buffer) => {
-            stdout += chunk.toString('utf8');
+            stdoutChunks.push(chunk);
         });
         child.stderr.on('data', (chunk: Buffer) => {
             stderr += chunk.toString('utf8');
@@ -91,17 +100,20 @@ export async function createCliWorld(): Promise<CliWorld> {
                 else stderrWaiters.push(waiter);
             }
         });
-        child.stdin.end(options.stdin ?? '');
+        if (options.keepStdinOpen !== true) child.stdin.end(options.stdin ?? '');
         const finished = new Promise<CliProcessResult>((resolve, reject) => {
             child.on('error', reject);
             child.on('close', (exitCode, signal) => {
                 for (const waiter of stderrWaiters.splice(0))
                     waiter.reject(new Error(`CLI exited before printing "${waiter.text}":\n${stderr}`));
+                const stdoutBytes = Buffer.concat(stdoutChunks);
+                const stdout = stdoutBytes.toString('utf8');
                 const envelope = (): z.infer<typeof envelopeSchema> => envelopeSchema.parse(JSON.parse(stdout));
                 resolve({
                     exitCode,
                     signal,
                     stdout,
+                    stdoutBytes,
                     stderr,
                     envelope,
                     data: () => z.record(z.string(), cliProtocolValueSchema).parse(envelope().data),

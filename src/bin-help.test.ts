@@ -271,11 +271,11 @@ describe('modem bin', () => {
         const result = await runModemBin(['topics', 'list', '--all', '--format', 'jsonl']);
 
         expect(result.exitCode).toBe(3);
-        expect(JSON.parse(result.stdout)).toMatchObject({
+        expect(JSON.parse(result.stderr)).toMatchObject({
             ok: false,
             error: { code: 'CLI_JSONL_PAGINATION_CONFLICT' },
         });
-        expect(result.stderr).toBe('');
+        expect(result.stdout).toBe('');
     });
 
     it('labels schema-required input in command help', async () => {

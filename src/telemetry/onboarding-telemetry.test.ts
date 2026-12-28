@@ -6,6 +6,8 @@ import { createCliHarness, type CliHarness } from '../testing/cli-harness.ts';
 import { onboardingEvents, TELEMETRY_NOTICE } from './onboarding-telemetry.ts';
 
 const TELEMETRY_STATE_PATH = `${TEST_CLI_HOME}/.modem/telemetry.json`;
+/** A person who types the code the first claim's page shows, so one command finishes the sign-in. */
+const PERSON_WITH_CODE = { stdinIsTTY: true, answers: ['BCDF-GHJK'] };
 const WIZARD_TERMINAL = { stdinIsTTY: true, stdoutIsTTY: true };
 
 /** The event names the fake received, in order. */
@@ -48,10 +50,10 @@ describe('onboarding telemetry: what is sent and when', () => {
     });
 
     it('never sends a credential: access tokens stay in the memory of the command that minted them', async () => {
-        const harness = createCliHarness({ signedIn: false, telemetry: true });
+        const harness = createCliHarness({ signedIn: false, telemetry: true, io: PERSON_WITH_CODE });
         harness.fake.autoApproveClaims = true;
 
-        await harness.run('auth', 'login', '--email', 'ada@example.test', '--code', 'BCDF-GHJK', '--json');
+        await harness.run('auth', 'login', '--email', 'ada@example.test', '--json');
         await harness.run('init');
 
         expect(eventNames(harness)).toContain('login_completed');
@@ -340,10 +342,10 @@ describe('onboarding telemetry: notice and opt-outs', () => {
         ['MODEM_TELEMETRY=0', { MODEM_TELEMETRY: '0' }],
         ['MODEM_TELEMETRY=false', { MODEM_TELEMETRY: 'false' }],
     ])('sends nothing, stores nothing and prints no notice with %s', async (_label, env) => {
-        const harness = createCliHarness({ signedIn: false, telemetry: true, io: { env } });
+        const harness = createCliHarness({ signedIn: false, telemetry: true, io: { ...PERSON_WITH_CODE, env } });
         harness.fake.autoApproveClaims = true;
 
-        const login = await harness.run('auth', 'login', '--email', 'ada@example.test', '--code', 'BCDF-GHJK', '--json');
+        const login = await harness.run('auth', 'login', '--email', 'ada@example.test', '--json');
         await harness.run('init');
 
         expect(login.exitCode).toBe(0);
@@ -389,15 +391,15 @@ describe('onboarding telemetry: a broken endpoint changes nothing', () => {
     it.each([400, 413, 415, 500])(
         'gives the same result and exit code when the endpoint answers %i, and stops after the first failure',
         async (status) => {
-            const baseline = createCliHarness({ signedIn: false });
+            const baseline = createCliHarness({ signedIn: false, io: PERSON_WITH_CODE });
             baseline.fake.autoApproveClaims = true;
-            const expected = await baseline.run('auth', 'login', '--email', 'ada@example.test', '--code', 'BCDF-GHJK', '--json');
+            const expected = await baseline.run('auth', 'login', '--email', 'ada@example.test', '--json');
 
-            const harness = createCliHarness({ signedIn: false, telemetry: true });
+            const harness = createCliHarness({ signedIn: false, telemetry: true, io: PERSON_WITH_CODE });
             harness.fake.autoApproveClaims = true;
             const endpoint = withEventsEndpoint(harness, async () => new Response('boom', { status }));
             const stdoutStart = harness.io.stdout.length;
-            const exitCode = await runModemCli(['auth', 'login', '--email', 'ada@example.test', '--code', 'BCDF-GHJK', '--json'], {
+            const exitCode = await runModemCli(['auth', 'login', '--email', 'ada@example.test', '--json'], {
                 io: harness.io,
                 fetchImplementation: endpoint.fetch,
                 clock: harness.clock,
@@ -439,5 +441,51 @@ describe('onboarding telemetry: a broken endpoint changes nothing', () => {
 
         expect(signals).toHaveLength(1);
         expect(signals[0]).toBeInstanceOf(AbortSignal);
+    });
+});
+
+describe('onboarding telemetry: the state file', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    it('starts a new journey after a week, without repeating the notice', async () => {
+        const harness = createCliHarness({ signedIn: false, telemetry: true });
+        await harness.run('init');
+        harness.clock.advance(6 * DAY_MS);
+        await harness.run('init');
+        harness.clock.advance(2 * DAY_MS);
+        const later = await harness.run('init');
+
+        const runIds = harness.fake.telemetryEvents.map((event) => event.run_id);
+        expect(runIds[1]).toBe(runIds[0]);
+        expect(runIds[2]).not.toBe(runIds[0]);
+        expect(later.stderr).toBe('');
+    });
+
+    it('that cannot be written costs the events, never the command or its sign-in link', async () => {
+        const harness = createCliHarness({ signedIn: false, telemetry: true });
+        const io = {
+            ...harness.io,
+            writeFile: async (file: string, contents: string, options?: { readonly mode?: number }) => {
+                if (file.includes('telemetry')) throw new Error('EROFS');
+                await harness.io.writeFile(file, contents, options);
+            },
+            createExclusiveFile: async (file: string, contents: string, options?: { readonly mode?: number }) => {
+                if (file.includes('telemetry')) throw new Error('EROFS');
+                return harness.io.createExclusiveFile(file, contents, options);
+            },
+        };
+
+        const exitCode = await runModemCli(['auth', 'login', '--email', 'ada@example.test', '--no-wait', '--json'], {
+            io,
+            fetchImplementation: harness.fake.fetch,
+            clock: harness.clock,
+        });
+
+        expect(exitCode).toBe(0);
+        expect(JSON.parse(harness.io.stdout.join(''))).toMatchObject({
+            ok: true,
+            data: { verification_url: expect.stringContaining('/cli/agent-claim?token=') },
+        });
+        expect(harness.fake.telemetryEvents).toEqual([]);
     });
 });

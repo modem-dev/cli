@@ -1,5 +1,4 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { HTTP_RESPONSE_HEADER_TIMEOUT_MS } from '../http/http-transport.ts';
 import { createCliHarness, type CliHarness, type CliRunResult } from '../testing/cli-harness.ts';
 
 /**
@@ -8,6 +7,8 @@ import { createCliHarness, type CliHarness, type CliRunResult } from '../testing
  */
 
 const TOPIC_ID = '11111111-1111-4111-8111-111111111111';
+/** How long the CLI waits for response headers. */
+const HTTP_RESPONSE_HEADER_TIMEOUT_MS = 30_000;
 const SECRET = 'caller-secret-value';
 const RAW_WRITE = ['api', 'POST', '/topics', '--data', '{"name":"Slow exports"}'];
 const GENERATED_WRITE = ['topics', 'update', TOPIC_ID, '--input', '{"priority":"high"}'];
@@ -208,14 +209,14 @@ describe('a write that fails before it is sent', () => {
         expectNoOutcome(result);
     });
 
-    it('claims no outcome when the header deadline passes while the token exchange is still waiting', async () => {
+    it('claims no outcome when the token exchange is never answered', async () => {
         const harness = createCliHarness();
         harness.fake.failNext(TOKEN_PATH, neverAnswer);
 
         const result = await runPastHeaderTimeout(harness, TOKEN_PATH, RAW_WRITE);
 
         expect(harness.fake.requestsTo(WRITE_PATH)).toHaveLength(0);
-        expect(result.envelope().error).toMatchObject({ retryable: true });
+        expect(result.envelope().error).toMatchObject({ code: 'CLI_SIGN_IN_SERVICE_UNAVAILABLE', retryable: true });
         expectNoOutcome(result);
     });
 });
@@ -264,6 +265,60 @@ describe('a write the server answers with a 401', () => {
     });
 });
 
+describe('a write the server applied before its response was lost', () => {
+    const lostBodies = [
+        ['is over the size limit', () => new Response(new Uint8Array(16 * 1024 * 1024 + 1)), 'CLI_HTTP_RESPONSE_TOO_LARGE', false],
+        [
+            'breaks off',
+            () => new Response(new ReadableStream({ pull: (controller) => controller.error(new Error('ECONNRESET')) })),
+            'CLI_NETWORK_RESPONSE_READ_FAILED',
+            true,
+        ],
+    ] as const;
+
+    it.each(WRITES.flatMap(([write, argv]) => lostBodies.map((lost) => [write, ...lost, argv] as const)))(
+        'is applied, not unknown, for %s whose body %s',
+        async (_write, _body, respond, code, repeatHelps, argv) => {
+            const harness = createCliHarness();
+            harness.fake.failNext(WRITE_PATH, respond);
+
+            const result = await harness.run(...argv);
+
+            const { error, meta } = result.envelope();
+            expect(error).toMatchObject({
+                code,
+                retryable: false,
+                details: { request_outcome: 'applied', request_status: 200, idempotency_key: sentKey(harness) },
+            });
+            expect(meta).toMatchObject({ status: 200 });
+            expect(error?.message.includes('--idempotency-key')).toBe(repeatHelps);
+        },
+    );
+
+    it.each(WRITES)('is applied for %s without a key too', async (_name, argv) => {
+        const harness = createCliHarness();
+        harness.fake.failNext(WRITE_PATH, () => new Response(new Uint8Array(16 * 1024 * 1024 + 1)));
+
+        const { error } = (await harness.run(...argv, '--no-idempotency')).envelope();
+
+        expect(error).toMatchObject({ retryable: false, details: { request_outcome: 'applied', request_status: 200 } });
+        expect(error?.details).not.toHaveProperty('idempotency_key');
+    });
+});
+
+describe('a write sent without a key', () => {
+    it.each([408, 429, 500, 503])('is not retryable when it is answered with a %i', async (status) => {
+        const harness = createCliHarness();
+        harness.fake.failNext(WRITE_PATH, () => Response.json({ code: 'BUSY', message: 'Try later' }, { status }), 2);
+
+        const unkeyed = await harness.run(...GENERATED_WRITE, '--no-idempotency');
+        const keyed = await harness.run(...GENERATED_WRITE);
+
+        expect(unkeyed.envelope().error).toMatchObject({ code: 'BUSY', retryable: false });
+        expect(keyed.envelope().error).toMatchObject({ code: 'BUSY', retryable: true });
+    });
+});
+
 describe('a write that was sent and never answered', () => {
     it.each(WRITES)('is unknown for %s when the connection is reset', async (_name, argv) => {
         const harness = createCliHarness();
@@ -292,7 +347,10 @@ describe('a write that was sent and never answered', () => {
             throw new TypeError('fetch failed', { cause: Object.assign(new Error(code), { code }) });
         });
 
-        expectUnknownOutcome(harness, await harness.run(...RAW_WRITE));
+        const result = await harness.run(...RAW_WRITE);
+
+        expect(result.envelope().error?.code).toBe('CLI_NETWORK_REQUEST_FAILED');
+        expectUnknownOutcome(harness, result);
     });
 });
 

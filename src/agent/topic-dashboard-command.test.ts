@@ -1,6 +1,7 @@
-import { CliExit } from '../core/cli-errors.ts';
+import { type CliExit } from '../core/cli-errors.ts';
 import { createAuthenticatedTestCliIo, createTestCliIo } from '../core/test-cli-io.ts';
 import { createModemCliCommand } from '../program.ts';
+import { createCliHarness } from '../testing/cli-harness.ts';
 
 const TOPIC_ID = '11111111-1111-4111-8111-111111111111';
 const SECOND_TOPIC_ID = '22222222-2222-4222-8222-222222222222';
@@ -33,7 +34,7 @@ describe('topic dashboard commands', () => {
         expect(fetchCalls).toBe(0);
     });
 
-    it('uses MODEM_ORG_SLUG but never allows environment configuration to replace the production dashboard host', async () => {
+    it('uses MODEM_ORG_SLUG, and the production dashboard when no profile or MODEM_APP_URL names another', async () => {
         const io = createTestCliIo({
             env: {
                 MODEM_ORG_SLUG: 'acme',
@@ -215,5 +216,52 @@ describe('topic dashboard commands', () => {
         await expect(
             command.parseAsync(['node', 'modem', 'topics', 'url', TOPIC_ID, '--org', 'acme', '--format', 'jsonl']),
         ).rejects.toMatchObject({ code: 'CLI_JSONL_REQUIRES_RECORDS', exitCode: 3 } satisfies Partial<CliExit>);
+    });
+});
+
+describe('topic links for the deployment and organization in use', () => {
+    it('links to the organization the person signed in to once it is known, without a request', async () => {
+        const harness = createCliHarness({ signedIn: false });
+        harness.fake.autoApproveClaims = true;
+        await harness.run('auth', 'login', '--email', 'ada@example.test', '--no-wait');
+        await harness.run('auth', 'login', '--resume', '--code', 'BCDF-GHJK');
+        const requestCount = harness.fake.requests.length;
+
+        const signedIn = await harness.run('topics', 'url', TOPIC_ID);
+        const overridden = await harness.run('topics', 'url', TOPIC_ID, '--org', 'other');
+
+        expect(signedIn.data()).toMatchObject({ dashboard_url: `https://app.modem.dev/acme/topics/${TOPIC_ID}` });
+        expect(overridden.data()).toMatchObject({ dashboard_url: `https://app.modem.dev/other/topics/${TOPIC_ID}` });
+        expect(harness.fake.requests).toHaveLength(requestCount);
+    });
+
+    it.each([
+        ['a sign-in that never recorded its organization', {}],
+        ['an API key', { MODEM_API_KEY: 'modem_test_key' }],
+    ])('requires --org for %s', async (_name, env) => {
+        const result = await createCliHarness({ io: { env } }).run('topics', 'url', TOPIC_ID);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error?.code).toBe('CLI_ORG_SLUG_REQUIRED');
+    });
+
+    it("links to the active profile's dashboard", async () => {
+        const harness = createCliHarness({ signedIn: false });
+        const added = await harness.run(
+            'profile',
+            'add',
+            'staging',
+            '--app-url',
+            'https://app.example.test',
+            '--api-url',
+            'https://api.example.test/v1',
+            '--mcp-url',
+            'https://mcp.example.test/mcp',
+        );
+        expect(added.exitCode).toBe(0);
+
+        const result = await harness.run('topics', 'url', TOPIC_ID, '--org', 'acme', '--profile', 'staging');
+
+        expect(result.data()).toMatchObject({ dashboard_url: `https://app.example.test/acme/topics/${TOPIC_ID}` });
     });
 });

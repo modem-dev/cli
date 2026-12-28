@@ -1,15 +1,20 @@
 import { z } from 'zod';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
+import { resolveHomeDirectory } from '../core/home-directory.ts';
+import { renderArgv } from '../output/text-render.ts';
 import { MODEM_PRODUCTION_API_URL, MODEM_PRODUCTION_DASHBOARD_URL, MODEM_PRODUCTION_MCP_URL, parseModemEndpoint } from './cli-config.ts';
 import {
     deletePrivateFile,
+    inspectPrivateRecord,
     readPrivateRecord,
     resolveModemHomePath,
     resolveProfileFilePath,
     resolveProfilesDirectory,
     resolveProfileStateFilePaths,
     writePrivateRecord,
+    type CredentialFailureReason,
+    type PrivateRecordReadResult,
 } from './credential-store.ts';
 import {
     DEFAULT_PROFILE_NAME,
@@ -20,8 +25,8 @@ import {
 } from './profile-context.ts';
 
 /**
- * Named profiles: each is one Modem deployment (dashboard, API and MCP endpoints) with its own sign-in,
- * selected organization and pending sign-in, so a person can stay signed in to production and to a local or
+ * Named profiles: each is one Modem deployment (dashboard, API and MCP endpoints) with its own sign-in (and so
+ * its own organization) and pending sign-in, so a person can stay signed in to production and to a local or
  * preview stack at once.
  *
  * A profile's settings live in `~/.modem/profiles/<name>/profile.json`; which profile is active when none is
@@ -31,6 +36,9 @@ import {
 
 /** Names the active profile for a shell or a multi-step flow. */
 export const PROFILE_ENVIRONMENT_VARIABLE = 'MODEM_PROFILE';
+
+/** Failures about the stored profile itself, which the `profile` commands exist to repair. */
+const PROFILE_STATE_CODES: ReadonlySet<string> = new Set(['CLI_PROFILE_UNKNOWN', 'CLI_PROFILE_UNUSABLE']);
 
 const PROFILE_SETTINGS_FILE_NAME = 'profile.json';
 const CLI_CONFIG_FILE_NAME = 'config.json';
@@ -105,17 +113,21 @@ export function extractProfileFlag(argumentVector: readonly string[]): { readonl
 
 /**
  * Resolves the profile one invocation runs under: `--profile`, then `MODEM_PROFILE`, then the profile
- * `modem profile use` stored, then `default`. A named profile that does not exist is an error, except with
+ * `modem profile use` stored, then `default`. A chosen profile that does not exist or cannot be read is an error
+ * however it was chosen: falling back would run the command, writes included, against another deployment. Not with
  * `tolerateUnknown`, which the `profile` commands use so a stale choice cannot lock a person out of fixing it.
  */
 export async function resolveActiveProfile(io: CliIo, flagValue: string | undefined, tolerateUnknown: boolean): Promise<ActiveProfile> {
-    const selection = await readProfileSelection(io, flagValue);
-    if (selection.name === DEFAULT_PROFILE_NAME) return { name: DEFAULT_PROFILE_NAME, selectedBy: selection.selectedBy };
-    const origins = await readProfileOrigins(io, selection.name);
-    if (origins !== undefined) return { name: selection.name, selectedBy: selection.selectedBy, origins };
-    // A stored choice that points at a removed profile is stale state, not a request; only an explicit name fails.
-    if (tolerateUnknown || selection.selectedBy === 'config') return { name: DEFAULT_PROFILE_NAME, selectedBy: 'default' };
-    throw createUnknownProfileError(selection.name);
+    try {
+        const selection = await readProfileSelection(io, flagValue);
+        if (selection.name === DEFAULT_PROFILE_NAME) return selection;
+        return { ...selection, origins: await requireProfileOrigins(io, selection.name) };
+    } catch (cause) {
+        if (tolerateUnknown && cause instanceof CliExit && PROFILE_STATE_CODES.has(cause.code)) {
+            return { name: DEFAULT_PROFILE_NAME, selectedBy: 'default' };
+        }
+        throw cause;
+    }
 }
 
 async function readProfileSelection(
@@ -125,20 +137,43 @@ async function readProfileSelection(
     if (flagValue !== undefined) return { name: flagValue, selectedBy: 'flag' };
     const environmentValue = io.env[PROFILE_ENVIRONMENT_VARIABLE]?.trim();
     if (environmentValue) return { name: parseProfileName(environmentValue), selectedBy: 'environment' };
-    const config = await readPrivateRecord(io, resolveModemHomePath(io, CLI_CONFIG_FILE_NAME), cliConfigSchema);
-    if (config !== undefined) return { name: config.active_profile, selectedBy: 'config' };
-    return { name: DEFAULT_PROFILE_NAME, selectedBy: 'default' };
+    // Without a home directory nothing can have been stored, a choice of profile included.
+    if (resolveHomeDirectory(io) === undefined) return { name: DEFAULT_PROFILE_NAME, selectedBy: 'default' };
+    const configPath = resolveModemHomePath(io, CLI_CONFIG_FILE_NAME);
+    const config = await inspectPrivateRecord(io, configPath, cliConfigSchema);
+    if (config.status === 'ok') return { name: config.value.active_profile, selectedBy: 'config' };
+    if (config.reason === 'missing') return { name: DEFAULT_PROFILE_NAME, selectedBy: 'default' };
+    throw createUnusableProfileError(
+        'The profile chosen with `modem profile use`',
+        configPath,
+        config.reason,
+        'choose the profile again with `modem profile use <name>`',
+    );
 }
 
-/** Reads a named profile's endpoints, or undefined when the profile does not exist or its settings are unusable. */
-async function readProfileOrigins(io: CliIo, name: string): Promise<ProfileOrigins | undefined> {
-    const settings = await readPrivateRecord(io, resolveProfileFilePath(io, name, PROFILE_SETTINGS_FILE_NAME), profileSettingsSchema);
-    if (settings === undefined) return undefined;
+/** Reads a named profile's endpoints, or why there are none to use. */
+async function readProfileOrigins(io: CliIo, name: string): Promise<PrivateRecordReadResult<ProfileOrigins>> {
+    const settings = await inspectPrivateRecord(io, resolveProfileFilePath(io, name, PROFILE_SETTINGS_FILE_NAME), profileSettingsSchema);
+    if (settings.status === 'error') return settings;
+    const { app_url: appUrl, api_url: apiUrl, mcp_url: mcpUrl } = settings.value;
     try {
-        return normalizeEndpoints({ appUrl: settings.app_url, apiUrl: settings.api_url, mcpUrl: settings.mcp_url });
+        return { status: 'ok', value: normalizeEndpoints({ appUrl, apiUrl, mcpUrl }) };
     } catch {
-        return undefined;
+        return { status: 'error', reason: 'invalid' };
     }
+}
+
+/** A named profile's endpoints; fails when it does not exist, and differently when its settings cannot be used. */
+async function requireProfileOrigins(io: CliIo, name: string): Promise<ProfileOrigins> {
+    const origins = await readProfileOrigins(io, name);
+    if (origins.status === 'ok') return origins.value;
+    if (origins.reason === 'missing') throw createUnknownProfileError(name);
+    throw createUnusableProfileError(
+        `Profile ${name}`,
+        resolveProfileFilePath(io, name, PROFILE_SETTINGS_FILE_NAME),
+        origins.reason,
+        `create it again, with its endpoints, with \`modem profile add ${name}\``,
+    );
 }
 
 /** Validates the endpoints of a profile, filling an omitted one with production's. */
@@ -158,7 +193,7 @@ export async function listProfiles(io: CliIo, active: ActiveProfile): Promise<re
     const reports: ProfileReport[] = [await describeProfile(io, DEFAULT_PROFILE_NAME, PRODUCTION_ORIGINS, active)];
     for (const name of names) {
         const origins = await readProfileOrigins(io, name);
-        if (origins !== undefined) reports.push(await describeProfile(io, name, origins, active));
+        if (origins.status === 'ok') reports.push(await describeProfile(io, name, origins.value, active));
     }
     return reports;
 }
@@ -166,19 +201,21 @@ export async function listProfiles(io: CliIo, active: ActiveProfile): Promise<re
 /** One profile's report; fails when a named profile does not exist. */
 export async function showProfile(io: CliIo, name: string, active: ActiveProfile): Promise<ProfileReport> {
     if (name === DEFAULT_PROFILE_NAME) return describeProfile(io, name, PRODUCTION_ORIGINS, active);
-    const origins = await readProfileOrigins(io, name);
-    if (origins === undefined) throw createUnknownProfileError(name);
-    return describeProfile(io, name, origins, active);
+    return describeProfile(io, name, await requireProfileOrigins(io, name), active);
 }
 
-/** Creates a named profile. An existing profile is never overwritten: its sign-in is bound to its endpoints. */
+/**
+ * Creates a named profile. An existing profile is never overwritten: its sign-in is bound to its endpoints. Only
+ * settings that hold no endpoints any more are replaced, which is how such a profile is repaired.
+ */
 export async function addProfile(io: CliIo, name: string, endpoints: ProfileEndpointsInput, active: ActiveProfile): Promise<ProfileReport> {
     if (name === DEFAULT_PROFILE_NAME) {
         throw new CliExit('The default profile always exists and addresses production; choose another name', 3, {
             code: 'CLI_PROFILE_RESERVED',
         });
     }
-    if ((await readProfileOrigins(io, name)) !== undefined) {
+    const existing = await readProfileOrigins(io, name);
+    if (existing.status === 'ok' || (existing.reason !== 'missing' && existing.reason !== 'invalid')) {
         throw new CliExit(`A profile named ${name} already exists; remove it first to change its endpoints`, 3, {
             code: 'CLI_PROFILE_EXISTS',
             nextStep: { action: 'show_profile', argv: ['modem', 'profile', 'show', name] },
@@ -200,7 +237,8 @@ export async function removeProfile(io: CliIo, name: string): Promise<{ readonly
             code: 'CLI_PROFILE_RESERVED',
         });
     }
-    if ((await readProfileOrigins(io, name)) === undefined) throw createUnknownProfileError(name);
+    const settings = await readProfileOrigins(io, name);
+    if (settings.status === 'error' && settings.reason === 'missing') throw createUnknownProfileError(name);
     const files = resolveProfileStateFilePaths(io, name);
     if ((await io.inspectPath(files.credential)).kind !== 'missing') {
         throw new CliExit(`Profile ${name} is still signed in; sign out of it first so its session is revoked`, 3, {
@@ -225,8 +263,7 @@ export async function useProfile(io: CliIo, name: string): Promise<ProfileReport
         await deletePrivateFile(io, configPath);
         return describeProfile(io, name, PRODUCTION_ORIGINS, { name, selectedBy: 'default' });
     }
-    const origins = await readProfileOrigins(io, name);
-    if (origins === undefined) throw createUnknownProfileError(name);
+    const origins = await requireProfileOrigins(io, name);
     await writePrivateRecord(io, configPath, cliConfigSchema.parse({ active_profile: name }));
     return describeProfile(io, name, origins, { name, selectedBy: 'config' });
 }
@@ -237,9 +274,36 @@ async function describeProfile(io: CliIo, name: string, origins: ProfileOrigins,
 }
 
 function createUnknownProfileError(name: string): CliExit {
-    return new CliExit(`No profile is named ${name}; create it with \`modem profile add ${name}\``, 3, {
-        code: 'CLI_PROFILE_UNKNOWN',
-        safeDetails: { profile: name },
-        nextStep: { action: 'list_profiles', argv: ['modem', 'profile', 'list'] },
+    return new CliExit(
+        `No profile is named ${name}; create it with \`modem profile add ${name}\`, or choose another with \`modem profile use <name>\``,
+        3,
+        {
+            code: 'CLI_PROFILE_UNKNOWN',
+            safeDetails: { profile: name },
+            nextStep: { action: 'list_profiles', argv: ['modem', 'profile', 'list'] },
+        },
+    );
+}
+
+/**
+ * A stored profile file that exists but cannot be used. Its permissions are repaired with `chmod`; a file that
+ * holds nothing usable is replaced as `replaceStep` says. One that is a link, or another user's, is left for the
+ * person to look at.
+ */
+function createUnusableProfileError(
+    subject: string,
+    filePath: string,
+    reason: Exclude<CredentialFailureReason, 'missing'>,
+    replaceStep: string,
+): CliExit {
+    const problems = {
+        invalid: `is not valid; ${replaceStep}`,
+        unreadable: 'could not be read; check its permissions',
+        insecure: 'is a link, or belongs to another user; replace it with a file of your own',
+        unprotected: `can be read by other users; run \`${renderArgv(['chmod', '600', filePath])}\``,
+    } satisfies Record<typeof reason, string>;
+    return new CliExit(`${subject} cannot be used: ${filePath} ${problems[reason]}`, 3, {
+        code: 'CLI_PROFILE_UNUSABLE',
+        safeDetails: { path: filePath, reason },
     });
 }

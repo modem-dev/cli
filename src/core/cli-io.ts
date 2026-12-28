@@ -16,7 +16,9 @@ export interface CliReadTextOptions {
 /** Safe path state required by bundled skill status and installation. */
 export type CliPathState =
     | { readonly kind: 'missing' }
-    | { readonly kind: 'directory' | 'other' }
+    | { readonly kind: 'directory' }
+    /** `mode` holds the permission bits, for a caller that replaces the file. */
+    | { readonly kind: 'other'; readonly mode?: number }
     | { readonly kind: 'symlink'; readonly target: string };
 
 /** Result of one child process run through the {@link CliIo.runCommand} seam. */
@@ -41,6 +43,24 @@ export interface CliRunCommandOptions {
     readonly env?: Readonly<Record<string, string | undefined>>;
 }
 
+/** The signals that ask the CLI to stop: Ctrl-C, and what process managers and agent harnesses send. */
+export type CliInterruptSignal = 'SIGINT' | 'SIGTERM';
+
+/** A private file being written beside its destination, which it reaches whole or not at all. */
+export interface CliStagedFile {
+    write(chunk: Uint8Array): Promise<void>;
+    /** Moves the finished file to its destination and returns true, or false when something is already there. */
+    publish(): Promise<boolean>;
+    /** Removes whatever was staged. Safe to call at any time and more than once; a published file is kept. */
+    discard(): Promise<void>;
+}
+
+/** Why no file can be created at a path: the nearest existing thing above it, and what is wrong with it. */
+export interface CliUnwritableParent {
+    readonly path: string;
+    readonly reason: 'not_a_directory' | 'not_writable';
+}
+
 /** Minimal process-independent IO boundary used by configuration, output, credential, and skill commands. */
 export interface CliIo {
     readonly env: Readonly<Record<string, string | undefined>>;
@@ -50,8 +70,16 @@ export interface CliIo {
     readonly stdinIsTTY: boolean;
     /** Host platform, used to select the default browser opener. */
     readonly platform: NodeJS.Platform;
+    /** This machine's name, which says whether a process id written to a shared file can be looked up here. */
+    readonly hostname: string;
+    /** The home directory the operating system records for the account, or undefined when it has none. */
+    accountHomeDirectory(): string | undefined;
+    /** Whether a process with this id is running on this machine; true when the platform cannot tell. */
+    isProcessRunning(processId: number): boolean;
     cwd(): string;
     inspectPath(path: string): Promise<CliPathState>;
+    /** Follows every link in `path` to the path it names; undefined when nothing exists there. */
+    realPath(path: string): Promise<string | undefined>;
     mkdir(path: string, options?: CliMkdirOptions): Promise<void>;
     /**
      * Creates `path` only when nothing exists there, returning false instead of replacing it. Used as a
@@ -59,10 +87,10 @@ export interface CliIo {
      */
     createExclusiveFile(path: string, contents: string, options?: CliWriteFileOptions): Promise<boolean>;
     /**
-     * Subscribes to the interrupt signal (Ctrl-C). While at least one handler is subscribed the process is
-     * not killed by the signal; the handler decides how the command ends. Returns the unsubscribe function.
+     * Calls `handler` for the first interrupt signal instead of letting it kill the process. A second signal
+     * kills it as usual, so a command that does not stop can always be stopped. Returns the unsubscribe function.
      */
-    onInterrupt(handler: () => void): () => void;
+    onInterrupt(handler: (signal: CliInterruptSignal) => void): () => void;
     /**
      * Writes `question` to stderr and reads one answer line from stdin. Works on a terminal and on a pipe;
      * resolves undefined when stdin ends before a line arrives.
@@ -73,6 +101,10 @@ export interface CliIo {
     readFile(path: string, options?: CliReadTextOptions): Promise<string>;
     /** Reads stdin with an optional byte bound; pipe lifetime remains caller-controlled and has no idle timeout. */
     readStdin(options?: CliReadTextOptions): Promise<string>;
+    /** Reads a regular file unchanged, refusing one larger than `maximumBytes`. */
+    readFileBytes(path: string, maximumBytes: number): Promise<Uint8Array<ArrayBuffer>>;
+    /** Reads all of stdin unchanged, refusing more than `maximumBytes`. */
+    readStdinBytes(maximumBytes: number): Promise<Uint8Array<ArrayBuffer>>;
     removeFile(path: string): Promise<void>;
     /** Removes a directory link without following it, so a stale skill link can be repaired in place. */
     removeDirectoryLink(path: string): Promise<void>;
@@ -88,8 +120,21 @@ export interface CliIo {
     /** Links a directory. Windows gets a junction, which needs none of the privileges a directory symlink does. */
     symlinkDirectory(target: string, path: string): Promise<void>;
     writeFile(path: string, contents: string, options?: CliWriteFileOptions): Promise<void>;
+    /**
+     * Starts a mode-0600 file that appears at `path` only when published, creating missing parent directories.
+     * Nothing already at `path` is ever replaced or followed.
+     */
+    stageFile(path: string): Promise<CliStagedFile>;
+    /** Finds what would stop a file being created at `path`; undefined when nothing is known to. */
+    findUnwritableParent(path: string): Promise<CliUnwritableParent | undefined>;
+    /**
+     * The three writers throw `CLI_OUTPUT_WRITE_FAILED` when the text could not be written. A pipe or a terminal may
+     * report that late; `flushOutput` waits for it.
+     */
     writeStdout(text: string): void;
     /** Writes native response bytes without a UTF-8 decode/re-encode round trip. */
     writeStdoutBytes(bytes: Uint8Array): void;
     writeStderr(text: string): void;
+    /** Resolves once everything written was accepted; rejects with a `CLI_OUTPUT_WRITE_FAILED` no writer has thrown yet. */
+    flushOutput(): Promise<void>;
 }

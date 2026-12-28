@@ -14,3 +14,7 @@ describe('decodeUtf8Prefix', () => {
         expect(decodeUtf8Prefix(bytes, incompleteEmojiBoundary)).toEqual({ content: 'a', byteCount: 1 });
     });
 });
+
+it('gives nothing rather than replacement characters for bytes that are not UTF-8', () => {
+    expect(decodeUtf8Prefix(Buffer.from([0x61, 0xff, 0xff, 0xff, 0xff, 0xff]), 6)).toBeUndefined();
+});

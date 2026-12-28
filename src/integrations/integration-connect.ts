@@ -1,9 +1,11 @@
+import { z } from 'zod';
 import { PersonCliSession, type CliSession } from '../auth/cli-session.ts';
 import { readSignedInIdentity } from '../auth/organization-binding.ts';
 import { canOpenBrowserForCaller, openInBrowser } from '../core/browser-open.ts';
 import { SYSTEM_CLI_CLOCK } from '../core/cli-clock.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
+import { isRetryablePollFailure, pollRetryDelayMs, requestedRetryDelayMs } from '../core/poll-backoff.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { recordOnboardingEvent } from '../telemetry/onboarding-telemetry.ts';
 import { findIntegration, resolveDashboardPath, type IntegrationRow } from './integration-list.ts';
@@ -80,6 +82,11 @@ export async function connectIntegration(
     }
 
     const warning = await describeRoleLimit(session);
+    // The link is written first: an opener can hang.
+    io.writeStderr(
+        `To connect ${renderTerminalSafeText(row.displayName)}, open this URL in a browser:\n  ${renderTerminalSafeText(connectUrl)}\n` +
+            (warning === undefined ? '' : `Note: ${warning}\n`),
+    );
     const browserOpened = request.open && canOpenBrowserForCaller(io) && (await openInBrowser(io, connectUrl));
     let pending: IntegrationConnectOutcome = {
         slug: row.slug,
@@ -87,21 +94,37 @@ export async function connectIntegration(
         status: 'pending',
         connect_url: connectUrl,
         browser_opened: browserOpened,
-        resume_argv: ['modem', 'integrations', 'connect', row.slug, '--no-open'],
+        resume_argv: createResumeArgv(row.slug, request),
     };
     if (warning !== undefined) pending = { ...pending, warning };
-    io.writeStderr(
-        `To connect ${renderTerminalSafeText(row.displayName)}, open this URL in a browser:\n  ${renderTerminalSafeText(connectUrl)}\n` +
-            (warning === undefined ? '' : `Note: ${warning}\n`),
-    );
     recordOnboardingEvent(dependencies, 'integration_connect_started', { integration: row.slug, no_wait: !request.wait });
     if (!request.wait) return pending;
     io.writeStderr('Waiting for Modem to report it connected.\n');
 
     const deadline = clock.now() + request.timeoutSeconds * 1000;
+    let failures = 0;
+    let delay = request.intervalSeconds * 1000;
     while (clock.now() < deadline) {
-        await clock.sleep(Math.min(request.intervalSeconds * 1000, deadline - clock.now()));
-        const current = await findIntegration(session, row.slug);
+        let current: IntegrationRow;
+        try {
+            await clock.sleep(Math.min(delay, deadline - clock.now()));
+            current = await findIntegration(session, row.slug);
+        } catch (cause) {
+            if (!isRetryablePollFailure(cause)) throw addResumeStep(cause, pending);
+            // The person is still in the browser: one failed read says nothing about the connection.
+            if (clock.now() + requestedRetryDelayMs(cause) > deadline) {
+                io.writeStderr(
+                    `The integration list could not be read (${cause.code}), and the server asked not to be asked again before the timeout.\n`,
+                );
+                break;
+            }
+            failures += 1;
+            delay = Math.max(request.intervalSeconds * 1000, pollRetryDelayMs(failures, cause));
+            io.writeStderr(`The integration list could not be read (${cause.code}); trying again.\n`);
+            continue;
+        }
+        failures = 0;
+        delay = request.intervalSeconds * 1000;
         if (current.state === 'connected') {
             recordOnboardingEvent(dependencies, 'integration_connected', { integration: row.slug, already_connected: false });
             return createConnectedOutcome(current, false);
@@ -109,6 +132,29 @@ export async function connectIntegration(
     }
     recordOnboardingEvent(dependencies, 'integration_connect_timed_out', { integration: row.slug });
     return { ...pending, timed_out: true };
+}
+
+/** The command that waits for this connection again, as long and as often as this one was asked to. */
+function createResumeArgv(slug: string, request: IntegrationConnectRequest): readonly string[] {
+    const argv = ['modem', 'integrations', 'connect', slug, '--no-open'];
+    if (request.timeoutSeconds !== DEFAULT_CONNECT_TIMEOUT_SECONDS) argv.push('--timeout', String(request.timeoutSeconds));
+    if (request.intervalSeconds !== DEFAULT_CONNECT_POLL_INTERVAL_SECONDS) argv.push('--interval', String(request.intervalSeconds));
+    return argv;
+}
+
+/** A failure that ends the wait still says what was being connected and, unless it names a better step, how to resume. */
+function addResumeStep<Cause>(cause: Cause, pending: IntegrationConnectOutcome): Cause | CliExit {
+    if (!(cause instanceof CliExit)) return cause;
+    const details = z.record(z.string(), z.unknown()).safeParse(cause.safeDetails).data;
+    return new CliExit(cause.message, cause.exitCode, {
+        code: cause.code,
+        status: cause.status,
+        requestId: cause.requestId,
+        retryable: cause.retryable,
+        safeDetails: { ...details, slug: pending.slug, connect_url: pending.connect_url, resume_argv: pending.resume_argv },
+        nextStep: cause.nextStep ?? { action: 'resume', argv: pending.resume_argv ?? [] },
+        cause,
+    });
 }
 
 /** Says so when the signed-in person's role cannot connect; the server remains the authority on who can. */

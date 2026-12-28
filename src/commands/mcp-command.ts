@@ -1,6 +1,7 @@
 import { InvalidArgumentError, type Command } from 'commander';
 import { z } from 'zod';
 import { resolveModemOrigins } from '../auth/cli-config.ts';
+import { detectAgentHost } from '../core/agent-environment.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
 import {
@@ -13,19 +14,21 @@ import {
     type McpHostReport,
     type McpInstallScope,
 } from '../mcp/host-config.ts';
-import type { McpTool } from '../mcp/mcp-client.ts';
-import { connectToModemMcp } from '../mcp/mcp-session.ts';
+import type { McpClient, McpTool } from '../mcp/mcp-client.ts';
+import { withModemMcp } from '../mcp/mcp-session.ts';
 import {
     assertToolInputMatchesSchema,
     classifyToolEffect,
-    collectToolText,
     createToolError,
     readToolInput,
+    renderToolResult,
     requireTool,
     type ToolEffect,
 } from '../mcp/tool-call.ts';
+import type { CliProtocolObject } from '../output/cli-output.ts';
 import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
-import { renderArgv, renderGenericText, renderTextTable } from '../output/text-render.ts';
+import { renderArgv, renderTextTable } from '../output/text-render.ts';
+import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { recordOnboardingEvent } from '../telemetry/onboarding-telemetry.ts';
 
 interface McpCallOptions extends CommandOutputOptions {
@@ -65,23 +68,23 @@ export function registerMcpCommands(program: Command, dependencies: CliCommandDe
     addCommandOutputOptions(
         mcpCommand.command('tools').description('List the tools the Modem MCP server offers you, as the server reports them'),
     ).action(async (options: CommandOutputOptions) => {
-        const { client } = await connectToModemMcp(dependencies);
-        const tools = await client.listTools();
-        await client.close();
-        await writeCommandResult(
-            dependencies.io,
-            {
-                operationId: 'mcp.tools',
-                payload: { server: client.server, tools: tools.map(summarizeTool) },
-                renderText: (payload) =>
-                    renderTextTable(payload.tools, [
-                        { field: 'name', heading: 'tool' },
-                        { field: 'effect', heading: 'effect' },
-                        { field: 'description', heading: 'description' },
-                    ]),
-            },
-            options,
-        );
+        await withModemMcp(dependencies, {}, async (client) => {
+            const tools = await client.listTools();
+            await writeCommandResult(
+                dependencies.io,
+                {
+                    operationId: 'mcp.tools',
+                    payload: { server: client.server, tools: tools.map(summarizeTool) },
+                    renderText: (payload) =>
+                        renderTextTable(payload.tools, [
+                            { field: 'name', heading: 'tool' },
+                            { field: 'effect', heading: 'effect' },
+                            { field: 'description', heading: 'description' },
+                        ]),
+                },
+                options,
+            );
+        });
     });
 
     addCommandOutputOptions(
@@ -90,25 +93,25 @@ export function registerMcpCommands(program: Command, dependencies: CliCommandDe
             .description("Show one tool's description, annotations and input schema")
             .argument('<tool>', 'tool name, as `modem mcp tools` lists it'),
     ).action(async (toolName: string, options: CommandOutputOptions) => {
-        const { client } = await connectToModemMcp(dependencies);
-        const tool = requireTool(await client.listTools(), toolName);
-        await client.close();
-        await writeCommandResult(
-            dependencies.io,
-            {
-                operationId: 'mcp.describe',
-                payload: { ...tool, effect: classifyToolEffect(tool), requires_confirmation: classifyToolEffect(tool) !== 'read' },
-                renderText: (payload) =>
-                    [
-                        `${payload.name} (${payload.effect})`,
-                        payload.description ?? '',
-                        '',
-                        'Input schema:',
-                        JSON.stringify(payload.inputSchema ?? {}, null, 2),
-                    ].join('\n'),
-            },
-            options,
-        );
+        await withModemMcp(dependencies, {}, async (client) => {
+            const tool = requireTool(await client.listTools(), toolName);
+            await writeCommandResult(
+                dependencies.io,
+                {
+                    operationId: 'mcp.describe',
+                    payload: { ...tool, effect: classifyToolEffect(tool), requires_confirmation: classifyToolEffect(tool) !== 'read' },
+                    renderText: (payload) =>
+                        [
+                            `${payload.name} (${payload.effect})`,
+                            payload.description ?? '',
+                            '',
+                            'Input schema:',
+                            JSON.stringify(payload.inputSchema ?? {}, null, 2),
+                        ].join('\n'),
+                },
+                options,
+            );
+        });
     });
 
     addCommandOutputOptions(
@@ -123,8 +126,9 @@ export function registerMcpCommands(program: Command, dependencies: CliCommandDe
                 'after',
                 `
 A tool the server marks read-only runs immediately. Any other tool changes Modem or spends
-agent credits: it needs --yes, or a "y" at the prompt on a terminal. Without either the command
-exits 3 with code CLI_CONFIRMATION_REQUIRED and the confirming command in next_steps.
+agent credits: it needs --yes, or a "y" at the prompt on a terminal (a coding agent is never
+prompted). Without either the command exits 3 with code CLI_CONFIRMATION_REQUIRED: run the same
+command again with --yes. next_steps holds that command only when there was no --input to repeat.
 To ask the Modem agent a question, \`modem ask\` is the direct path.
 `,
             ),
@@ -144,15 +148,16 @@ To ask the Modem agent a question, \`modem ask\` is the direct path.
                 .requiredOption('--host <host>', mcpHosts.join(', '), parseMcpHost)
                 // Required, as for `skill install`: a default would write into whatever directory the command ran in.
                 .requiredOption('--scope <scope>', 'project (this directory) or user (everywhere); Codex has user only', parseMcpScope)
-                .option('--print', 'for Claude Code user scope, print the `claude mcp` command instead of running it')
+                .option('--print', 'Claude Code user scope only: print the `claude mcp` command instead of running it')
                 .addHelpText(
                     'after',
                     `
 Claude Code keeps user-scoped servers in a file it rewrites while running, so for
 --host claude --scope user this command reads Claude Code's configuration file but never writes it:
-the change goes through Claude's own CLI (\`claude mcp add\`, \`claude mcp remove\`), the exact command is
-reported in ran_argv, and the file is read again to confirm it. When \`claude\` is not on PATH, or with
---print, nothing is run and the command is returned in manual_argv for you to run.
+the change goes through Claude's own CLI (\`claude mcp add\`, \`claude mcp remove\`), every command run is
+listed in ran_argv, and the file is read again to confirm it. When \`claude\` is not on PATH, or with
+--print, nothing is run and the command is returned in manual_argv for you to run. Every other host
+and scope is a file this command edits; there --print is refused.
 `,
                 ),
         ).action(async (options: McpHostOptions) => {
@@ -206,14 +211,24 @@ reported in ran_argv, and the file is read again to confirm it. When \`claude\` 
  */
 async function executeMcpCall(toolName: string, options: McpCallOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
-    const input = await readToolInput(io, options.input);
-    const { client } = await connectToModemMcp(dependencies, { onProgress: (text) => io.writeStderr(`${text}\n`) });
+    const input = await readToolInput(io, toolName, options.input);
+    const onProgress = (text: string): void => io.writeStderr(`${renderTerminalSafeText(text)}\n`);
+    await withModemMcp(dependencies, { onProgress }, (client) => callMcpTool(client, toolName, input, options, dependencies));
+}
+
+async function callMcpTool(
+    client: McpClient,
+    toolName: string,
+    input: CliProtocolObject,
+    options: McpCallOptions,
+    dependencies: CliCommandDependencies,
+): Promise<void> {
+    const { io } = dependencies;
     const tool = requireTool(await client.listTools(), toolName);
     const effect = classifyToolEffect(tool);
-    const validated = assertToolInputMatchesSchema(tool, input);
+    const validation = assertToolInputMatchesSchema(tool, input);
 
     if (options.dryRun === true) {
-        await client.close();
         await writeCommandResult(
             io,
             {
@@ -225,7 +240,7 @@ async function executeMcpCall(toolName: string, options: McpCallOptions, depende
                     effect,
                     requires_confirmation: effect !== 'read',
                     input,
-                    validation: { valid: true, checked_against_schema: validated },
+                    validation,
                 },
             },
             options,
@@ -234,32 +249,24 @@ async function executeMcpCall(toolName: string, options: McpCallOptions, depende
     }
 
     if (effect !== 'read' && options.yes !== true && !(await confirmAtTerminal(tool, effect, dependencies))) {
-        await client.close();
-        const confirmArgv = [
-            'modem',
-            'mcp',
-            'call',
-            tool.name,
-            ...(options.input === undefined || options.input === '-' ? [] : ['--input', options.input]),
-            '--yes',
-        ];
-        throw new CliExit(describeConfirmationNeed(tool, effect), 3, {
+        // The input may hold a secret, and a command without it would confirm a different call, so the refusal
+        // offers a command only when there was no input.
+        const need = describeConfirmationNeed(tool, effect);
+        throw new CliExit(`${need}. To confirm, run the same command again with --yes`, 3, {
             code: 'CLI_CONFIRMATION_REQUIRED',
             safeDetails: { tool: tool.name, effect },
-            nextStep: { action: 'confirm', argv: confirmArgv },
+            nextStep: options.input === undefined ? { action: 'confirm', argv: ['modem', 'mcp', 'call', tool.name, '--yes'] } : undefined,
         });
     }
 
     const result = await client.callTool(tool.name, input);
-    await client.close();
     if (result.isError) throw createToolError(tool.name, result);
-    const text = collectToolText(result);
     await writeCommandResult(
         io,
         {
             operationId: 'mcp.call',
             payload: { tool: tool.name, effect, structured_content: result.structuredContent ?? null, content: result.content },
-            renderText: (payload) => (text !== '' ? text : renderGenericText(payload.structured_content)),
+            renderText: () => renderToolResult(result),
         },
         options,
     );
@@ -268,7 +275,7 @@ async function executeMcpCall(toolName: string, options: McpCallOptions, depende
 /** Asks a person at a terminal; anyone else (an agent, a pipe) must pass --yes, so nothing blocks on a prompt no one sees. */
 async function confirmAtTerminal(tool: McpTool, effect: ToolEffect, dependencies: CliCommandDependencies): Promise<boolean> {
     const { io } = dependencies;
-    if (!io.stdinIsTTY || !io.stderrIsTTY) return false;
+    if (!io.stdinIsTTY || !io.stderrIsTTY || detectAgentHost(io) !== undefined) return false;
     const answer = await io.promptLine(`${describeConfirmationNeed(tool, effect)}. Run it? [y/N] `);
     return answer !== undefined && /^y(?:es)?$/iu.test(answer.trim());
 }
@@ -291,7 +298,7 @@ function renderHostReportText(report: McpHostReport): string {
         lines.push(`${report.host} (${report.scope}): not confirmed. Check with: ${renderArgv(report.manual_argv ?? [])}`);
     } else lines.push(`${report.host} (${report.scope}): ${report.state.replace('_', ' ')}${report.changed ? ' (updated)' : ''}`);
     if (report.path !== undefined) lines.push(`File: ${report.path}`);
-    if (report.ran_argv !== undefined) lines.push(`Ran: ${renderArgv(report.ran_argv)}`);
+    for (const argv of report.ran_argv ?? []) lines.push(`Ran: ${renderArgv(argv)}`);
     lines.push(`Server: ${report.url}`);
     if (report.note !== undefined) lines.push(report.note);
     return lines.join('\n');

@@ -25,8 +25,8 @@ describe('readServerSentEvents', () => {
         ]);
     });
 
-    it('joins multiple data lines with a newline and carries event and id', async () => {
-        expect(await collect(['event: progress\nid: 7\ndata: a\ndata: b\n\n'])).toEqual([{ event: 'progress', id: '7', data: 'a\nb' }]);
+    it('joins multiple data lines with a newline and carries the event name', async () => {
+        expect(await collect(['event: progress\nid: 7\ndata: a\ndata: b\n\n'])).toEqual([{ event: 'progress', data: 'a\nb' }]);
     });
 
     it('ignores comment keep-alives, unknown fields, and events without data', async () => {

@@ -173,8 +173,8 @@ describe('runModemCli: MODEM_CATALOG_FILE', () => {
     });
 
     it.each([
-        ['is not JSON', 'not json'],
-        ['is not an OpenAPI document', '{"openapi":"3.1.1"}'],
+        ['is not JSON', 'not json', 'is not valid JSON'],
+        ['is not an OpenAPI document', '{"openapi":"3.1.1"}', 'paths'],
         [
             'carries a schema that cannot be compiled',
             createEditedCatalogSpec((document) => {
@@ -185,12 +185,45 @@ describe('runModemCli: MODEM_CATALOG_FILE', () => {
                     },
                 };
             }).text,
+            '#/components/schemas/Missing',
         ],
-    ])('fails with exit 1 when the file %s', async (_name, text) => {
+    ])('fails with exit 1 when the file %s, naming the file and the reason', async (_name, text, reason) => {
         const result = await createOverrideHarness(text).run('topics', 'list');
 
         expect(result.exitCode).toBe(1);
-        expect(result.envelope().error).toMatchObject({ code: 'CLI_CATALOG_INVALID' });
+        expect(result.envelope().error).toMatchObject({
+            code: 'CLI_CATALOG_INVALID',
+            message: expect.stringContaining(SPEC_PATH),
+            details: { path: SPEC_PATH, reason: expect.stringContaining(reason) },
+        });
+    });
+
+    it.each([[['commands', 'list']], [['describe', 'topics', 'list']], [['people', 'list']], [['integrations', 'list']]])(
+        '%j reports an unreadable file and why',
+        async (argv) => {
+            const result = await createOverrideHarness(undefined).run(...argv);
+
+            expect(result.exitCode).toBe(3);
+            expect(result.envelope().error).toMatchObject({
+                code: 'CLI_CATALOG_FILE_INVALID',
+                details: { path: SPEC_PATH, reason: expect.stringContaining('missing') },
+            });
+        },
+    );
+
+    it.each([['not json'], [undefined]])('still runs the commands that need no catalog when the file holds %j', async (text) => {
+        const harness = createOverrideHarness(text);
+
+        const version = await harness.run('--version');
+        const help = await harness.run('--help');
+        const status = await harness.run('auth', 'status');
+        const url = await harness.run('topics', 'url', '11111111-1111-4111-8111-111111111111', '--org', 'acme');
+        const typo = await harness.run('auth', 'stauts');
+
+        expect([version, help, status, url].map(({ exitCode }) => exitCode)).toEqual([0, 0, 0, 0]);
+        expect(help.stdout).toContain(`The generated commands are missing.`);
+        expect(help.stdout).toContain(SPEC_PATH);
+        expect(typo.envelope().error?.code).toBe('CLI_COMMAND_ACTION_UNKNOWN');
     });
 });
 
@@ -231,5 +264,99 @@ describe('runModemCli: secrets', () => {
 
         expect(result.exitCode).toBe(0);
         expect(result.stdout).not.toContain('fake_access_token');
+    });
+});
+
+describe('usage failures', () => {
+    it.each([
+        [['nope'], 'CLI_COMMAND_UNKNOWN', ['modem', '--help']],
+        [['topics', 'list', '--nope'], 'CLI_OPTION_UNKNOWN', ['modem', 'topics', 'list', '--help']],
+        [['status', 'extra'], 'CLI_ARGUMENTS_EXCESS', ['modem', 'status', '--help']],
+        [['ask', 'q', '--timeout'], 'CLI_OPTION_VALUE_REQUIRED', ['modem', 'ask', '--help']],
+        [['ask', 'q', '--timeout', 'soon'], 'CLI_ARGUMENT_INVALID', ['modem', 'ask', '--help']],
+        [['status', '--format', 'xml'], 'CLI_ARGUMENT_INVALID', ['modem', 'status', '--help']],
+        [['mcp', 'install', '--host', 'cursor'], 'CLI_OPTION_REQUIRED', ['modem', 'mcp', 'install', '--help']],
+        [['mcp', 'describe'], 'CLI_ARGUMENT_REQUIRED', ['modem', 'mcp', 'describe', '--help']],
+    ])('%j exits 3 with %s and the help of that command, sending nothing', async (argv, code, helpArgv) => {
+        const harness = createCliHarness();
+
+        const result = await harness.run(...argv);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope()).toMatchObject({ ok: false, error: { code, retryable: false }, next_steps: [{ argv: helpArgv }] });
+        expect(harness.fake.requests).toHaveLength(0);
+        expect((await harness.run(...helpArgv.slice(1))).exitCode).toBe(0);
+    });
+
+    it('counts surplus arguments without repeating them, because they can hold secrets', async () => {
+        const result = await createCliHarness().run('status', 'one: 1', 'two\nlines');
+
+        expect(result.envelope().error?.message).toBe("too many arguments for 'status'. Expected 0 arguments but got 2.");
+    });
+
+    it('refuses --json with another --format, and accepts it with the same one', async () => {
+        const harness = createCliHarness();
+
+        const conflict = await harness.run('status', '--json', '--format', 'text');
+
+        expect(conflict.exitCode).toBe(3);
+        expect(conflict.envelope().error?.code).toBe('CLI_OUTPUT_FORMAT_CONFLICT');
+        expect((await harness.run('status', '--json', '--format', 'json')).exitCode).toBe(0);
+    });
+
+    it.each(['auth', 'org', 'mcp', 'profile', 'skill', 'integrations'])('bare `modem %s` prints its help and exits 0', async (group) => {
+        const harness = createCliHarness();
+
+        const result = await harness.run(group);
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain(`Usage: modem ${group}`);
+        expect(harness.fake.requests).toHaveLength(0);
+    });
+});
+
+describe('runModemCli: without a home directory', () => {
+    /** No `HOME`, and an account the system records no home directory for. */
+    function createHomelessHarness(env: Record<string, string> = {}) {
+        return createCliHarness({ signedIn: false, io: { env: { HOME: undefined, ...env } } });
+    }
+
+    it.each([[['--version']], [['--help']], [['auth', 'login', '--help']], [['commands', 'list']], [['describe', 'topics', 'list']]])(
+        'runs `modem %j`, which needs nothing stored',
+        async (argv) => {
+            expect((await createHomelessHarness().run(...argv)).exitCode).toBe(0);
+        },
+    );
+
+    it('authenticates with MODEM_API_KEY', async () => {
+        const harness = createHomelessHarness({ MODEM_API_KEY: 'modem_fake_ci_key' });
+
+        expect((await harness.run('auth', 'status')).data()).toMatchObject({ credential: { kind: 'api_key' } });
+        expect((await harness.run('topics', 'list')).exitCode).toBe(0);
+    });
+
+    it.each([
+        [['auth', 'status']],
+        [['auth', 'login', '--email', 'ada@example.test', '--force', '--no-wait']],
+        [['auth', 'logout']],
+        [['--profile', 'local', 'auth', 'status']],
+        [['profile', 'add', 'local']],
+    ])('fails `modem %j`, which reads or stores a sign-in, before sending anything', async (argv) => {
+        const harness = createHomelessHarness();
+
+        const result = await harness.run(...argv);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error).toMatchObject({ code: 'CLI_HOME_REQUIRED' });
+        expect(harness.fake.requests).toEqual([]);
+    });
+
+    it('stores the sign-in in the account’s own home directory when only HOME is missing', async () => {
+        const harness = createCliHarness({ signedIn: false, io: { env: { HOME: undefined }, accountHome: '/users/ada' } });
+        await harness.run('auth', 'login', '--email', 'ada@example.test', '--no-wait');
+
+        expect((await harness.run('auth', 'login', '--resume', '--code', harness.fake.approveClaim())).exitCode).toBe(0);
+
+        expect([...harness.io.files.keys()]).toEqual(['/users/ada/.modem/credentials.json']);
     });
 });

@@ -1,9 +1,5 @@
 import { createApiRequestHeaders } from './request-headers.ts';
 
-const MAXIMUM_ENTRIES = 64;
-const MAXIMUM_ENTRY_BYTES = 16 * 1024;
-const MAXIMUM_TOTAL_BYTES = 64 * 1024;
-
 describe('createApiRequestHeaders', () => {
     it('preserves allowed repeated headers', () => {
         const headers = createApiRequestHeaders(['Accept: application/json', 'X-Tag: one', 'X-Tag: two']);
@@ -26,6 +22,8 @@ describe('createApiRequestHeaders', () => {
         'Content-Length: 5',
         'Transfer-Encoding: chunked',
         'Connection: close',
+        'Keep-Alive: timeout=5',
+        'Expect: 100-continue',
         'Upgrade: h2c',
         'TE: trailers',
         'Trailer: X-Test',
@@ -52,33 +50,10 @@ describe('createApiRequestHeaders', () => {
         );
     });
 
-    it('rejects excessive header cardinality before parsing entries', () => {
-        const entries = Array.from({ length: MAXIMUM_ENTRIES + 1 }, () => 'X-Test: value');
+    it('leaves the number and size of headers to the server', () => {
+        const headers = createApiRequestHeaders([...Array.from({ length: 100 }, () => 'X-Tag: one'), `X-Large: ${'a'.repeat(20_000)}`]);
 
-        expect(() => createApiRequestHeaders(entries)).toThrow(
-            expect.objectContaining({ code: 'CLI_REQUEST_HEADERS_TOO_MANY', exitCode: 3 }),
-        );
-    });
-
-    it('measures individual header limits in UTF-8 bytes without reflecting the value', () => {
-        const oversizedEntry = `X-Test: ${'💥'.repeat(Math.ceil(MAXIMUM_ENTRY_BYTES / 4))}`;
-
-        expect(() => createApiRequestHeaders([oversizedEntry])).toThrow(
-            expect.objectContaining({
-                code: 'CLI_REQUEST_HEADER_TOO_LARGE',
-                safeDetails: expect.objectContaining({ maximum_bytes: MAXIMUM_ENTRY_BYTES }),
-            }),
-        );
-    });
-
-    it('rejects excessive cumulative header bytes even when every entry is individually bounded', () => {
-        const entry = `X-Test: ${'a'.repeat(Math.floor(MAXIMUM_TOTAL_BYTES / 4) - Buffer.byteLength('X-Test: '))}`;
-
-        expect(() => createApiRequestHeaders(Array.from({ length: 5 }, () => entry))).toThrow(
-            expect.objectContaining({
-                code: 'CLI_REQUEST_HEADERS_TOO_LARGE',
-                safeDetails: expect.objectContaining({ maximum_bytes: MAXIMUM_TOTAL_BYTES }),
-            }),
-        );
+        expect(headers.get('X-Tag')?.split(', ')).toHaveLength(100);
+        expect(headers.get('X-Large')).toHaveLength(20_000);
     });
 });

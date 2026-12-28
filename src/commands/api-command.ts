@@ -1,4 +1,4 @@
-import { Command, InvalidArgumentError } from 'commander';
+import { type Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import { resolveModemOrigins } from '../auth/cli-config.ts';
 import { resolveCliSession } from '../auth/cli-session.ts';
@@ -7,6 +7,7 @@ import { CliExit, markCliFailureOutputWritten } from '../core/cli-errors.ts';
 import {
     classifyApiResponse,
     MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+    redactApiResponseBody,
     sendApiRequest,
     type ClassifyApiResponseOptions,
     type CliHttpResponse,
@@ -20,24 +21,18 @@ import {
     writeJsonPayload,
     type CliOutputFormat,
 } from '../output/cli-output.ts';
-import { assertCommandOutputWritable, reserveRawCommandOutput, writeCommandPayload } from '../output/command-output.ts';
+import { assertCommandOutputWritable, reserveRawCommandOutput, type RawCommandOutputReservation } from '../output/command-output.ts';
+import { FORMAT_OPTION_DESCRIPTION } from '../output/output-options.ts';
+import { writeRawApiResponse } from '../output/raw-api-output.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
 import { resolveApiRequestBody } from '../request/request-body.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
 import { resolveApiRequestUrl } from '../request/request-url.ts';
-import {
-    decodedJsonContainsKnownSecret,
-    jsonEscapedTextContainsKnownSecret,
-    parseDecodedJsonText,
-    percentEncodedTextContainsKnownSecret,
-    summarizeOpaqueBody,
-    type OpaqueBodySummary,
-} from '../safety/secret-redaction.ts';
+import { createSecretByteRedactor, summarizeOpaqueBody, type OpaqueBodySummary } from '../safety/secret-redaction.ts';
 
 const methodSchema = z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
-export { MODEM_CLI_VERSION };
 /** Version of the machine-readable command and recovery-step contract. */
-export const MODEM_COMMAND_SPEC_VERSION = '2';
+const MODEM_COMMAND_SPEC_VERSION = '2';
 
 interface ApiCommandOptions {
     readonly data?: string;
@@ -92,7 +87,7 @@ export function registerApiCommand(program: Command, dependencies: CliCommandDep
         .option('--idempotency-key <key>', 'idempotency key; to repeat a failed write safely, pass the key its failure reported')
         .option('--no-idempotency', 'disable automatic idempotency keys')
         .option('--dry-run', 'validate request grammar offline and print shape-only metadata without sending it')
-        .option('--format <format>', 'json or pretty', parseCliOutputFormat)
+        .option('--format <format>', FORMAT_OPTION_DESCRIPTION, parseCliOutputFormat)
         .option('--json', 'alias for --format json')
         .option('--output-file <path>', 'write the complete response to this new mode-0600 file; do not commit blindly')
         .addHelpText(
@@ -131,67 +126,56 @@ Examples:
             const headers = createApiRequestHeaders(options.header);
             const body = await resolveApiRequestBody(options.data, method, headers, dependencies.io);
             applyApiIdempotencyKey(headers, method, options.idempotencyKey, options.idempotency);
-            const requestSecrets = collectLiveResponseSecrets(headers, options.header, session.secrets);
-            // Read the session's secrets again after the request: a person's token may have rotated while it was sent.
-            const responseSecrets = (): string[] => [...requestSecrets, ...session.secrets];
+            const headerSecrets = collectSensitiveHeaderValues(headers, options.header);
+            // Read when needed, not once: a person's access token may be minted or renewed while the request is sent.
+            const getSecrets = (): string[] => [...headerSecrets, ...session.secrets];
             const idempotencyKey = headers.get('Idempotency-Key') ?? undefined;
-            const requestInit: RequestInit = {
-                method,
-                headers,
-            };
+            const requestInit: RequestInit = { method, headers };
             if (body !== undefined) requestInit.body = body;
-            const streamedOutput =
-                !isMutation && options.outputFile !== undefined
-                    ? await reserveRawCommandOutput(dependencies.io, options.outputFile)
-                    : undefined;
+
+            const output = options.outputFile === undefined ? undefined : await reserveResponseFile(dependencies.io, options.outputFile);
+            const fileRedactor = createSecretByteRedactor(getSecrets);
+            const successfulBody =
+                output === undefined
+                    ? undefined
+                    : {
+                          successfulBodyWriter: (chunk: Uint8Array) => output.write(fileRedactor.redact(chunk)),
+                          maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
+                      };
             let response: CliHttpResponse;
             try {
-                let rawResponse: CliHttpResponse;
-                let classificationOptions: ClassifyApiResponseOptions;
-                if (!isMutation) {
-                    rawResponse =
-                        streamedOutput === undefined
-                            ? await sendApiRequest(session.fetch, requestUrl, requestInit, {
-                                  retryableTransportFailure: true,
-                              })
-                            : await sendApiRequest(session.fetch, requestUrl, requestInit, {
-                                  successfulBodyWriter: streamedOutput.write,
-                                  maximumSuccessfulBodyBytes: MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
-                                  retryableTransportFailure: true,
-                              });
-                    classificationOptions = { secrets: responseSecrets() };
-                } else if (idempotencyKey === undefined) {
-                    rawResponse = await sendApiRequest(session.fetch, requestUrl, requestInit);
-                    classificationOptions = { secrets: responseSecrets(), allowRetry: false };
-                } else {
-                    rawResponse = await sendIdempotentMutation({
-                        fetchImplementation: session.fetch,
-                        url: requestUrl,
-                        init: requestInit,
-                        secrets: requestSecrets,
-                        idempotencyKey,
-                    });
-                    classificationOptions = { secrets: responseSecrets(), idempotencyKey };
-                }
+                const rawResponse = isMutation
+                    ? await sendIdempotentMutation({
+                          fetchImplementation: session.fetch,
+                          url: requestUrl,
+                          init: requestInit,
+                          get secrets() {
+                              return getSecrets();
+                          },
+                          idempotencyKey,
+                          successfulBody,
+                      })
+                    : await sendApiRequest(session.fetch, requestUrl, requestInit, { ...successfulBody, retryableTransportFailure: true });
+                const classificationOptions = {
+                    secrets: getSecrets(),
+                    credentialKind: session.kind,
+                    idempotencyKey,
+                    allowRetry: !isMutation || idempotencyKey !== undefined,
+                };
                 response = classifyRawApiResponse(rawResponse, classificationOptions, dependencies.io);
             } catch (cause) {
-                await streamedOutput?.abort();
+                await output?.abort();
                 throw cause;
             }
             try {
-                if (streamedOutput !== undefined) {
-                    await streamedOutput.complete();
+                if (output === undefined) {
+                    await writeRawApiResponse(dependencies.io, response, options.format);
                 } else {
-                    await writeCommandPayload(dependencies.io, {
-                        payload: response.parsedBody,
-                        native: true,
-                        rawContents: response.parsedBody === undefined ? response.rawText : undefined,
-                        response,
-                        format: options.format,
-                        outputFile: options.outputFile,
-                    });
+                    await output.write(fileRedactor.finish());
+                    await output.complete();
                 }
             } catch (cause) {
+                await output?.abort();
                 if (!isMutation) throw cause;
                 throw createAppliedMutationOutputFailure(cause, response, idempotencyKey);
             }
@@ -200,56 +184,38 @@ Examples:
     suppressHelpSubcommands(program);
 }
 
-/** Preserves a raw API HTTP failure body on stdout while retaining its classified process exit. */
+/** Opens the file a successful response is written to, before the request is sent. */
+async function reserveResponseFile(io: CliCommandDependencies['io'], outputFile: string): Promise<RawCommandOutputReservation> {
+    try {
+        return await reserveRawCommandOutput(io, outputFile);
+    } catch (cause) {
+        if (cause instanceof CliExit) throw cause;
+        throw new CliExit(`CLI output file could not be created: ${outputFile}`, 1, { code: 'CLI_OUTPUT_WRITE_FAILED', cause });
+    }
+}
+
+/**
+ * Prints an HTTP failure's body as the server sent it and keeps its classified exit. The standard envelope is
+ * left to report a failure with no body, or one whose body repeats a secret.
+ */
 function classifyRawApiResponse(
     response: CliHttpResponse,
-    options: ClassifyApiResponseOptions,
+    options: ClassifyApiResponseOptions & { readonly secrets: readonly string[] },
     io: CliCommandDependencies['io'],
 ): CliHttpResponse {
     try {
         return classifyApiResponse(response, options);
     } catch (cause) {
         if (!(cause instanceof CliExit)) throw cause;
-        if (rawApiResponseContainsKnownSecret(response, options.secrets ?? [])) throw cause;
-        writeRawCliResponseBody(io, response);
+        const repeatsSecret = redactApiResponseBody(response, options.secrets) !== response;
+        if (response.rawText === '' || repeatsSecret) throw cause;
+        try {
+            writeRawCliResponseBody(io, response);
+        } catch {
+            // The body cannot be shown, so the classified failure is what is left to report.
+            throw cause;
+        }
         throw markCliFailureOutputWritten(cause);
-    }
-}
-
-/** Detects direct and JSON-escaped reflections before a raw failure body can expose the credential or a sensitive header value. */
-function rawApiResponseContainsKnownSecret(response: CliHttpResponse, secrets: readonly string[]): boolean {
-    const responseTexts = [response.rawText];
-    if (response.rawBytes !== undefined) {
-        const decodedBytes = decodeRawApiResponseBytes(response.rawBytes, response.headers);
-        if (decodedBytes === undefined) return true;
-        if (decodedBytes !== response.rawText) responseTexts.push(decodedBytes);
-    }
-    return responseTexts.some((responseText) => rawApiResponseTextContainsKnownSecret(responseText, secrets));
-}
-
-/** Checks one decoded representation for direct, JSON-decoded, or JSON-escaped known secrets. */
-function rawApiResponseTextContainsKnownSecret(responseText: string, secrets: readonly string[]): boolean {
-    if (secrets.some((secret) => secret.length > 0 && responseText.includes(secret))) return true;
-    if (percentEncodedTextContainsKnownSecret(responseText, secrets)) return true;
-    try {
-        return decodedJsonContainsKnownSecret(parseDecodedJsonText(responseText), secrets);
-    } catch {
-        return jsonEscapedTextContainsKnownSecret(responseText, secrets);
-    }
-}
-
-/** Decodes the exact raw bytes for secret scanning, or fails closed for unknown and invalid encodings. */
-function decodeRawApiResponseBytes(rawBytes: Uint8Array, headers: Headers): string | undefined {
-    const contentType = headers.get('content-type');
-    const charsetMatch = /(?:^|;)\s*charset\s*=\s*"?([^;"\s]+)/iu.exec(contentType ?? '');
-    const mediaType = contentType?.split(';', 1)[0]?.trim().toLowerCase();
-    const declaredCharset = charsetMatch?.[1]?.toLowerCase();
-    if (declaredCharset === undefined && mediaType !== 'application/json' && !mediaType?.endsWith('+json')) return undefined;
-    const charset = declaredCharset ?? 'utf-8';
-    try {
-        return new TextDecoder(charset, { fatal: true }).decode(rawBytes);
-    } catch {
-        return undefined;
     }
 }
 
@@ -297,7 +263,7 @@ async function writeApiDryRun(
 }
 
 /** Represents every schema-less raw request body only by a finite kind, byte count, and digest. */
-function createSafeDryRunBody(headers: Headers, body: string | undefined): SafeDryRunBody | undefined {
+function createSafeDryRunBody(headers: Headers, body: Uint8Array | undefined): SafeDryRunBody | undefined {
     if (body === undefined) return undefined;
     const summary = summarizeOpaqueBody(headers, body);
     return {
@@ -317,13 +283,8 @@ function classifyRawApiDryRunBodyKind(headers: Headers): RawApiDryRunBodyKind {
     return 'other';
 }
 
-/** Conventional credential-bearing header names. `cookie` only ever appears as a header. */
+/** Conventional credential-bearing header names, whose values never reach CLI output. */
 const SENSITIVE_HEADER_NAME_PATTERN = /(?:api[_-]?key|authorization|cookie|credential|password|secret|token)/iu;
-
-/** Identifies conventional credential-bearing headers, whose values never reach CLI output. */
-function isSensitiveHeaderName(name: string): boolean {
-    return SENSITIVE_HEADER_NAME_PATTERN.test(name);
-}
 
 /** Splits one validated `Name: value` header option into its trimmed name and value. */
 function parseHeaderEntry(headerEntry: string): [string, string] {
@@ -332,29 +293,14 @@ function parseHeaderEntry(headerEntry: string): [string, string] {
 }
 
 /**
- * Collects the exact values redacted from a raw API response: the session's credentials and the values of
- * credential-bearing request headers, each with its percent-encoded spellings.
- *
- * Repeated headers contribute both their combined value and each original entry. Paths, query values, and
- * bodies are ordinary data and contribute nothing.
+ * Collects the credential-bearing request header values to redact from the response. Repeated headers contribute
+ * both their combined value and each original entry. Paths, query values, and bodies are ordinary data.
  */
-function collectLiveResponseSecrets(
-    headers: Headers,
-    originalHeaderEntries: readonly string[],
-    credentialSecrets: readonly string[],
-): string[] {
-    const sensitiveHeaderValues = [...headers.entries(), ...originalHeaderEntries.map(parseHeaderEntry)]
-        .filter(([name, value]) => isSensitiveHeaderName(name) && value.length >= MIN_REDACTABLE_HEADER_VALUE_CHARACTERS)
+function collectSensitiveHeaderValues(headers: Headers, originalHeaderEntries: readonly string[]): string[] {
+    const values = [...headers.entries(), ...originalHeaderEntries.map(parseHeaderEntry)]
+        .filter(([name, value]) => SENSITIVE_HEADER_NAME_PATTERN.test(name) && value.length >= MIN_REDACTABLE_HEADER_VALUE_CHARACTERS)
         .map(([, value]) => value);
-    const secrets = [...credentialSecrets, ...sensitiveHeaderValues];
-    return [...new Set(secrets.flatMap((secret) => [secret, ...createPercentEncodedSecretVariants(secret)]))];
-}
-
-/** Returns canonical URI and form encodings that servers commonly use when reflecting a secret. */
-function createPercentEncodedSecretVariants(value: string): string[] {
-    const variants = new Set([encodeURIComponent(value), new URLSearchParams([['value', value]]).toString().slice('value='.length)]);
-    variants.delete(value);
-    return [...variants];
+    return [...new Set(values)];
 }
 
 /** Identifies methods whose transport failure may hide an already-applied side effect. */

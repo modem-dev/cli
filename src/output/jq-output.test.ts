@@ -14,7 +14,7 @@ describe('jq success projection', () => {
         expect(io.commands).toEqual([
             {
                 command: 'jq',
-                args: ['--', '.data[]'],
+                args: [' .data[]'],
                 stdin: JSON.stringify(envelope),
                 env: { PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' },
             },
@@ -27,6 +27,32 @@ describe('jq success projection', () => {
         await expect(projectCliSuccessWithJq(io, createCliSuccessEnvelope(null), '.data')).rejects.toMatchObject({
             code: 'CLI_JQ_NOT_FOUND',
         });
+    });
+
+    it.each(['.data', '-1', '--arg', '. as $x | $x'])('passes %j as one argument no jq version reads as an option', async (expression) => {
+        const io = createTestCliIo({ runCommand: () => ({ code: 0, stdout: '1\n', stderr: '' }) });
+
+        await projectCliSuccessWithJq(io, createCliSuccessEnvelope(null), expression);
+
+        expect(io.commands[0]?.args).toEqual([` ${expression}`]);
+    });
+
+    it('reports a jq that exists but cannot be started like one that is missing', async () => {
+        const refused = createTestCliIo({
+            runCommand: () => ({ code: null, stdout: '', stderr: '', termination: 'spawn_error', errorCode: 'EACCES' }),
+        });
+        const throwing = {
+            ...createTestCliIo(),
+            // How Node reports an executable built for another architecture.
+            runCommand: () => Promise.reject(new Error('spawn Unknown system error -86')),
+        };
+
+        for (const io of [refused, throwing]) {
+            await expect(projectCliSuccessWithJq(io, createCliSuccessEnvelope(null), '.data')).rejects.toMatchObject({
+                code: 'CLI_JQ_NOT_FOUND',
+                message: 'The system jq executable could not be run',
+            });
+        }
     });
 
     it('surfaces a control-escaped jq stderr excerpt when jq fails', async () => {

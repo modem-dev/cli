@@ -40,9 +40,9 @@ export const onboardingEvents = [
 export type OnboardingEvent = (typeof onboardingEvents)[number];
 
 /** Setting this to `0` (or `false`, `off`, `no`) turns telemetry off. */
-export const TELEMETRY_ENVIRONMENT_VARIABLE = 'MODEM_TELEMETRY';
+const TELEMETRY_ENVIRONMENT_VARIABLE = 'MODEM_TELEMETRY';
 /** The cross-tool opt-out; any value other than empty, `0` or `false` turns telemetry off. */
-export const DO_NOT_TRACK_ENVIRONMENT_VARIABLE = 'DO_NOT_TRACK';
+const DO_NOT_TRACK_ENVIRONMENT_VARIABLE = 'DO_NOT_TRACK';
 
 /** Longest one event may take; past it the request is abandoned and telemetry stops for this invocation. */
 const TELEMETRY_REQUEST_TIMEOUT_MS = 1500;

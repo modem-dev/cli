@@ -1,5 +1,4 @@
 import { detectAgentHost } from '../core/agent-environment.ts';
-import { openInBrowser } from '../core/browser-open.ts';
 import { SYSTEM_CLI_CLOCK } from '../core/cli-clock.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, createAuthenticationNextStep, type CliNextStep } from '../core/cli-errors.ts';
@@ -10,14 +9,17 @@ import { isOnboardingTelemetryEnabled, reserveOnboardingRunId } from '../telemet
 import {
     completeClaim,
     discoverAuthkitEndpoints,
+    MODEM_AUTHKIT_DOMAIN_ENVIRONMENT_VARIABLE,
     mintClaimAttempt,
+    parseAuthkitDomain,
     registerServiceAuth,
     type AgentAuthRefusal,
     type AgentIdentity,
     type AuthkitEndpoints,
 } from './agent-registration.ts';
-import { isSafeEndpointUrl, type ModemOrigins } from './cli-config.ts';
+import { describeSignInOrigins, isSafeEndpointUrl, isSignInFor, type ModemOrigins } from './cli-config.ts';
 import {
+    assertCredentialStoreWritable,
     deletePendingLogin,
     listOtherProfilesWithPendingLogin,
     readPendingLogin,
@@ -76,9 +78,11 @@ export function parseLoginEmail(value: string): string {
 
 /**
  * Registers with AuthKit for `email` (`service_auth`) and stores the claim as the one pending sign-in,
- * replacing any earlier one. The claim token goes only into the private pending-login file.
+ * replacing any earlier one. The claim token goes only into the private pending-login file, which is proven
+ * writable before one of the few registrations an hour allows is spent.
  */
 export async function startAgentClaim(dependencies: CliCommandDependencies, origins: ModemOrigins, email: string): Promise<PendingLogin> {
+    await assertCredentialStoreWritable(dependencies.io);
     const authkit = await discoverAuthkitEndpoints(dependencies.fetchImplementation, dependencies.io, origins);
     const registration = await registerServiceAuth(dependencies.fetchImplementation, authkit, email);
     if (registration.outcome === 'refused') throw createRegistrationRefused(registration);
@@ -89,7 +93,7 @@ export async function startAgentClaim(dependencies: CliCommandDependencies, orig
         verificationUri = attempt.verificationUri;
     }
     const pendingLogin: PendingLogin = {
-        app_origin: origins.appUrl.origin,
+        ...describeSignInOrigins(origins),
         authkit: { ...authkit },
         email,
         claim_token: registration.claimToken,
@@ -160,10 +164,18 @@ export async function completeAgentClaim(
     }
 }
 
-/** Loads the pending sign-in for this deployment, or fails with the command that starts a new one. */
+/**
+ * Loads the pending sign-in, or fails with the command that starts a new one. One started against another
+ * deployment or AuthKit is not resumed: finishing it would send its token to an address it was not made for.
+ */
 export async function readResumableLogin(io: CliIo, origins: ModemOrigins): Promise<PendingLogin> {
     const pendingLogin = await readPendingLogin(io);
-    if (pendingLogin === undefined || pendingLogin.app_origin !== origins.appUrl.origin) {
+    const issuer = parseAuthkitDomain(io.env[MODEM_AUTHKIT_DOMAIN_ENVIRONMENT_VARIABLE]);
+    const isResumable =
+        pendingLogin !== undefined &&
+        isSignInFor(pendingLogin, origins) &&
+        (issuer === undefined || issuer.origin === pendingLogin.authkit.issuer);
+    if (!isResumable) {
         const [otherProfile] = await listOtherProfilesWithPendingLogin(io);
         if (otherProfile !== undefined) {
             // The sign-in was started under another profile; the resume command has to name it to find it.
@@ -178,7 +190,11 @@ export async function readResumableLogin(io: CliIo, origins: ModemOrigins): Prom
                 },
             );
         }
-        throw new CliExit('No Modem sign-in is in progress; start one with `modem auth login`', 3, {
+        const message =
+            pendingLogin === undefined
+                ? 'No Modem sign-in is in progress; start one with `modem auth login`'
+                : 'The sign-in in progress was started against a different Modem deployment than this command addresses; start a new one with `modem auth login`';
+        throw new CliExit(message, 3, {
             code: 'CLI_LOGIN_RESUME_UNKNOWN',
             nextStep: createAuthenticationNextStep(['--no-wait']),
         });
@@ -220,11 +236,6 @@ export function announcePendingSignIn(io: CliIo, pending: PendingSignIn): void {
     );
 }
 
-/** Opens the claim page only when it is a web URL; anything else is printed and left to the person. */
-export async function openVerificationPage(io: CliIo, pendingLogin: PendingLogin): Promise<boolean> {
-    return openInBrowser(io, pendingLogin.verification_url);
-}
-
 /**
  * The claim link, saying where it came from so a Modem account created from it counts as a CLI signup: fixed
  * `utm_source`, `utm_medium` and `utm_campaign`, `utm_content` (the detected coding agent, or `terminal`), `agent_host`
@@ -250,12 +261,15 @@ async function withSignupAttribution(dependencies: CliCommandDependencies, link:
 /** The claim page AuthKit named, refused unless it is a web URL a token could safely be opened at. */
 function parseVerificationUrl(value: string): URL {
     let url: URL;
+    let origin: URL;
     try {
         url = new URL(value);
+        // A URL with no web origin (`javascript:`, `data:`) reports the string "null", which does not parse.
+        origin = new URL(url.origin);
     } catch {
         throw createUnusableLink();
     }
-    if (url.username !== '' || url.password !== '' || !isSafeEndpointUrl(new URL(url.origin))) throw createUnusableLink();
+    if (url.username !== '' || url.password !== '' || !isSafeEndpointUrl(origin)) throw createUnusableLink();
     return url;
 }
 

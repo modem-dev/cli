@@ -3,77 +3,47 @@
 [Modem](https://modem.dev) from the terminal, for people and for coding agents: set up an organization,
 ask the Modem agent about your customers, and query or update topics, companies and people.
 
-## Requirements
-
-- Node.js 24 or newer
-- A Modem account (the CLI signs you in through the browser)
-
 ## Install
+
+You need Node.js 24 or newer and a Modem account.
 
 ```bash
 npm install --global @modem-dev/cli
 modem --version
 ```
 
+Upgrading from 0.2.0? [CHANGELOG.md](CHANGELOG.md) lists the breaking changes and how to migrate.
+
 ## Set up
 
 ```bash
-modem init
+modem init      # sign in, connect an integration, and set up your coding agent
+modem status    # where setup stands and what to do next
 ```
 
-On a terminal, `init` walks you through sign-in, choosing an organization, connecting an integration,
-and (optionally) installing the Modem skill and MCP server for your coding agent. It ends with the same
-summary `modem status` prints, and it is safe to run again.
-
-Anywhere else, `modem init` prints a step-by-step guide for a coding agent and changes no setup. Tell
-your agent: "run `modem init` and follow it". The guide is also bundled at
-[`skills/modem-cli/references/agent-setup.md`](skills/modem-cli/references/agent-setup.md).
-
-```bash
-modem status        # where setup stands and what to do next
-```
+On a terminal, `modem init` asks you what it needs and is safe to run again. Anywhere else it changes no setup
+and prints a [guide for a coding agent](skills/modem-cli/references/agent-setup.md): tell your agent "run
+`modem init` and follow it".
 
 ## Commands
 
-| Command                                                 | What it does                                                                                     |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `modem init`                                            | Interactive setup on a terminal; the agent guide otherwise (`--guide`, `--interactive` to force) |
-| `modem status`                                          | Sign-in, organization, integrations, MCP server, skill, and the next step                        |
-| `modem auth login`                                      | Sign in through the browser (`--no-wait`, `--resume`, `--timeout`, `--no-open`, `--force`)       |
-| `modem auth status` / `logout`                          | Who is signed in; end and remove the sign-in                                                     |
-| `modem org switch`                                      | Sign in again and pick another organization on the sign-in page                                  |
-| `modem integrations list`                               | Integrations and their state                                                                     |
-| `modem integrations connect <slug>`                     | Open the connect page and wait until Modem reports it connected (`--no-wait`, `--timeout`)       |
-| `modem ask "<question>"`                                | Ask the Modem agent and wait for the answer (`--conversation`, `--run`, `--cancel`, `--no-wait`) |
-| `modem mcp tools` / `describe <tool>` / `call <tool>`   | List and call the Modem MCP server's tools (`--input`, `--dry-run`, `--yes`)                     |
-| `modem mcp install` / `uninstall` / `status`            | Register the MCP server with Claude Code, Cursor or Codex (URL only)                             |
-| `modem skill install` / `uninstall` / `status` / `path` | The bundled agent skill                                                                          |
-| `modem <resource> <action>`                             | Commands generated from the public API: `topics`, `companies`, `people`, ...                     |
-| `modem commands list`, `modem describe`                 | Machine-readable discovery of the generated commands                                             |
-| `modem api METHOD path`                                 | Raw authenticated request                                                                        |
+| Command                                                  | What it does                                                          |
+| -------------------------------------------------------- | --------------------------------------------------------------------- |
+| `modem init`                                             | Set up interactively, or print the agent guide                        |
+| `modem status`                                           | Sign-in, organization, integrations, MCP server, skill, and next step |
+| `modem auth login` / `status` / `logout`                 | Sign in, see who is signed in, sign out                               |
+| `modem org switch`                                       | Sign in again and pick another organization                           |
+| `modem profile list` / `show` / `add` / `use` / `remove` | Separate sign-ins for separate Modem deployments                      |
+| `modem integrations list` / `connect <slug>`             | See integrations and connect one                                      |
+| `modem ask "<question>"`                                 | Ask the Modem agent                                                   |
+| `modem mcp tools` / `describe` / `call`                  | Use the Modem MCP server's tools                                      |
+| `modem mcp install` / `uninstall` / `status`             | Register the MCP server with Claude Code, Cursor or Codex             |
+| `modem skill install` / `uninstall` / `status` / `path`  | The bundled agent skill                                               |
+| `modem <resource> <action>`                              | Public API commands: `topics`, `companies`, `people` and more         |
+| `modem commands list`, `modem describe`                  | Discover the public API commands                                      |
+| `modem api <METHOD> <path>`                              | Send any API request                                                  |
 
-## Output and exit codes
-
-On a terminal, results are text and errors are three lines on stderr (`error:`, `code:`, `next:`).
-Everywhere else, every command writes one JSON envelope to stdout:
-
-```json
-{ "protocol_version": "1", "ok": true, "data": {}, "meta": {} }
-{ "protocol_version": "1", "ok": false, "data": null, "error": { "code": "CLI_AUTH_REQUIRED", "message": "...", "retryable": false, "details": {} }, "meta": {}, "next_steps": [{ "action": "authenticate", "argv": ["modem", "auth", "login"] }] }
-```
-
-`--json`, or `--format text|json|pretty`, overrides the default in either direction. Progress and
-anything a person must act on (a sign-in URL) goes to stderr in every format.
-
-| Exit | Meaning                                                                      |
-| ---- | ---------------------------------------------------------------------------- |
-| 0    | Success                                                                      |
-| 1    | Runtime, network or server failure                                           |
-| 2    | Sign-in needed                                                               |
-| 3    | Usage error, invalid input, or refused (for example a write without `--yes`) |
-| 4    | Not found                                                                    |
-| 5    | Rate limited                                                                 |
-| 6    | Still waiting on a person or a long run; `next_steps[0].argv` resumes        |
+Add `--help` to any command for its options.
 
 ## Sign in
 
@@ -81,61 +51,49 @@ anything a person must act on (a sign-in URL) goes to stderr in every format.
 modem auth login
 ```
 
-The CLI asks for the email you sign in to Modem with, registers itself with WorkOS
-[Agent Registration](https://api.modem.dev/auth.md), and prints a link (opening the browser when you are
-at a terminal). On that page you sign in, pick the organization the CLI works in, and approve; the page
-then shows a short code, which you type back into the CLI. The sign-in is stored in
-`~/.modem/credentials.json` (a named profile's in `~/.modem/profiles/<name>/`; mode `0600`), renews
-itself, and is only ever sent to the Modem deployment and the WorkOS AuthKit domain it was made against.
-Access tokens last about five minutes and are never written to disk.
+The CLI asks for the email you use for Modem and prints a link, which it also opens when you are at a terminal.
+On that page you sign in, pick an organization and approve. The page shows a code; type it into the CLI. Every
+command then acts in that organization. `modem org switch` signs you in again to pick another.
 
-A coding agent that cannot hold a command open uses the two-step form:
+An agent or script that cannot type into a prompt uses two steps:
 
 ```bash
-modem auth login --email ada@example.com --no-wait --json    # returns verification_url and resume_argv
-modem auth login --resume --code BCDF-GHJK --json            # the code the person reads off the page
+modem auth login --email ada@example.com --no-wait --json    # returns verification_url
+modem auth login --resume --code BCDF-GHJK --json            # the code the page shows
 ```
 
-`--resume` without `--code` prints a fresh link when the last one (valid for five minutes) has lapsed.
-Exit `6` means the person has not finished yet; run `next_steps[0].argv`.
+The sign-in is stored in `~/.modem/credentials.json`, readable only by you, and renews itself. It is sent only to
+the Modem API and MCP server it was made for and to the sign-in service that issued it. `modem auth logout` ends
+it on the server and deletes it. If the server cannot be reached, `modem auth logout --local` deletes it from this
+machine only, and it stays valid on the server until it expires.
 
-Every command acts in the organization you picked on the sign-in page. To work in another, run
-`modem org switch`: it signs you in again and you pick there; the sign-in it replaces is revoked. The CLI never moves you to another
-organization by itself: if you leave the one you chose, commands fail and tell you to sign in again.
+In CI, set `MODEM_API_KEY` to an organization API key. It is used instead of a stored sign-in and never stored.
 
-For CI, set `MODEM_API_KEY` to an organization API key. It is read from the environment only; the CLI
-never stores an API key. `modem auth logout` ends the stored sign-in's session and removes it from the
-machine.
-
-An API key file written by CLI 0.2.x (`{ "api_key": ... }` in `~/.modem/credentials.json`) is no
-longer read, and the key in it is never sent. Run `modem auth login`, or move the key to
-`MODEM_API_KEY`; `modem auth logout` deletes the file.
-
-Coming from 0.2.x: see [CHANGELOG.md](CHANGELOG.md) for what changed and how to migrate.
-
-## Connect integrations
+## Connect an integration
 
 ```bash
 modem integrations list
 modem integrations connect slack
 ```
 
-Connecting happens in the browser and needs an organization admin. The command prints the link, then
-reads the integration list until that integration is `connected`. If that does not happen before
-`--timeout` it exits `6` with the command that checks again; `--no-wait` returns the link immediately.
+An organization admin connects it in the browser. The command prints the link and waits until Modem reports the
+integration connected; `--no-wait` returns the link at once.
 
-## Ask the Modem agent
+## Ask the Modem agent and use MCP tools
+
+<!-- mcp-sign-in-caveat:start -->
+
+**Known limitation:** the Modem MCP server may refuse the CLI's sign-in and API keys. `modem ask`, `modem mcp tools`, `modem mcp describe` and `modem mcp call` then fail with `CLI_MCP_CREDENTIAL_REFUSED` (exit 3), and `modem status` shows the MCP server as `refused` and setup as not ready. Signing in again does not help. Resource commands and `modem api` work meanwhile.
+
+<!-- mcp-sign-in-caveat:end -->
 
 ```bash
 modem ask "Which customers asked about SSO this month?"
-modem ask "And which of those are on the enterprise plan?" --conversation <id>
+modem ask "Which of those are on the enterprise plan?" --conversation <id>
 ```
 
-The answer is the result; progress goes to stderr. A run spends agent credits and keeps going on the
-server whatever the CLI does: Ctrl-C or `--timeout` stops the waiting and exits `6` with the command
-that resumes, and `--cancel` stops the run.
-
-## MCP tools
+A run spends agent credits. Ctrl-C or `--timeout` stops the waiting, not the run, and prints the commands that
+resume and cancel it.
 
 ```bash
 modem mcp tools
@@ -145,218 +103,140 @@ modem mcp call update_topic --input @change.json --dry-run
 modem mcp call update_topic --input @change.json --yes
 ```
 
-Tools come from the server's own list. A tool the server marks read-only runs immediately; any other
-tool needs `--yes` (or a "y" at a terminal prompt), and `--dry-run` checks the input against the tool's
-schema without calling it.
+A tool that the server marks read-only runs at once. Any other asks first at a terminal, and elsewhere needs
+`--yes`. `--dry-run` checks the input without calling the tool.
 
-To let your coding agent use the server directly:
+### Give your coding agent access
 
 ```bash
-modem mcp install --host claude --scope project   # writes .mcp.json in this directory
+modem mcp install --host claude --scope project
 modem mcp install --host cursor --scope user
 modem mcp install --host codex --scope user       # Codex has user scope only
-modem mcp status --host cursor                    # both scopes; add --scope for one
+modem skill install --host claude --scope user    # or agents, codex, cursor, gemini
 ```
 
-`--scope` is required for `install` and `uninstall`, as for `skill install`, so nothing is written into
-whatever directory you happen to be in. Only the server URL is written; the agent signs in itself the
-first time it uses the server. `modem mcp uninstall --host <host> --scope <scope>` removes exactly what
-`install` wrote, and deletes the file when nothing else is left in it.
+`mcp install` writes only the server's URL to the host's configuration; the host signs in by itself. For Claude
+Code at user scope, the CLI runs `claude mcp add` for you, or prints the command with `--print`. An entry named
+`modem` that the CLI did not write is left alone.
 
-Claude Code keeps user-scoped servers in a file it rewrites while running (`~/.claude.json`, or
-`$CLAUDE_CONFIG_DIR/.claude.json`), so `modem mcp install --host claude --scope user` reads that file
-but never writes it: it runs `claude mcp add --transport http --scope user modem <url>`, shows you the
-command it ran, and reads the file again to confirm. With `--print`, or when `claude` is not on your
-PATH, it prints the command for you to run instead. A `modem` entry you added yourself (a different
-kind of server, or one with headers) is reported as a conflict and left alone.
+`skill install` copies a guide to these commands that agents load. After you upgrade the CLI, `modem status` says
+when the copy is outdated; run the same command to update it. A copy you have edited is not replaced.
 
-## Endpoints and profiles
-
-`MODEM_APP_URL`, `MODEM_API_URL` and `MODEM_MCP_URL` point the CLI at another deployment (defaults:
-`https://app.modem.dev`, `https://api.modem.dev/v1`, `https://mcp.modem.dev/mcp`). An override must be
-`https`, or `http` on localhost. A sign-in belongs to the deployment it was made against.
-
-To stay signed in to more than one deployment, give each a profile:
-
-```bash
-modem profile add local --app-url http://localhost:3000 --api-url http://localhost:8787/v1 --mcp-url http://localhost:8788/mcp
-modem --profile local auth login
-modem --profile local status
-modem profile use local        # make it the default for later commands
-modem profile use default      # back to production
-modem profile list
-```
-
-A profile has its own endpoints, sign-in (and so its own organization) and pending sign-in. The active profile
-is `--profile <name>`, then `MODEM_PROFILE`, then the one chosen with `modem profile use`, then
-`default` (production, stored where the CLI has always stored it). The endpoint variables above still
-win over a profile's endpoints. To change a profile's endpoints, remove it and add it again;
-`modem profile remove` refuses a profile that is still signed in.
-
-Every command the CLI prints for you to run next can be run exactly as printed. When the profile came
-from `--profile` or `MODEM_PROFILE`, those commands name it (`modem --profile local auth login --resume`),
-in JSON (`resume_argv`, `next_steps[].argv`) and in text alike. When it came from
-`modem profile use` or is `default`, they stay bare, because a bare command already resolves to it.
-`modem auth login --resume` in a profile with no pending sign-in tells you which profile has one.
-
-## Telemetry
-
-The setup commands report setup progress to Modem so we can see where onboarding stalls: `init`,
-`auth login`, `integrations connect`, `mcp install`, `skill install`, and
-`status` when it first finds a setup finished. Nothing else does: no API, MCP or `ask` command sends
-telemetry.
-
-Each event is a `POST` to `<dashboard>/api/cli/events` with:
-
-- a random id for this setup (kept in `~/.modem/telemetry.json`), the event name, the CLI version, your
-  OS, and the coding agent the CLI is running under, if any;
-- at most these details: an integration slug, an agent name (`claude`, `cursor`, ...), a CLI error code,
-  and a few booleans and counts (for example whether a sign-in was resumed, how many integrations are
-  connected);
-- your sign-in, when you have one, so the event is tied to your account.
-
-It never contains command input or output, names, email addresses, organization names, URLs, file paths,
-or an API key.
-
-The sign-in link `modem auth login` prints also says where it came from, so an account created from it
-is counted as a CLI signup: when it is Modem's own claim page, after AuthKit's `token` it carries
-`utm_source=modem_cli`, `utm_medium=cli`, `utm_campaign=agent_sign_in`, `utm_content` (the coding agent,
-or `terminal`), `agent_host` when there is a coding agent, the setup's random id (`run_id`) and the CLI
-version (`cli_version`). With telemetry off it carries only the token.
-
-Turn it off with `MODEM_TELEMETRY=0` or `DO_NOT_TRACK=1`. It is always off when `MODEM_API_KEY` is set.
-The CLI prints a one-time notice the first time it would send an event. A telemetry failure never changes
-a command's output or exit code.
+`modem mcp uninstall` and `modem skill uninstall` take the same options and undo each.
 
 ## Use the API
 
-Discover the generated resource commands in stages, advancing only as far as the task needs:
+The resource commands cover the public API:
 
 ```bash
-modem commands list          # compact index: resources, summaries, action names
-modem commands list topics   # one resource: each action's summary, side effect, capabilities, shortcuts
-modem describe topics list   # full contract for one operation: command, summary, path parameters, schemas
-```
-
-Command paths use noun-first order: `modem <resource> <action>`. Append `--help` to an ordinary command path for human-readable usage, such as `modem topics --help` or `modem topics list --help`. Agents should use `commands` and `describe` for structured discovery rather than positional forms such as `modem help topics` or `modem topics help`.
-
-Run resource commands with JSON input:
-
-```bash
+modem commands list                  # every resource and its actions
+modem describe topics list           # one command's input and output schemas
 modem topics list --input '{"search":"billing","priorities":["high"]}'
+modem topics update <topicId> --input '{"priority":"high"}' --dry-run
+modem topics archive <topicId> --reason 'Duplicate topic'
+modem topics url <topicId>           # its link in the dashboard
 modem companies create --input '{"companies":[{"domain":"acme.example","name":"Acme"}]}'
-modem topics update <topic-id> --input '{"priority":"high"}'
-modem topics archive <topic-id> --reason 'Duplicate topic'
-modem topics unarchive <topic-id>
 ```
 
-`topics archive` and `topics unarchive` call the dedicated archive operation, `POST /topics/{topicId}/archive`, and
-return its archive receipt (`topicId`, `archived`, `archivedAt`, `archivedByUserId`, `archivedReason`) rather than
-the full topic. `--reason` is shorthand for the operation's `archivedReason` input; a bare `topics archive <topic-id>`
-sends `{"archived":true}`. Against a `MODEM_CATALOG_FILE` spec without that operation, both run through
-`topics update` and return the full topic.
+`--input` is a JSON object, `@file`, or `-` for stdin, in the shape `modem describe` shows. `--dry-run` checks a
+write without sending it. Lists return one page: use `--page` and `--limit`, `--all` for everything, or
+`--format jsonl` to stream one record per line.
 
-`--input` is a schema-known JSON object that carries the exact OpenAPI request shape, including plural wrappers such as `companies`, `people`, and `identifications`. The CLI never wraps or unwraps a singular form, so batch endpoints take the array wrapper verbatim; run `modem describe <resource> <action>` when a shape is unfamiliar. This is distinct from the raw `modem api -d, --data` body below, which is byte-oriented and sent without schema validation or wrapping.
-
-Use the system `jq` executable to transform a successful envelope directly:
-
-```bash
-modem topics list --jq '.data[] | {id, title}'
-modem describe topics list --jq '.data.input_schema'
-```
-
-`--jq` is an explicit escape from the standard success envelope. Command failures keep the normal failure envelope unchanged. jq syntax or runtime failures return `CLI_JQ_FAILED`, carrying `jq_exit_code` in `error.details` — or `termination` in its place when the run was killed for exceeding its time or output limit — plus a bounded, control-escaped `jq_stderr` excerpt whenever jq wrote any stderr; a missing executable returns `CLI_JQ_NOT_FOUND`. jq cannot be combined with JSONL. Generated mutation dry runs return only non-sensitive validation facts (no resolved input, resource IDs, headers, request body, or idempotency key, and no minted key); they follow normal output rules, so `--output-file` and jq both apply to the dry-run receipt.
-
-Request input from stdin or `@file` is capped at 16 MiB. File input must name a regular file; links, directories, pipes, devices, and sockets are refused.
-
-Send a lower-level authenticated request when a generated command is not suitable:
+For anything else, `modem api` sends a request as you write it:
 
 ```bash
 modem api GET /topics --query limit=10
 modem api POST /companies --data '{"companies":[{"domain":"acme.example","name":"Acme"}]}'
 ```
 
-`modem api` is the raw escape hatch. Its `-d, --data` body is sent without schema validation or wrapping and is distinct from the schema-known `--input` above. A body declared as `application/json` or `application/*+json` must still contain valid JSON. Operation IDs remain discovery and schema identities only — there is no operation-ID execution form — and shell completions are not generated.
+The commands come from the API specification bundled with the CLI, so a new API resource gets a command when you
+upgrade. `modem api` reaches it before that.
 
-Off a terminal (or with `--json`), normal commands return `{ "protocol_version": "1", "ok": true, "data": ..., "meta": ... }` as compact JSON; `--format pretty` indents it. Every command accepts `--json` and `--format`; `commands list` and `describe` emit the same envelope. Successful output never contains `next_steps`; transport, pagination, operation, and provenance facts live in `meta`. Raw API responses, JSONL records, help, version output, and byte-faithful files remain native output. Raw API dry runs are shape-only: stdout contains the method, path/query/header counts, body byte count, a finite `json|form|text|other` body kind, and body SHA-256. They never echo caller-supplied request paths, query entries, headers, content types, idempotency keys, or bodies.
+## Output and exit codes
 
-Every write is sent with an `Idempotency-Key`: a generated one, or yours from `--idempotency-key <key>`; `--no-idempotency` sends none. When a write is sent and never answered, or its output fails after the server applied it, `error.details` carries `request_outcome` (`unknown` or `applied`) and the `idempotency_key` that was sent, and `error.message` says to run the same command again with `--idempotency-key <key>`, which does not apply the change twice. The CLI does not print the command itself, because its arguments may hold secrets. A write that fails before it is sent, such as when signing in fails, reports neither.
-
-Successful commands keep status, request ID, pagination, retry, and warning facts in envelope `meta` instead of printing informational stderr. In machine formats, failures use the same versioned protocol: `{ "protocol_version": "1", "ok": false, "data": null, "error": { "code": ..., "message": ..., "retryable": false, "details": {} }, "meta": {} }`. They write only to stdout and exit nonzero; deterministic recovery appears only when available as the one-element `next_steps` array, whose command is `next_steps[0].argv`. JSONL keeps record-only stdout by writing a later failure envelope to stderr. A raw `modem api` HTTP failure writes exact response bytes to redirected or piped stdout and exits nonzero. Interactive terminals escape control bytes, and a response that reflects the session credential or the value of a credential-bearing request header (such as `X-Api-Key`) fails closed with the safe standard envelope. Those are the only request values redacted: IDs, query values, and body content that a response repeats come back unchanged. Failures before any HTTP response also use the standard envelope.
-
-For incremental list processing, `--format jsonl` streams every page as one compact resource record per line. It cannot be combined with `--all`, `--page`, or a `page` field in `--input`; use `--limit` only to tune the request page size. If a later page fails, prior records remain on stdout, structured failure JSON is written to stderr, and the process exits nonzero. Always check the exit code before treating a JSONL stream as complete. With `--output-file`, the complete JSONL file is written only after every page succeeds, and stdout gets a JSON receipt.
-
-stdout always receives the complete result, whatever its size. Responses are capped at 16 MiB in memory and all-pages JSON or JSONL at 64 MiB across pages, with 30-second header/body-idle deadlines and a five-minute total body deadline. Bounded `Retry-After` metadata is retained in `meta`; the CLI never emits `sleep` as a recovery command.
-
-The CLI writes command output to a file only when you pass `--output-file <new-path>`. The file is created with mode `0600`; an existing path or a symlink is refused before any request is sent. stdout then gets a receipt with the resolved absolute path, format, byte count and SHA-256: under `data.artifact` for normal commands, and as a bare JSON object for `modem api`. With `--jq`, the file holds jq's exact output. Raw `GET`/`HEAD` exports up to 1 GiB stream through a temporary file and appear at the destination only after completion. Run `modem --help` for the complete command list.
-
-## Install the bundled agent skill
-
-The package includes a Modem CLI skill for agents that discover filesystem-installed skills:
+On a terminal, results are text and failures go to stderr. In a pipe or a script, every command writes one JSON
+envelope to stdout with `ok`, `data`, `meta` and `error`. `--json` and `--format text|json|pretty` choose.
 
 ```bash
-modem skill install --scope user
-modem skill status --json
-modem skill uninstall --scope user
+modem topics list --jq '.data[] | {id, title}'    # needs jq
+modem topics list --all --output-file topics.json # a new file; never replaces one
 ```
 
-Use `--host claude`, `--host codex`, `--host cursor`, or `--host gemini` when targeting a host other than the default `.agents` directory.
+| Exit         | Meaning                                                                |
+| ------------ | ---------------------------------------------------------------------- |
+| `0`          | Success                                                                |
+| `1`          | Runtime, network or server failure                                     |
+| `2`          | Sign-in needed                                                         |
+| `3`          | Usage error, invalid input, or refused                                 |
+| `4`          | Not found                                                              |
+| `5`          | Rate limited                                                           |
+| `6`          | Still waiting on a person or a long run; the output says how to resume |
+| `130`, `143` | Interrupted                                                            |
 
-`install` copies the skill and writes a `.modem-skill.json` marker with the CLI version and a hash of the
-files. After upgrading the CLI, `modem status` reports the copy as outdated; run `install` again to update
-it. The CLI replaces or removes only its own copy: a skill directory it did not write, a copy edited
-since, or a link to somewhere else is left alone. `--link` installs a link to the package's skill
-directory instead, which breaks when the package moves (an `npx` cache, a global upgrade).
+A failure often names the command to run next. One labelled `template:`, or with a part like `<code>`, needs that
+part filled in first.
 
-## Publishing
+When a write fails without a clear answer, the failure shows an idempotency key. Run the same command again with
+`--idempotency-key <key>`, and the change is not applied twice.
+
+Error codes, retries, batch results and limits are in the
+[command contract](skills/modem-cli/references/command-contract.md).
+
+## Profiles
+
+A profile is another Modem deployment with its own endpoints and sign-in:
 
 ```bash
-pnpm typecheck && pnpm lint:check && pnpm test && pnpm test:e2e
-pnpm test:hosts        # optional: runs the real claude, codex and cursor-agent found on PATH, in a throwaway HOME
-pnpm run verify:pack   # packs, installs into an empty production consumer, and runs the installed CLI
-pnpm run release
+modem profile add local --app-url http://localhost:3000 --api-url http://localhost:8787/v1 --mcp-url http://localhost:8788/mcp
+modem --profile local auth login
+modem profile use local        # make it the default for later commands
+modem profile use default      # back to production
 ```
 
-The package uses concrete registry versions, so either pnpm or npm can publish it without package-manager-specific protocol rewriting. The full flow — version bump, CI gates, publish, and what `verify:pack` proves — is documented in [RELEASE.md](RELEASE.md).
+The active profile is `--profile`, then `MODEM_PROFILE`, then the one chosen with `modem profile use`, then
+`default`. If a chosen profile is missing or damaged, commands fail instead of using another. To change a
+profile's endpoints, remove it and add it again; sign it out first.
 
-## The OpenAPI command catalog
+## Environment variables
 
-Generated commands, their input schemas, and discovery output all come from one OpenAPI document,
-[`openapi/openapi.json`](openapi/openapi.json), which the build inlines into the executable. The commands a CLI
-version has are therefore fixed when it is released: nothing is fetched or cached to build them, `--help`,
-`modem commands list` and `modem describe` work offline, and an API deploy cannot change an installed CLI. New API
-resources and parameters arrive with a CLI upgrade; until then, `modem api` reaches any endpoint. `MODEM_API_URL`
-changes where requests go, not which commands exist.
+Every variable the CLI reads:
 
-An operation the CLI cannot expose is left out, and every other command works as usual. That happens when its
-derived name belongs to a built-in command (`auth`, `status`, `topics url`, ...), collides with another operation, or
-cannot be registered as a command name, or when it binds more than one path parameter. `modem commands list` reports
-what was left out under `meta.excluded_operations`, with a `reason` for each; the key is absent when the catalog
-exposes everything. The test suite fails when the committed spec leaves anything out, so a release never does.
+| Variable                                                                | Effect                                                                                    |
+| ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `MODEM_API_KEY`                                                         | Organization API key, used instead of the stored sign-in. Also turns telemetry off        |
+| `MODEM_PROFILE`                                                         | The profile to use without `--profile`                                                    |
+| `MODEM_APP_URL`, `MODEM_API_URL`, `MODEM_MCP_URL`                       | Dashboard, API and MCP endpoints, over the profile's: `https`, or `http` on localhost     |
+| `MODEM_AUTHKIT_DOMAIN`                                                  | The sign-in service to use instead of the one the API names                               |
+| `MODEM_ORG_SLUG`                                                        | The organization in topic links, without `--org`. The default is the one you signed in to |
+| `MODEM_CATALOG_FILE`                                                    | An OpenAPI file to build the resource commands from, instead of the bundled one           |
+| `MODEM_TELEMETRY`, `DO_NOT_TRACK`                                       | `MODEM_TELEMETRY=0` or `DO_NOT_TRACK=1` turns [telemetry](#telemetry) off                 |
+| `CLAUDECODE`, `CURSOR_AGENT`, `CODEX_SANDBOX`, `GEMINI_CLI`, `AI_AGENT` | Set by coding agents. `modem init` prints the guide, and prompts for confirmation are off |
+| `CLAUDE_CONFIG_DIR`                                                     | Where Claude Code keeps its user configuration. The default is your home directory        |
+| `CODEX_HOME`                                                            | Where Codex keeps `config.toml`. The default is `~/.codex`                                |
+| `HOME`                                                                  | Where `~/.modem` and user-scope files are. The default is your account's home directory   |
 
-`MODEM_CATALOG_FILE=<path>` builds the commands from another spec file instead, for developing against a spec that is
-not released yet. `modem commands list` and `modem describe <resource> <action>` report which one a run used as
-`catalog_source` in envelope metadata, either `bundled_openapi` or `local_file`:
+`jq` receives only `PATH`, `LANG`, `LC_ALL` and `LC_CTYPE`.
 
-```bash
-modem commands list --jq '.meta'                      # { "schema_version": ..., "catalog_source": "bundled_openapi" }
-MODEM_CATALOG_FILE=./new-openapi.json modem commands list
-```
+## Telemetry
 
-A file that cannot be read fails with `CLI_CATALOG_FILE_INVALID` (exit `3`), and one that is not a usable OpenAPI
-document, yields no command, or carries a schema that does not compile fails with `CLI_CATALOG_INVALID` (exit `1`).
-Either fails every command until the variable is fixed or unset; the CLI never falls back to the bundled spec.
+The setup commands tell Modem how far setup got: `init`, `auth login`, `org switch`, `integrations connect`,
+`mcp install`, `skill install`, and `status` when it first finds a setup finished. No other command sends anything.
 
-### Refreshing the committed spec
+An event has a random id for this setup, the event's name, the CLI version, your operating system, and the coding
+agent the CLI runs under. It can add an integration's slug, an agent's name, a CLI error code, and a few yes/no
+values and counts. It never has a credential, command input or output, a name, an email address, a URL or a path.
 
-```bash
-pnpm openapi:refresh            # downloads https://api.modem.dev/v1/openapi.json
-pnpm openapi:refresh <file>     # reads a spec already on disk instead
-pnpm test
-```
+The sign-in link carries the same id, version and agent name, and `utm_*` parameters that say it came from the
+CLI. With telemetry off it carries none of these.
 
-The script builds the command tree from the new spec before writing it, so a spec the CLI cannot use leaves the
-committed one untouched, and writes it with sorted keys and the repository's formatting, so the diff shows only what
-the API changed. It names any operation that would have no command and exits `1`. Before committing, read the diff and
-check every description for private implementation or rollout details. Users get the change with the next release; see
-[RELEASE.md](RELEASE.md).
+The CLI says so once, before the first event. `MODEM_TELEMETRY=0` or `DO_NOT_TRACK=1` turns it off, and it is
+always off with `MODEM_API_KEY`. A telemetry failure never changes a command's result.
+
+## Contributing
+
+[AGENTS.md](AGENTS.md) has the checks and rules, [docs/DESIGN.md](docs/DESIGN.md) the reasons behind the design,
+and [RELEASE.md](RELEASE.md) the release procedure.
+
+## License
+
+[MIT](LICENSE)

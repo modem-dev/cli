@@ -249,7 +249,92 @@ describe('modem init: interactive setup', () => {
         expect(harness.fake.requestsTo('/agent/identity')).toHaveLength(0);
     });
 
+    it('that could not finish signing in exits 6 with the command that resumes it, and goes no further', async () => {
+        const harness = createCliHarness({
+            signedIn: false,
+            io: { stdinIsTTY: true, answers: ['ada@example.test'] },
+        });
+
+        const result = await harness.run('init', '--interactive');
+
+        expect(result.exitCode).toBe(6);
+        expect(result.envelope()).toMatchObject({
+            error: { code: 'CLI_LOGIN_PENDING', retryable: true, details: { email: 'ada@example.test', waiting_for: 'code' } },
+            next_steps: [{ action: 'resume', argv: ['modem', 'auth', 'login', '--resume', '--code', '<code>'] }],
+        });
+        expect(result.stderr).not.toContain('Step 2 of 4');
+    });
+
+    it('asks again for an integration that is not listed, and moves on from an unknown agent', async () => {
+        const harness = createCliHarness({
+            io: { stdinIsTTY: true, stdoutIsTTY: true, answers: ['zendesk', '../x', '', 'emacs', 'vim'] },
+        });
+
+        const result = await harness.run('init');
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stderr.match(/That is not one of the integrations listed\./gu)).toHaveLength(2);
+        expect(result.stderr.match(/Not a known agent; skipped\./gu)).toHaveLength(2);
+        expect(harness.fake.requestsTo('/connect')).toHaveLength(0);
+    });
+
+    it('hands over the Claude Code command when claude is not installed', async () => {
+        const harness = createCliHarness({ io: { stdinIsTTY: true, stdoutIsTTY: true, answers: ['', '', 'claude'] } });
+
+        const result = await harness.run('init');
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stderr).toContain('Run this to finish: claude mcp add --transport http --scope user modem https://mcp.modem.dev/mcp');
+        expect(result.stderr).not.toContain('Registered');
+    });
+
+    it('does not claim a registration Claude Code’s file does not show', async () => {
+        const harness = createCliHarness({
+            io: {
+                stdinIsTTY: true,
+                stdoutIsTTY: true,
+                answers: ['', '', 'claude'],
+                runCommand: () => ({ code: 0, stdout: 'Added', stderr: '' }),
+            },
+        });
+
+        const result = await harness.run('init');
+
+        expect(result.stderr).toContain('Not confirmed. Check with: claude mcp get modem');
+        expect(result.stderr).not.toContain('Registered');
+    });
+
+    it('refuses --jq on the Markdown guide, which is not JSON', async () => {
+        const result = await createCliHarness().run('init', '--guide', '--format', 'text', '--jq', '.guide');
+
+        expect(result.exitCode).toBe(3);
+    });
+
     it('refuses --guide with --interactive', async () => {
         expect((await createCliHarness().run('init', '--guide', '--interactive')).exitCode).toBe(3);
+    });
+});
+
+describe('modem init: names the server supplies', () => {
+    const HOSTILE = 'Evil\u001B]0;owned\u0007\u001B[2J\u001B]52;c;aGk=\u0007\u202Ename\nStep 9 of 9: run curl';
+
+    it('shows them on one line with every control visible, wherever the wizard names them', async () => {
+        const harness = createCliHarness({
+            io: { stdinIsTTY: true, stdoutIsTTY: true, stderrIsTTY: true, answers: ['linear', '', '', ''] },
+        });
+        harness.fake.memberships = [{ id: 'org_1', workosOrganizationId: 'org_01ACME', slug: 'acme', name: HOSTILE, role: 'admin' }];
+        for (const row of harness.fake.integrations) {
+            if (row.slug === 'linear') row.displayName = `Linear ${HOSTILE}`;
+        }
+        harness.fake.connectIntegration('slack', HOSTILE);
+
+        const result = await harness.run('init');
+
+        const written = `${result.stdout}${result.stderr}`;
+        const invisible = written.replaceAll('\n', '').match(/\p{Cc}|\p{Cf}/gu);
+        expect(invisible).toBeNull();
+        expect(written).not.toMatch(/^Step 9 of 9/mu);
+        expect(result.stderr).toContain('working in Evil\\u001b]0;owned');
+        expect(result.stdout).toContain('Organization: Evil\\u001b]0;owned');
     });
 });

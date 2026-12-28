@@ -13,6 +13,7 @@
     "bugs": {
         "url": "https://github.com/modem-dev/cli/issues"
     },
+    "license": "MIT",
     "repository": {
         "type": "git",
         "url": "git+https://github.com/modem-dev/cli.git"
@@ -31,40 +32,44 @@
     },
     "scripts": {
         "build:package": "node scripts/build-package.mjs",
+        "deadcode": "knip && knip --production",
         "format": "oxfmt .",
         "format:check": "oxfmt --check .",
         "lint": "oxlint .",
         "lint:check": "oxfmt --check . && oxlint .",
         "openapi:refresh": "node scripts/refresh-openapi.mjs",
         "prepack": "node scripts/build-package.mjs",
-        "release": "pnpm run verify:pack && pnpm publish --access public",
+        "release": "node scripts/release.mjs",
         "test": "vitest --run",
+        "test:coverage": "vitest --run --coverage",
         "test:e2e": "vitest --run --config vitest.e2e.config.ts",
         "test:hosts": "vitest --run --config vitest.hosts.config.ts",
         "typecheck": "tsc --noEmit",
         "verify:pack": "node scripts/verify-pack.mjs"
     },
     "dependencies": {
-        "ajv": "8.18.0",
+        "ajv": "8.20.0",
         "ajv-formats": "3.0.1",
-        "commander": "14.0.0",
-        "zod": "4.4.3"
+        "commander": "15.1.0",
+        "smol-toml": "1.9.1",
+        "zod": "4.6.7"
     },
     "devDependencies": {
-        "@modelcontextprotocol/server": "2.4.0",
-        "@oxlint/plugins": "1.78.0",
-        "@total-typescript/ts-reset": "^0.6.1",
+        "@modelcontextprotocol/server": "2.6.0",
+        "@oxlint/plugins": "1.98.0",
+        "@total-typescript/ts-reset": "0.6.1",
         "@types/node": "24.12.0",
-        "esbuild": "0.28.1",
-        "oxfmt": "0.63.0",
-        "oxlint": "1.78.0",
-        "oxlint-tsgolint": "7.0.2001",
-        "typescript": "7.0.2",
-        "vitest": "4.1.10"
+        "@vitest/coverage-v8": "5.1.2",
+        "esbuild": "0.28.2",
+        "knip": "6.57.0",
+        "oxfmt": "0.83.0",
+        "oxlint": "1.98.0",
+        "oxlint-tsgolint": "7.1.2000",
+        "typescript": "7.1.2",
+        "vitest": "5.1.2"
     },
     "engines": {
-        "node": ">=24",
-        "pnpm": "11.9.0"
+        "node": ">=24"
     },
     "packageManager": "pnpm@11.9.0",
     "modem": {

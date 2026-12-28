@@ -8,6 +8,8 @@
  * use `sendApiRequest` / `classifyApiResponse` keep a single import site.
  */
 
+import type { DecodedJsonValue } from '../safety/secret-redaction.ts';
+
 /** Fetch-compatible function injected into the pure HTTP transport. */
 export type CliFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -31,5 +33,6 @@ export interface CliHttpResponse {
     /** Original buffered response bytes, present for transport-created non-streaming responses. */
     readonly rawBytes?: Uint8Array;
     readonly rawText: string;
-    readonly parsedBody: unknown;
+    /** The decoded body when it was declared as JSON and is; otherwise undefined. */
+    readonly parsedBody: DecodedJsonValue | undefined;
 }

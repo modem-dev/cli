@@ -4,7 +4,7 @@ import type { CliProtocolObject, CliProtocolValue } from '../output/cli-output.t
 import type { StoredPersonCredential } from './credential-store.ts';
 
 /** The dashboard origin test sign-ins are issued by. */
-export const TEST_APP_ORIGIN = 'https://app.modem.dev';
+const TEST_APP_ORIGIN = 'https://app.modem.dev';
 /** The AuthKit issuer test sign-ins were registered with, and its endpoints as discovery names them. */
 export const TEST_AUTHKIT_ISSUER = 'https://authkit.modem.test';
 export const TEST_AUTHKIT_ENDPOINTS = {
@@ -17,7 +17,7 @@ export const TEST_AUTHKIT_ENDPOINTS = {
 /** The email test sign-ins were registered for. */
 export const TEST_LOGIN_EMAIL = 'ada@example.test';
 /** The WorkOS organization a signed-in test person picked on the claim page. */
-export const TEST_WORKOS_ORGANIZATION_ID = 'org_01TESTORGANIZATION';
+const TEST_WORKOS_ORGANIZATION_ID = 'org_01TESTORGANIZATION';
 /** The fixed instant every test clock starts at. */
 export const TEST_CLOCK_START_MS = Date.UTC(2026, 11, 14, 12, 0, 0);
 
@@ -46,7 +46,7 @@ export function createTestClock(startMs = TEST_CLOCK_START_MS): TestCliClock {
 }
 
 /** Serializes a stored person credential (an agent registration) for a test file map. */
-export function createPersonCredentialFile(credential: Partial<StoredPersonCredential> = {}): string {
+function createPersonCredentialFile(credential: Partial<StoredPersonCredential> = {}): string {
     return JSON.stringify({
         person: {
             app_origin: TEST_APP_ORIGIN,

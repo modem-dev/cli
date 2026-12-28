@@ -23,4 +23,4 @@ await build({
 });
 await chmod(outputPath, 0o755);
 
-console.log(`Built ${path.relative(process.cwd(), outputPath)}`);
+process.stdout.write(`Built ${path.relative(process.cwd(), outputPath)}\n`);

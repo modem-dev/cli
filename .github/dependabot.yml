@@ -1,0 +1,12 @@
+# Security updates only for npm: version bumps are done by hand, under the release-age rule in pnpm-workspace.yaml.
+version: 2
+updates:
+    - package-ecosystem: npm
+      directory: /
+      schedule:
+          interval: daily
+      open-pull-requests-limit: 0
+    - package-ecosystem: github-actions
+      directory: /
+      schedule:
+          interval: weekly

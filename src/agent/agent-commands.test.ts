@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { createSignedInTestState, createTestClock, withTestTokenEndpoint } from '../auth/test-person-session.ts';
 import { CliExit } from '../core/cli-errors.ts';
-import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, TEST_CLI_HOME, type TestCliIo } from '../core/test-cli-io.ts';
-import { MAX_HTTP_RESPONSE_BODY_BYTES, type CliFetch } from '../http/http-transport.ts';
+import { createAuthenticatedTestCliIo, createTestCliIo, TEST_CLI_API_KEY, type TestCliIo } from '../core/test-cli-io.ts';
+import type { CliFetch } from '../http/http-contracts.ts';
+import { MAX_HTTP_RESPONSE_BODY_BYTES } from '../http/http-transport.ts';
 import { writeCliFailure } from '../output/cli-output.ts';
 import { writeCliFailureWithFallback } from '../output/command-output.ts';
 import { createModemCliCommand } from '../program.ts';
@@ -14,7 +15,7 @@ import {
 } from './agent-command-invocation.ts';
 import { addAllPagesResponseBytes } from './agent-commands.ts';
 import { collectAgentOperationSemanticIssues } from './command-input-validation.ts';
-import { createEditedCatalogSpec, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
+import { createEditedCatalogSpec, createTestSpecOperation } from './test-catalog.ts';
 
 interface CapturedRequest {
     readonly url: string;
@@ -53,32 +54,6 @@ function requireCliExit(cause: unknown): CliExit {
     if (cause instanceof CliExit) return cause;
     throw new Error('Expected command to throw CliExit', { cause });
 }
-
-/** Removes the dedicated archive operation, leaving the spec as it was before the API shipped that route. */
-const removeTopicArchiveOperation: TestSpecMutation = (document) => {
-    delete document.paths['/topics/{topicId}/archive'];
-};
-
-/** Restores the retired semantic-search inputs to the topic list, as an older spec still declares them. */
-const declareTopicSemanticSearch: TestSpecMutation = (document) => {
-    const topicsList = testSpecOperationSchema.parse(document.paths['/topics']?.get);
-    const sortBySchema = z.looseObject({ name: z.literal('sortBy'), schema: z.looseObject({ enum: z.array(z.string()) }) });
-    const parameters = (topicsList.parameters ?? []).map((parameter) => {
-        const sortBy = sortBySchema.safeParse(parameter);
-        if (!sortBy.success) return parameter;
-        return { ...sortBy.data, schema: { ...sortBy.data.schema, enum: [...sortBy.data.schema.enum, 'similarity'] } };
-    });
-    document.paths['/topics'] = {
-        get: {
-            ...topicsList,
-            parameters: [
-                ...parameters,
-                { in: 'query', name: 'embeddingSearch', schema: { type: 'string' } },
-                { in: 'query', name: 'minSimilarity', schema: { type: 'number' } },
-            ],
-        },
-    };
-};
 
 /** Lists every file the command left under the CLI's cache directory. */
 function getCachePaths(io: TestCliIo): string[] {
@@ -267,32 +242,10 @@ describe('Modem agent-first commands', () => {
         // action above, so it is not repeated as a shortcut.
         expect(listing.data.shortcuts).toEqual([
             { command: 'topics unarchive', argv: ['modem', 'topics', 'unarchive', '<topicId>'], canonical_operation_id: 'topics.archive' },
-            { command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>', '--org', '<orgSlug>'], client_side: true },
+            { command: 'topics url', argv: ['modem', 'topics', 'url', '<topicId>'], client_side: true },
         ]);
         // Nothing in the committed spec is left out, so the listing reports no excluded operations.
         expect(listing.meta).not.toHaveProperty('excluded_operations');
-    });
-
-    it('advertises both archive shortcuts over topics update for a catalog that predates the archive operation', async () => {
-        const io = createTestCliIo();
-        const command = createAgentTestCommand(io, async () => new Response(), createEditedCatalogSpec(removeTopicArchiveOperation));
-
-        await command.parseAsync(['node', 'modem', 'commands', 'list', 'topics']);
-
-        const listing = parseTestSuccess(
-            io.stdout.join(''),
-            z.object({
-                actions: z.array(z.object({ action: z.string().nullable(), capabilities: z.array(z.string()) })),
-                shortcuts: z.array(z.object({ command: z.string(), canonical_operation_id: z.string().optional() })),
-            }),
-        );
-        expect(listing.data.actions.map(({ action }) => action)).not.toContain('archive');
-        expect(listing.data.actions.find(({ action }) => action === 'update')?.capabilities).toContain('archive_shortcuts');
-        expect(listing.data.shortcuts).toEqual([
-            { command: 'topics archive', canonical_operation_id: 'topics.update' },
-            { command: 'topics unarchive', canonical_operation_id: 'topics.update' },
-            { command: 'topics url' },
-        ]);
     });
 
     it('reports spec operations it could not expose in discovery metadata, scoped to the listed resource', async () => {
@@ -455,13 +408,24 @@ describe('Modem agent-first commands', () => {
         } satisfies Partial<CliExit>);
     });
 
+    it('names the valid actions when the described one does not exist', async () => {
+        const command = createAgentTestCommand(createTestCliIo(), async () => new Response());
+
+        await expect(command.parseAsync(['node', 'modem', 'describe', 'topics', 'nope'])).rejects.toMatchObject({
+            code: 'CLI_COMMAND_ACTION_UNKNOWN',
+            exitCode: 3,
+            safeDetails: { candidates: expect.arrayContaining(['topics list', 'topics update']) },
+            nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', 'topics'] },
+        } satisfies Partial<CliExit>);
+    });
+
     it('routes an unknown describe resource back to the unfiltered command list', async () => {
         const io = createTestCliIo();
         const command = createAgentTestCommand(io, async () => new Response());
 
         await expect(command.parseAsync(['node', 'modem', 'describe', 'artifact'])).rejects.toMatchObject({
-            code: 'CLI_COMMAND_RESOURCE_UNKNOWN',
-            safeDetails: { resources: expect.arrayContaining(['topics', 'companies']) },
+            code: 'CLI_COMMAND_UNKNOWN',
+            safeDetails: { candidates: expect.arrayContaining(['topics', 'companies']) },
             nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list'] },
         } satisfies Partial<CliExit>);
     });
@@ -608,7 +572,7 @@ describe('Modem agent-first commands', () => {
         ]);
 
         expect(io.stdout.join('')).toBe(transformed);
-        expect(io.commands[0]).toMatchObject({ command: 'jq', args: ['--', '.data.validation'] });
+        expect(io.commands[0]).toMatchObject({ command: 'jq', args: [' .data.validation'] });
         const jqInput = io.commands[0]?.stdin ?? '';
         expect(JSON.parse(jqInput)).toMatchObject({ ok: true, data: { dry_run: true, validation: { valid: true } } });
         expect(jqInput).not.toContain('11111111-1111-4111-8111-111111111111');
@@ -636,7 +600,7 @@ describe('Modem agent-first commands', () => {
                 '--format',
                 'jsonl',
             ]),
-        ).rejects.toMatchObject({ code: 'CLI_JSONL_REQUIRES_LIST', exitCode: 3 });
+        ).rejects.toMatchObject({ code: 'CLI_JSONL_REQUIRES_RECORDS', exitCode: 3 });
         expect(fetchCalls).toBe(0);
     });
 
@@ -865,48 +829,6 @@ describe('Modem agent-first commands', () => {
     });
 
     it.each([
-        {
-            resource: 'companies',
-            input: {
-                companies: [
-                    { domain: 'duplicate.example', name: 'Duplicate Company' },
-                    { domain: 'duplicate.example', name: 'Duplicate Company' },
-                ],
-            },
-            duplicateIssue: {
-                path: '/companies/1',
-                message: 'Create entries must use a unique domain and name tuple; duplicates /companies/0',
-                code: 'duplicate_create_identifier',
-            },
-        },
-        {
-            resource: 'people',
-            input: {
-                people: [{ displayName: 'Duplicate Person' }, { displayName: 'Duplicate Person' }],
-            },
-            duplicateIssue: {
-                path: '/people/1',
-                message: 'Create entries must use a unique displayName; duplicates /people/0',
-                code: 'duplicate_create_identifier',
-            },
-        },
-    ])('rejects duplicate $resource create identifiers before fetch', async ({ resource, input, duplicateIssue }) => {
-        const io = createTestCliIo();
-        let fetchCalls = 0;
-        const command = createAgentTestCommand(io, async () => {
-            fetchCalls += 1;
-            return new Response();
-        });
-
-        await expect(command.parseAsync(['node', 'modem', resource, 'create', '--input', JSON.stringify(input)])).rejects.toMatchObject({
-            code: 'CLI_INPUT_VALIDATION_FAILED',
-            exitCode: 3,
-            fieldIssues: [duplicateIssue],
-        } satisfies Partial<CliExit>);
-        expect(fetchCalls).toBe(0);
-    });
-
-    it.each([
         ['companies.update', {}, 'empty_update'],
         ['people.bulkUpdate', { people: [{ personId: '123' }] }, 'empty_bulk_item'],
         ['topics.bulkUpdate', { topicIds: ['11111111-1111-4111-8111-111111111111'] }, 'empty_bulk_update'],
@@ -928,15 +850,6 @@ describe('Modem agent-first commands', () => {
     ])('keeps the %s semantic safety net independent of generated-schema strictness', (operationId, input, issueCode) => {
         expect(collectAgentOperationSemanticIssues(operationId, testAgentJsonObjectSchema.parse(input))).toEqual(
             expect.arrayContaining([expect.objectContaining({ code: issueCode })]),
-        );
-    });
-
-    it.each([
-        ['companies.createCompanies', { companies: [{ domain: 'same.example' }, { domain: 'same.example' }] }],
-        ['people.createPeople', { people: [{ displayName: 123 }, { displayName: 123 }] }],
-    ])('leaves invalid %s identifier fields to schema validation', (operationId, input) => {
-        expect(collectAgentOperationSemanticIssues(operationId, testAgentJsonObjectSchema.parse(input))).not.toEqual(
-            expect.arrayContaining([expect.objectContaining({ code: 'duplicate_create_identifier' })]),
         );
     });
 
@@ -1038,33 +951,6 @@ describe('Modem agent-first commands', () => {
         expect(fetchCalls).toBe(0);
     });
 
-    it('falls back to topics update for both archive shortcuts when the catalog predates the archive operation', async () => {
-        const catalogSpec = createEditedCatalogSpec(removeTopicArchiveOperation);
-        const topicId = '11111111-1111-4111-8111-111111111111';
-        const sendTopicCommand = async (arguments_: readonly string[]) => {
-            const io = createAuthenticatedTestCliIo();
-            let capturedRequest: CapturedRequest | undefined;
-            const sendRequest: CliFetch = async (input, init) => {
-                capturedRequest = { url: String(input), init };
-                return Response.json({ id: topicId, archivedAt: null });
-            };
-            const command = createAgentTestCommand(io, sendRequest, catalogSpec);
-            await command.parseAsync(['node', 'modem', 'topics', ...arguments_, '--format', 'json']);
-            return { method: capturedRequest?.init?.method, url: capturedRequest?.url, body: capturedRequest?.init?.body };
-        };
-        const updateRequest = { method: 'PATCH', url: `https://api.modem.dev/v1/topics/${topicId}` };
-
-        expect(await sendTopicCommand(['archive', topicId, '--reason', 'duplicate'])).toEqual({
-            ...updateRequest,
-            body: '{"archived":true,"archivedReason":"duplicate"}',
-        });
-        expect(await sendTopicCommand(['unarchive', topicId])).toEqual({ ...updateRequest, body: '{"archived":false}' });
-        // Over `topics update` the shortcut stays archive-only: it does not take arbitrary update input.
-        await expect(sendTopicCommand(['archive', topicId, '--input', '{"priority":"high"}'])).rejects.toMatchObject({
-            code: 'commander.unknownOption',
-        });
-    });
-
     it('validates positional path identifiers against their OpenAPI schemas before fetching', async () => {
         const io = createAuthenticatedTestCliIo();
         let fetchCalls = 0;
@@ -1084,53 +970,6 @@ describe('Modem agent-first commands', () => {
             fieldIssues: expect.arrayContaining([expect.objectContaining({ path: '/channelId', code: 'format' })]),
         } satisfies Partial<CliExit>);
         expect(fetchCalls).toBe(1);
-    });
-
-    it('rejects semantic search inputs with an unavailable-capability error before fetch', async () => {
-        const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
-        const countFetch: CliFetch = async () => {
-            fetchCalls += 1;
-            return new Response();
-        };
-        const command = createAgentTestCommand(io, countFetch, createEditedCatalogSpec(declareTopicSemanticSearch));
-
-        for (const input of ['{"embeddingSearch":"billing"}', '{"minSimilarity":0.9}', '{"sortBy":"similarity"}']) {
-            await expect(command.parseAsync(['node', 'modem', 'topics', 'list', '--input', input])).rejects.toMatchObject({
-                code: 'CLI_CAPABILITY_UNAVAILABLE',
-                exitCode: 3,
-                safeDetails: { capability: 'semantic_search' },
-                nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'list'] },
-            } satisfies Partial<CliExit>);
-        }
-        expect(fetchCalls).toBe(0);
-    });
-
-    it('rejects semantic search before authentication, not after it', async () => {
-        // No credential is stored, so reaching authentication first would surface CLI_AUTH_REQUIRED instead.
-        const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
-        const command = createAgentTestCommand(io, async () => new Response(), createEditedCatalogSpec(declareTopicSemanticSearch));
-
-        await expect(
-            command.parseAsync(['node', 'modem', 'topics', 'list', '--input', '{"embeddingSearch":"billing"}']),
-        ).rejects.toMatchObject({ code: 'CLI_CAPABILITY_UNAVAILABLE', exitCode: 3 } satisfies Partial<CliExit>);
-    });
-
-    it('leaves semantic-search fields on other operations to their own schema validation', async () => {
-        const io = createAuthenticatedTestCliIo();
-        let fetchCalls = 0;
-        const command = createAgentTestCommand(io, async () => {
-            fetchCalls += 1;
-            return new Response();
-        });
-
-        await expect(
-            command.parseAsync(['node', 'modem', 'companies', 'list', '--input', '{"embeddingSearch":"x"}']),
-        ).rejects.toMatchObject({
-            code: 'CLI_INPUT_VALIDATION_FAILED',
-            exitCode: 3,
-        } satisfies Partial<CliExit>);
-        expect(fetchCalls).toBe(0);
     });
 
     it('derives each paginated command page and limit help from its own bundled schema', () => {
@@ -1373,7 +1212,7 @@ describe('Modem agent-first commands', () => {
         await command.parseAsync(['node', 'modem', 'topics', 'list', '--page', '2', '--limit', '2', '--jq', '.data[] | {id, title}']);
 
         expect(io.stdout.join('')).toBe(transformed);
-        expect(io.commands[0]).toMatchObject({ command: 'jq', args: ['--', '.data[] | {id, title}'] });
+        expect(io.commands[0]).toMatchObject({ command: 'jq', args: [' .data[] | {id, title}'] });
         expect(JSON.parse(io.commands[0]?.stdin ?? '{}')).toMatchObject({
             protocol_version: '1',
             ok: true,
@@ -1449,6 +1288,48 @@ describe('Modem agent-first commands', () => {
             history: { truncated: true, returned_count: 1, total_count: 100 },
         });
         expect(maxPayload).not.toHaveProperty('next_steps');
+    });
+
+    /** Lists companies over an endless collection, aborting `signal` while the given request is in flight. */
+    async function listUntilStopped(reason: CliExit | undefined, stopAtRequest: number, respondAnyway: boolean) {
+        const io = createAuthenticatedTestCliIo();
+        const controller = new AbortController();
+        let requestCount = 0;
+        const command = createModemCliCommand({
+            io,
+            signal: controller.signal,
+            fetchImplementation: async (_input, init) => {
+                requestCount += 1;
+                const page = requestCount;
+                if (page === stopAtRequest) {
+                    controller.abort(reason);
+                    if (!respondAnyway) init?.signal?.throwIfAborted();
+                }
+                return Response.json({ data: [{ id: String(page) }], totalCount: 60, page, limit: 1 });
+            },
+        });
+        const failure = await command.parseAsync(['node', 'modem', 'companies', 'list', '--format', 'jsonl']).then(
+            () => undefined,
+            (cause: unknown) => cause,
+        );
+        return { failure: requireCliExit(failure), requestCount: () => requestCount, stdout: io.stdout.join('') };
+    }
+
+    it.each([
+        ['between pages', true, '{"id":"1"}\n{"id":"2"}\n'],
+        ['while a page is loading', false, '{"id":"1"}\n'],
+    ])('stops requesting pages when the command is told to stop %s', async (_when, respondAnyway, stdout) => {
+        const stopped = await listUntilStopped(undefined, 2, respondAnyway);
+
+        expect(stopped.failure).toMatchObject({ code: 'CLI_INTERRUPTED', exitCode: 1 });
+        expect(stopped.requestCount()).toBe(2);
+        expect(stopped.stdout).toBe(stdout);
+    });
+
+    it('reports the failure a stop was given as its reason', async () => {
+        const reason = new CliExit('The reader went away', 1, { code: 'CLI_TEST_STOP' });
+
+        expect((await listUntilStopped(reason, 1, false)).failure).toBe(reason);
     });
 
     it('streams every JSONL page without wrapping the page envelope', async () => {
@@ -1639,32 +1520,6 @@ describe('Modem agent-first commands', () => {
         const collected = parseTestSuccess(jsonIo.stdout.join(''), z.array(testAgentJsonValueSchema)).data;
         expect(streamed).toEqual([{ id: '1' }, { id: '2' }, { id: '3' }, { id: '4' }]);
         expect(streamed).toEqual(collected);
-    });
-
-    it('keeps a later JSONL pagination failure off stdout so it cannot be mistaken for an item', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const command = createAgentTestCommand(io, async (input) => {
-            const page = new URL(String(input)).searchParams.get('page') ?? '1';
-            return page === '1'
-                ? Response.json({ data: [{ id: '1' }], totalCount: 2, page: 1, limit: 1 })
-                : Response.json({ code: 'UPSTREAM_FAILED', message: 'Second page failed' }, { status: 503 });
-        });
-
-        let error: unknown;
-        try {
-            await command.parseAsync(['node', 'modem', 'companies', 'list', '--limit', '1', '--format', 'jsonl']);
-        } catch (caught) {
-            error = caught;
-        }
-        expect(error).toBeInstanceOf(CliExit);
-        writeCliFailure(io, requireCliExit(error), 'jsonl');
-
-        expect(io.stdout.join('')).toBe('{"id":"1"}\n');
-        const stderrFailure = parseTestJson(
-            io.stderr.find((line) => line.startsWith('{')) ?? '{}',
-            z.object({ ok: z.boolean(), error: z.object({ code: z.string() }) }),
-        );
-        expect(stderrFailure).toMatchObject({ ok: false, error: { code: 'UPSTREAM_FAILED' } });
     });
 
     it('retains partial batch results but omits retry without structured row retryability', async () => {
@@ -1870,168 +1725,6 @@ describe('Modem agent-first commands', () => {
     });
 
     it.each([
-        { name: 'a short count', body: { mergedCount: 1 }, reason: 'count_proof_mismatch', reported: { mergedCount: 1 } },
-        { name: 'a long count', body: { mergedCount: 3 }, reason: 'count_proof_mismatch', reported: { mergedCount: 3 } },
-        { name: 'a missing count', body: { merged: true }, reason: 'count_proof_absent', reported: undefined },
-        { name: 'a non-integer count', body: { mergedCount: 1.5 }, reason: 'count_proof_absent', reported: { mergedCount: 1.5 } },
-    ])('reports a result-less merge with $name as indeterminate', async ({ body, reason, reported }) => {
-        const io = createAuthenticatedTestCliIo();
-        const command = createAgentTestCommand(io, async () => Response.json(body));
-
-        let error: unknown;
-        try {
-            await command.parseAsync([
-                'node',
-                'modem',
-                'companies',
-                'merge',
-                '--input',
-                '{"targetCompanyId":"100","sourceCompanyIds":["101","102"]}',
-                '--format',
-                'json',
-            ]);
-        } catch (caught) {
-            error = caught;
-        }
-
-        expect(error).toMatchObject({
-            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
-            safeDetails: expect.objectContaining({
-                batch: expect.objectContaining({
-                    summary: expect.objectContaining({
-                        outcome: 'indeterminate',
-                        requested_count: 2,
-                        confirmed_success_count: 0,
-                        confirmed_failure_count: 0,
-                        unresolved_count: 2,
-                    }),
-                    binding_reason: reason,
-                }),
-            }),
-        } satisfies Partial<CliExit>);
-        // The safe server-reported count is preserved without ever being treated as proof of success.
-        const details = z
-            .object({ batch: z.object({ reported: z.record(z.string(), z.unknown()).optional() }) })
-            .parse(requireCliExit(error).safeDetails);
-        expect(details.batch.reported).toEqual(reported);
-        expect(requireCliExit(error).nextStep).toBeUndefined();
-    });
-
-    it('proves a topic bulk update complete only when its documented count covers every requested topic', async () => {
-        const requestedTopicIds = ['3f1a9f4c-9c1e-4f2a-8f77-2b0d5f1c1a01', '3f1a9f4c-9c1e-4f2a-8f77-2b0d5f1c1a02'];
-        const input = JSON.stringify({ topicIds: requestedTopicIds, priority: 'high' });
-        const io = createAuthenticatedTestCliIo();
-        const command = createAgentTestCommand(io, async () => Response.json({ updatedCount: 2, updatedTopicIds: requestedTopicIds }));
-
-        await command.parseAsync(['node', 'modem', 'topics', 'bulk-update', '--input', input, '--format', 'json']);
-
-        const envelope = parseTestSuccess(
-            io.stdout.join(''),
-            testAgentJsonValueSchema,
-            z.object({ batch_summary: z.object({ outcome: z.literal('complete'), confirmed_success_count: z.number() }) }),
-        );
-        expect(envelope.meta.batch_summary.confirmed_success_count).toBe(2);
-
-        const partialIo = createAuthenticatedTestCliIo();
-        const partialCommand = createAgentTestCommand(partialIo, async () =>
-            Response.json({ updatedCount: 1, updatedTopicIds: [requestedTopicIds[0]] }),
-        );
-
-        let error: unknown;
-        try {
-            await partialCommand.parseAsync(['node', 'modem', 'topics', 'bulk-update', '--input', input, '--format', 'json']);
-        } catch (caught) {
-            error = caught;
-        }
-
-        expect(error).toMatchObject({
-            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
-            safeDetails: expect.objectContaining({
-                batch: expect.objectContaining({
-                    summary: expect.objectContaining({ outcome: 'indeterminate', requested_count: 2, unresolved_count: 2 }),
-                    binding_reason: 'count_proof_mismatch',
-                    reported: { updatedCount: 1 },
-                }),
-            }),
-        } satisfies Partial<CliExit>);
-        expect(requireCliExit(error).nextStep).toBeUndefined();
-    });
-
-    it.each([
-        {
-            resource: 'companies',
-            input: {
-                targetCompanyId: '100',
-                sourceCompanyIds: ['101', '102', '103'],
-            },
-            results: [
-                { companyId: '101', success: true },
-                { companyId: '102', success: false, error: 'Company not found' },
-                { companyId: '103', success: false, error: 'Company is already merged' },
-            ],
-            expectedIdentifiers: [
-                { index: 1, field: 'companyId', value: '102' },
-                { index: 2, field: 'companyId', value: '103' },
-            ],
-        },
-        {
-            resource: 'people',
-            input: {
-                targetPersonId: '200',
-                sourcePersonIds: ['201', '202'],
-            },
-            results: [
-                { personId: '201', success: true },
-                { personId: '202', success: false, error: 'Person not found' },
-            ],
-            expectedIdentifiers: [{ index: 1, field: 'personId', value: '202' }],
-        },
-    ])(
-        'retains failed $resource merge details without inventing retryability',
-        async ({ resource, input, results, expectedIdentifiers }) => {
-            const io = createAuthenticatedTestCliIo();
-            const command = createAgentTestCommand(io, async () => Response.json({ mergedCount: 1, results }));
-
-            let error: unknown;
-            try {
-                await command.parseAsync(['node', 'modem', resource, 'merge', '--input', JSON.stringify(input), '--format', 'json']);
-            } catch (caught) {
-                error = caught;
-            }
-
-            expect(error).toMatchObject({
-                code: 'CLI_BATCH_PARTIAL_FAILURE',
-                exitCode: 1,
-                nextStep: undefined,
-            } satisfies Partial<CliExit>);
-            writeCliFailure(io, requireCliExit(error), 'json');
-            const payload = parseTestJson(
-                io.stdout.join(''),
-                z.object({
-                    error: z.object({
-                        details: z.object({
-                            batch: z.object({
-                                results: z.array(testAgentJsonValueSchema),
-                                summary: z.object({
-                                    outcome: z.literal('partial'),
-                                    failed_identifiers: z.array(testAgentJsonValueSchema),
-                                }),
-                                reported: z.object({ mergedCount: z.number() }),
-                            }),
-                        }),
-                    }),
-                }),
-            );
-            expect(payload.error.details.batch.results).toEqual(results);
-            expect(payload.error.details.batch.summary.failed_identifiers).toEqual(expectedIdentifiers);
-            // Safe server-reported aggregate counts are preserved under batch.reported.
-            expect(payload.error.details.batch.reported.mergedCount).toBe(1);
-
-            expect(payload).not.toHaveProperty('next_steps');
-        },
-    );
-
-    it.each([
         ['inline', '{"priority":"high"}'],
         ['@file', '@update.json'],
     ])('retries an ambiguous mutation with %s input under the same idempotency key', async (_case, inputSource) => {
@@ -2175,7 +1868,8 @@ describe('Modem agent-first commands', () => {
             failure: 'unauthorized',
             extraArguments: [],
             code: 'CLI_AUTH_REQUIRED',
-            nextAction: 'authenticate',
+            // The rejected credential is an API key from the environment, which signing in would not replace.
+            nextAction: undefined,
         },
         {
             name: 'a non-idempotent transport failure',
@@ -2421,9 +2115,9 @@ describe('Modem agent-first commands', () => {
         const baseIo = createAuthenticatedTestCliIo();
         const io = {
             ...baseIo,
-            writeFile: async (filePath: string, contents: string, options?: { readonly mode?: number }) => {
+            stageFile: async (filePath: string) => {
                 if (filePath === '/workspace/update.json') throw new Error('output storage unavailable');
-                await baseIo.writeFile(filePath, contents, options);
+                return baseIo.stageFile(filePath);
             },
         };
         const command = createAgentTestCommand(io, async () =>
@@ -2613,12 +2307,9 @@ describe('Modem agent-first commands', () => {
             reason: 'result_cardinality_mismatch',
         },
         {
-            name: 'reordered result identifiers',
-            results: [
-                { personId: '202', success: false },
-                { personId: '101', success: true },
-            ],
-            reason: 'result_identifier_mismatch',
+            name: 'result row without a success flag',
+            results: [{ personId: '101' }, { personId: '202', success: true }],
+            reason: 'result_envelope_invalid',
         },
     ])('reports the key but no retry for a $name', async ({ results, reason }) => {
         const io = createAuthenticatedTestCliIo();
@@ -2662,55 +2353,6 @@ describe('Modem agent-first commands', () => {
         writeCliFailure(io, cliError, 'json');
         const emittedFailure = parseTestJson(io.stdout.join(''), z.object({ error: z.object({ message: z.string() }) }));
         expect(emittedFailure.error.message).not.toContain('--idempotency-key');
-    });
-
-    it('suppresses merge subset recovery when a returned source identifier was not in the request', async () => {
-        const io = createAuthenticatedTestCliIo();
-        const command = createAgentTestCommand(io, async () =>
-            Response.json({
-                mergedCount: 1,
-                results: [
-                    { companyId: '101', success: true },
-                    { companyId: '999', success: false },
-                ],
-            }),
-        );
-
-        let error: unknown;
-        try {
-            await command.parseAsync([
-                'node',
-                'modem',
-                'companies',
-                'merge',
-                '--input',
-                '{"targetCompanyId":"100","sourceCompanyIds":["101","102"]}',
-                '--idempotency-key',
-                'merge-binding-key',
-            ]);
-        } catch (caught) {
-            error = caught;
-        }
-
-        expect(error).toMatchObject({
-            code: 'CLI_BATCH_RESPONSE_INDETERMINATE',
-            safeDetails: expect.objectContaining({
-                request_outcome: 'applied',
-                batch: expect.objectContaining({
-                    // Merge sources are counted even when the result envelope cannot be bound.
-                    summary: expect.objectContaining({
-                        outcome: 'indeterminate',
-                        requested_count: 2,
-                        unresolved_count: 2,
-                        confirmed_success_count: 0,
-                        confirmed_failure_count: 0,
-                    }),
-                    binding_reason: 'merge_result_identifier_mismatch',
-                }),
-            }),
-        } satisfies Partial<CliExit>);
-        expect(requireCliExit(error).nextStep).toBeUndefined();
-        expect(getCachePaths(io)).toEqual([]);
     });
 
     it('rejects the removed description fields option', async () => {

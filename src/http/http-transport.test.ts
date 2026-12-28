@@ -1,5 +1,6 @@
 import { CliExit, mapHttpStatusToExitCode } from '../core/cli-errors.ts';
 import { createCliFailureEnvelope } from '../output/cli-output.ts';
+import { parseDecodedJsonText } from '../safety/secret-redaction.ts';
 import {
     classifyApiResponse,
     MAX_HTTP_RESPONSE_BODY_BYTES,
@@ -51,7 +52,7 @@ describe('HTTP transport', () => {
 
     it('redacts successful decoded JSON, raw text, and output metadata before returning it', () => {
         const knownSecret = 'successful-response-secret';
-        const rawText = JSON.stringify({ value: knownSecret, password: 'unrecognized-field-secret' });
+        const rawText = JSON.stringify({ value: knownSecret, password: 'server-value' });
         const response = classifyApiResponse(
             {
                 status: 200,
@@ -61,13 +62,13 @@ describe('HTTP transport', () => {
                     'Retry-After': `retry-${knownSecret}`,
                 }),
                 rawText,
-                parsedBody: JSON.parse(rawText),
+                parsedBody: parseDecodedJsonText(rawText),
             },
             { secrets: [knownSecret] },
         );
 
-        expect(response.parsedBody).toEqual({ value: '[REDACTED]', password: '[REDACTED]' });
-        expect(response.rawText).toBe('{"value":"[REDACTED]","password":"unrecognized-field-secret"}');
+        expect(response.parsedBody).toEqual({ value: '[REDACTED]', password: 'server-value' });
+        expect(response.rawText).toBe('{"value":"[REDACTED]","password":"server-value"}');
         expect(response.headers.get('content-type')).toBe('application/json');
         expect(response.headers.get('request-id')).toBe('request-[REDACTED]');
         expect(response.headers.get('retry-after')).toBe('retry-[REDACTED]');
@@ -167,7 +168,7 @@ describe('HTTP transport', () => {
                     status: 401,
                     headers: new Headers({ 'Content-Type': 'application/json' }),
                     rawText,
-                    parsedBody: JSON.parse(rawText),
+                    parsedBody: parseDecodedJsonText(rawText),
                 },
                 { secrets: ['modem_test_key'] },
             );
@@ -226,7 +227,7 @@ describe('HTTP transport', () => {
                     status: 401,
                     headers: new Headers({ 'Content-Type': 'application/json' }),
                     rawText,
-                    parsedBody: JSON.parse(rawText),
+                    parsedBody: parseDecodedJsonText(rawText),
                 },
                 {},
             );
@@ -240,7 +241,7 @@ describe('HTTP transport', () => {
     it('bounds a large typed API error envelope while retaining early safe issues and explicitly truncating the rest', () => {
         const knownSecret = 'large-error-sensitive-value';
         const fieldErrors = {
-            password: ['credential-value-that-is-not-a-known-secret'],
+            password: ['is too short'],
             [`known_${knownSecret}`]: [`known issue ${knownSecret}`],
             ...Object.fromEntries(
                 Array.from({ length: 2_500 }, (_, index) => [
@@ -284,7 +285,7 @@ describe('HTTP transport', () => {
             message: 'Large validation failure [REDACTED]',
             safeDetails: expect.objectContaining({ body_omitted: true, omission_reason: 'safe_error_body_limit' }),
             fieldIssues: expect.arrayContaining([
-                { path: '/password', message: '[REDACTED]', code: 'server_validation' },
+                { path: '/password', message: 'is too short', code: 'server_validation' },
                 { path: '/known_[REDACTED]', message: 'known issue [REDACTED]', code: 'server_validation' },
                 expect.objectContaining({
                     path: '/field_0',
@@ -307,9 +308,7 @@ describe('HTTP transport', () => {
         expect(approximateRetainedBytes).toBeLessThanOrEqual(16_384);
         expect(Buffer.byteLength(failurePayload)).toBeLessThan(40_000);
         expect(serializedError).not.toContain(knownSecret);
-        expect(serializedError).not.toContain('credential-value-that-is-not-a-known-secret');
         expect(failurePayload).not.toContain(knownSecret);
-        expect(failurePayload).not.toContain('credential-value-that-is-not-a-known-secret');
     });
 
     it('streams a successful response to a reserved writer up to the configured byte cap', async () => {
@@ -531,5 +530,203 @@ describe('HTTP transport', () => {
             idempotencyKey: undefined,
             nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login'] },
         } satisfies Partial<CliExit>);
+    });
+});
+
+describe('what a failed response becomes', () => {
+    const fail = (status: number, body: string, contentType = 'application/json'): CliExit => {
+        const headers = new Headers({ 'content-type': contentType });
+        try {
+            classifyApiResponse({ status, headers, rawText: body, parsedBody: parseApiResponseBody(headers, body) });
+        } catch (cause) {
+            return requireCliExit(cause);
+        }
+        throw new Error('Expected a failure');
+    };
+
+    it.each([
+        [408, true],
+        [429, true],
+        [500, true],
+        [501, undefined],
+        [503, true],
+        [400, undefined],
+        [409, undefined],
+    ])('%i: retryable %s', (status, retryable) => {
+        expect(fail(status, '{"message":"no"}').retryable).toBe(retryable);
+    });
+
+    it('keeps a refused credential’s JSON body that is not an object under `body`', () => {
+        expect(fail(401, '["nope"]').safeDetails).toEqual({ body: ['nope'], reason: 'rejected' });
+    });
+
+    it('reports form-level issues at the root and every field’s message as the server wrote it', () => {
+        const body = JSON.stringify({
+            code: 'BAD_REQUEST',
+            message: 'Input validation failed',
+            data: {
+                fieldErrors: { title: ['is required'], apiKey: ['sk_live_value is invalid'] },
+                formErrors: ['Give a title or an owner'],
+            },
+        });
+
+        expect(fail(400, body).fieldIssues).toEqual([
+            { path: '/title', message: 'is required', code: 'server_validation' },
+            { path: '/apiKey', message: 'sk_live_value is invalid', code: 'server_validation' },
+            { path: '/', message: 'Give a title or an owner', code: 'server_validation' },
+        ]);
+    });
+
+    it.each([
+        ['a null data field', 'NOT_FOUND', { code: 'NOT_FOUND', message: 'Company 1 not found', data: null }],
+        ['a numeric code', 'HTTP_404', { code: 404, message: 'Company 1 not found' }],
+        ['malformed field errors', 'HTTP_404', { message: 'Company 1 not found', data: { fieldErrors: { a: 'no' }, formErrors: 3 } }],
+    ])('keeps the server’s message beside %s', (_name, expectedCode, body) => {
+        const failure = fail(404, JSON.stringify(body));
+
+        expect(failure.message).toBe('Company 1 not found');
+        expect(failure.code).toBe(expectedCode);
+        expect(failure.fieldIssues).toEqual([]);
+    });
+
+    it('keeps the field errors that can be read beside one that cannot', () => {
+        const body = { data: { fieldErrors: { title: ['is required'], owner: 7 }, formErrors: ['Nothing to change'] } };
+
+        expect(fail(400, JSON.stringify(body)).fieldIssues).toEqual([
+            { path: '/title', message: 'is required', code: 'server_validation' },
+            { path: '/', message: 'Nothing to change', code: 'server_validation' },
+        ]);
+    });
+
+    it('summarizes an error body nested too deeply to render', () => {
+        const failure = fail(500, `${'['.repeat(5_000)}${']'.repeat(5_000)}`);
+
+        expect(failure.safeDetails).toMatchObject({ body_omitted: true, byte_count: 10_000, omission_reason: 'safe_error_body_limit' });
+    });
+
+    it('does not trust a body that says JSON and is not', () => {
+        const failure = fail(502, '<html>gateway</html>');
+
+        expect(failure.code).toBe('HTTP_502');
+        expect(failure.message).toBe('API request failed with status 502');
+        expect(JSON.stringify(failure.safeDetails)).not.toContain('gateway');
+    });
+});
+
+describe('a body that never finishes', () => {
+    const url = new URL('https://api.test/v1/topics');
+    /** Sends one chunk, then nothing. */
+    const stalled = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(Buffer.from('{')) }));
+
+    it.each([
+        ['idle', { bodyIdleTimeoutMs: 10 }, 'CLI_HTTP_BODY_TIMEOUT'],
+        ['past the total deadline', { bodyTotalTimeoutMs: 10 }, 'CLI_HTTP_BODY_TOTAL_TIMEOUT'],
+    ])('is given up when %s, whether it is kept or streamed', async (_name, limits, code) => {
+        await expect(sendApiRequest(async () => stalled(), url, {}, { ...limits, retryableTransportFailure: true })).rejects.toMatchObject({
+            code,
+            retryable: true,
+        });
+        await expect(
+            sendApiRequest(async () => stalled(), url, {}, { ...limits, successfulBodyWriter: async () => undefined }),
+        ).rejects.toMatchObject({ code, retryable: false });
+    });
+
+    it('is a read failure, not an empty answer, when the connection breaks', async () => {
+        const broken = new Response(new ReadableStream({ pull: (controller) => controller.error(new Error('ECONNRESET')) }));
+
+        await expect(sendApiRequest(async () => broken, url, {})).rejects.toMatchObject({ code: 'CLI_NETWORK_RESPONSE_READ_FAILED' });
+    });
+
+    it('is not requested at all once the caller has aborted', async () => {
+        const signals: (AbortSignal | null | undefined)[] = [];
+
+        await expect(
+            sendApiRequest(
+                async (_input, init) => {
+                    signals.push(init?.signal);
+                    init?.signal?.throwIfAborted();
+                    return new Response('{}');
+                },
+                url,
+                { signal: AbortSignal.abort(new Error('stop')) },
+            ),
+        ).rejects.toMatchObject({ code: 'CLI_NETWORK_REQUEST_FAILED' });
+        expect(signals[0]?.aborted).toBe(true);
+    });
+});
+
+describe('the wait for response headers', () => {
+    const url = new URL('https://api.test/v1/topics');
+    const neverAnswer = () => new Promise<Response>(() => undefined);
+
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    /** Reports how a request ended, or that it is still waiting, once `milliseconds` have passed. */
+    async function outcomeAfter(request: Promise<object>, milliseconds: number): Promise<object | 'waiting'> {
+        let outcome: object | 'waiting' = 'waiting';
+        void request.then(
+            (response) => (outcome = response),
+            (cause: Error) => (outcome = cause),
+        );
+        await vi.advanceTimersByTimeAsync(milliseconds);
+        return outcome;
+    }
+
+    it.each([
+        ['text', 'a'.repeat(15 * 1024 * 1024)],
+        ['bytes', new Uint8Array(15 * 1024 * 1024)],
+    ])('allows a large body of %s the time to upload, and still ends', async (_name, body) => {
+        const request = sendApiRequest(neverAnswer, url, { method: 'POST', body });
+
+        expect(await outcomeAfter(request, 200_000)).toBe('waiting');
+        expect(await outcomeAfter(request, 70_000)).toMatchObject({
+            code: 'CLI_HTTP_HEADER_TIMEOUT',
+            safeDetails: { timeout_ms: 270_000 },
+        });
+    });
+
+    it('starts when the session sends the request, not while it obtains a credential', async () => {
+        const request = sendApiRequest(
+            async (_input, _init, onAuthenticating) => {
+                onAuthenticating?.(true);
+                await new Promise((resolve) => setTimeout(resolve, 29_000));
+                onAuthenticating?.(false);
+                return neverAnswer();
+            },
+            url,
+            {},
+        );
+
+        expect(await outcomeAfter(request, 58_000)).toBe('waiting');
+        expect(await outcomeAfter(request, 1_000)).toMatchObject({ code: 'CLI_HTTP_HEADER_TIMEOUT', retryable: false });
+    });
+
+    it('names the credential when that is what took too long, and never sends the request afterwards', async () => {
+        let isAbortedAtDispatch: boolean | undefined;
+        const request = sendApiRequest(
+            async (_input, init, onAuthenticating) => {
+                onAuthenticating?.(true);
+                await new Promise((resolve) => setTimeout(resolve, 190_000));
+                onAuthenticating?.(false);
+                isAbortedAtDispatch = init?.signal?.aborted;
+                return new Response('{}');
+            },
+            url,
+            {},
+        );
+
+        expect(await outcomeAfter(request, 180_000)).toMatchObject({
+            code: 'CLI_CREDENTIAL_TIMEOUT',
+            message: expect.not.stringContaining('response headers'),
+            retryable: true,
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(isAbortedAtDispatch).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
     });
 });

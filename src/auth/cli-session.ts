@@ -10,15 +10,17 @@ import {
     parseAuthkitDomain,
     readAssertionExpiry,
     refreshAgentIdentity,
+    revokeAgentIdentity,
     type AgentAccessToken,
     type AgentIdentity,
     type AuthkitEndpoints,
 } from './agent-registration.ts';
-import { createCredentialAuthRequired, resolveModemOrigins, type ModemOrigins } from './cli-config.ts';
+import { createCredentialAuthRequired, describeSignInOrigins, isSignInFor, resolveModemOrigins, type ModemOrigins } from './cli-config.ts';
 import {
     acquireCredentialLock,
     deleteStoredCredential,
     modemApiKeySchema,
+    readCredentialToEnd,
     readStoredCredential,
     writeStoredCredential,
     type StoredPersonCredential,
@@ -80,7 +82,7 @@ class ApiKeyCliSession implements CliSession {
         assertCredentialDestination(input, this);
         const headers = new Headers(init?.headers);
         headers.set('Authorization', `Bearer ${this.#apiKey}`);
-        return this.#fetchImplementation(input, { ...init, headers });
+        return this.#fetchImplementation(input, { ...init, headers, redirect: 'manual' });
     };
 }
 
@@ -99,31 +101,38 @@ export class PersonCliSession implements CliSession {
     readonly appUrl: URL;
     readonly mcpUrl: URL;
     readonly secrets: string[] = [];
-    /** What this session was built with, for work done on its behalf (recording a setup step, for one). */
-    readonly dependencies: CliCommandDependencies;
     #stored: StoredPersonCredential;
+    /** The organization this command acts in from its first request to its last, once the sign-in has named one. */
+    #organizationId: string | undefined;
     readonly #accessTokens = new Map<TokenAudience, AgentAccessToken>();
     readonly #minting = new Map<TokenAudience, Promise<AgentAccessToken>>();
     readonly #resources = new Map<TokenAudience, Promise<string>>();
     readonly #io: CliIo;
     readonly #clock: CliClock;
     readonly #fetchImplementation: CliFetch;
+    readonly #uninterruptedFetch: CliFetch;
 
     constructor(stored: StoredPersonCredential, origins: ModemOrigins, dependencies: CliCommandDependencies) {
         this.apiUrl = origins.apiUrl;
         this.appUrl = origins.appUrl;
         this.mcpUrl = origins.mcpUrl;
-        this.dependencies = dependencies;
         this.#io = dependencies.io;
         this.#clock = dependencies.clock ?? SYSTEM_CLI_CLOCK;
         this.#fetchImplementation = dependencies.fetchImplementation;
+        this.#uninterruptedFetch = dependencies.uninterruptedFetch ?? dependencies.fetchImplementation;
         this.#stored = stored;
+        this.#organizationId = stored.workos_organization_id;
         this.#rememberSecrets(stored);
     }
 
-    /** The stored registration as this session last read or rotated it. */
-    get stored(): StoredPersonCredential {
-        return this.#stored;
+    /** The slug of the organization this sign-in acts in, as Modem gave it at sign-in; undefined when that was never recorded. */
+    get organizationSlug(): string | undefined {
+        return this.#stored.organization?.slug;
+    }
+
+    /** Records what Modem calls the sign-in's organization, for commands that link to it without a request. */
+    async rememberOrganization(organization: NonNullable<StoredPersonCredential['organization']>): Promise<void> {
+        await this.#updateStored({ organization });
     }
 
     readonly fetch: CliSessionFetch = async (input, init, onAuthenticating) => {
@@ -131,7 +140,11 @@ export class PersonCliSession implements CliSession {
         const audience: TokenAudience = url.origin === this.mcpUrl.origin && url.pathname === this.mcpUrl.pathname ? 'mcp' : 'api';
         const authenticateAndSend = async (): Promise<Response> => {
             onAuthenticating?.(true);
-            const token = await this.#currentAccessToken(audience);
+            const token = await this.#currentAccessToken(audience).catch((cause: unknown) => {
+                // A caller that gave up meanwhile is told that, in its own terms, not how authenticating ended.
+                init?.signal?.throwIfAborted();
+                throw cause;
+            });
             onAuthenticating?.(false);
             return this.#send(input, init, token);
         };
@@ -143,15 +156,10 @@ export class PersonCliSession implements CliSession {
         return authenticateAndSend();
     };
 
-    /** Records the Modem organization `/v1/whoami` reported, so `status` can name it without a call. */
-    async rememberOrganization(organization: NonNullable<StoredPersonCredential['organization']>): Promise<void> {
-        await this.#updateStored((stored) => ({ ...stored, organization }));
-    }
-
     #send(input: Parameters<CliFetch>[0], init: RequestInit | undefined, token: AgentAccessToken): Promise<Response> {
         const headers = new Headers(init?.headers);
         headers.set('Authorization', `Bearer ${token.accessToken}`);
-        return this.#fetchImplementation(input, { ...init, headers });
+        return this.#fetchImplementation(input, { ...init, headers, redirect: 'manual' });
     }
 
     /** The audience's cached token while it has more than a minute left, otherwise a new one; concurrent requests share one mint. */
@@ -183,17 +191,19 @@ export class PersonCliSession implements CliSession {
 
     /**
      * Exchanges the assertion for an access token. An assertion that says it has expired is refreshed first;
-     * one the token endpoint refuses (`invalid_grant`) is refreshed once and exchanged again.
+     * one the token endpoint refuses (`invalid_grant`) is refreshed and exchanged again. Only a rotation this
+     * session made itself proves the registration is over when its assertion is refused too: an identity adopted
+     * from the store may have expired since another process put it there, and is refreshed in its turn.
      */
     async #mint(audience: TokenAudience): Promise<AgentAccessToken> {
         const resource = await this.#resource(audience);
-        let refreshed = false;
-        const assertionExpiresAt = readAssertionExpiry(this.#stored.assertion);
-        if (assertionExpiresAt !== undefined && this.#isExpiring(assertionExpiresAt)) {
-            await this.#refresh();
-            refreshed = true;
-        }
+        let rotated = false;
         while (true) {
+            const assertionExpiresAt = readAssertionExpiry(this.#stored.assertion);
+            if (!rotated && assertionExpiresAt !== undefined && this.#isExpiring(assertionExpiresAt)) {
+                rotated = await this.#refresh();
+                continue;
+            }
             const result = await exchangeAssertion(this.#fetchImplementation, this.#stored.authkit, this.#stored.assertion, resource);
             if (result.outcome === 'granted') {
                 await this.#checkOrganization(result);
@@ -201,93 +211,120 @@ export class PersonCliSession implements CliSession {
                 if (!this.secrets.includes(result.accessToken)) this.secrets.push(result.accessToken);
                 return result;
             }
-            if (result.error !== 'invalid_grant' || refreshed) {
-                if (result.error === 'invalid_grant') throw await this.#endSignIn();
-                throw createSignInRefused(result.error);
+            if (result.error !== 'invalid_grant') throw createSignInRefused(result.error);
+            if (rotated) {
+                await this.#endSignIn();
+                throw createCredentialAuthRequired('signed_out');
             }
-            await this.#refresh();
-            refreshed = true;
+            rotated = await this.#refresh();
         }
     }
 
     /**
      * The access token is for the organization picked on the claim page. The first one names it and it is
-     * stored; a later token for any other organization is refused and the sign-in ends, so no request goes
-     * out under an organization the person did not pick.
+     * stored; a later token for any other organization is refused, so no request goes out under an organization
+     * the person did not pick. The sign-in ends with it when it had itself named the first organization; one
+     * another process stored since is that process's, and is left alone.
      */
     async #checkOrganization(token: AgentAccessToken): Promise<void> {
-        const expected = this.#stored.workos_organization_id;
-        if (token.organizationId === undefined) {
+        const { organizationId } = token;
+        if (organizationId === undefined) {
             throw new CliExit('This sign-in is not for any Modem organization; run `modem auth login --force` and pick one', 2, {
                 code: 'CLI_ORGANIZATION_REQUIRED',
                 nextStep: createAuthenticationNextStep(SIGN_IN_AGAIN_ARGV),
             });
         }
-        if (expected === token.organizationId) return;
-        if (expected === undefined) {
-            const organizationId = token.organizationId;
-            await this.#updateStored((stored) => ({ ...stored, workos_organization_id: organizationId }));
-            return;
+        this.#organizationId ??= organizationId;
+        if (this.#organizationId !== organizationId) {
+            if (this.#stored.workos_organization_id === undefined) throw createSwitchedElsewhere();
+            await this.#endSignIn();
+            throw createOrganizationChanged();
         }
-        await deleteStoredCredential(this.#io);
-        throw createOrganizationChanged();
+        if (this.#stored.workos_organization_id === undefined) await this.#updateStored({ workos_organization_id: organizationId });
     }
 
     /**
-     * Rotates the registration under the cross-process lock. The store is re-read once the lock is held: if
-     * another process already rotated it, its identity is adopted instead of spending a refresh token AuthKit
-     * has retired. The rotated identity is written before it is used, because AuthKit returns it only once.
+     * Brings the registration up to date under the cross-process lock, returning whether this session rotated it.
+     * The store is re-read once the lock is held: if another process already rotated it, its identity is adopted
+     * instead of spending a refresh token AuthKit has retired.
+     *
+     * AuthKit returns the rotated identity only once, so the store is proven writable before the refresh token is
+     * spent, an interrupt does not end the request that spends it, and the store is read again before it is changed.
      */
-    async #refresh(): Promise<void> {
-        const spentRefreshToken = this.#stored.refresh_token;
+    async #refresh(): Promise<boolean> {
+        const heldRefreshToken = this.#stored.refresh_token;
         const release = await acquireCredentialLock(this.#io, this.#clock);
         try {
             const stored = await this.#readStoredPerson();
-            if (stored === undefined) throw createCredentialAuthRequired('signed_out');
-            this.#adopt(stored);
-            if (stored.refresh_token !== spentRefreshToken) return;
-            const result = await refreshAgentIdentity(this.#fetchImplementation, stored.authkit, stored.refresh_token);
-            if (result.outcome === 'refreshed') {
+            if (stored?.refresh_token !== heldRefreshToken) {
+                this.#adopt(stored);
+                return false;
+            }
+            await writeStoredCredential(this.#io, { person: stored });
+            return await this.#rotate(stored);
+        } finally {
+            await release();
+        }
+    }
+
+    /**
+     * Spends `stored`'s refresh token and stores what it returns, if `stored` is still the sign-in on disk. An
+     * interrupted command gets this far and stops at its next request.
+     */
+    async #rotate(stored: StoredPersonCredential): Promise<boolean> {
+        const result = await refreshAgentIdentity(this.#uninterruptedFetch, stored.authkit, stored.refresh_token);
+        if (result.outcome === 'refused' && result.error !== 'invalid_refresh_token') throw createSignInRefused(result.error);
+        const latest = await this.#readStoredPerson();
+        const unchanged = latest?.refresh_token === stored.refresh_token;
+        if (result.outcome === 'refreshed') {
+            if (unchanged) {
                 const rotated: StoredPersonCredential = { ...stored, assertion: result.assertion, refresh_token: result.refreshToken };
                 await writeStoredCredential(this.#io, { person: rotated });
                 this.#adopt(rotated);
-                return;
+                return true;
             }
-            if (result.error !== 'invalid_refresh_token') throw createSignInRefused(result.error);
+            // The sign-in was ended or replaced meanwhile, which could only revoke the token just spent.
+            await revokeAgentIdentity(this.#uninterruptedFetch, stored.authkit, result.refreshToken).catch(() => undefined);
+        } else if (unchanged) {
             await deleteStoredCredential(this.#io);
             throw createCredentialAuthRequired('signed_out');
-        } finally {
-            await release();
         }
+        this.#adopt(latest);
+        return false;
     }
 
-    /** The assertion was refused even after a refresh: the registration is over. */
-    async #endSignIn(): Promise<CliExit> {
-        const release = await acquireCredentialLock(this.#io, this.#clock);
-        try {
-            const latest = await this.#readStoredPerson();
-            if (latest !== undefined && latest.assertion === this.#stored.assertion) await deleteStoredCredential(this.#io);
-        } finally {
-            await release();
-        }
-        return createCredentialAuthRequired('signed_out');
+    /** Deletes the stored sign-in because its registration is over, if it is still the one this session holds. */
+    async #endSignIn(): Promise<void> {
+        await this.#whileStored(() => deleteStoredCredential(this.#io));
     }
 
-    /** Applies `change` to the stored record under the lock, if it is still this sign-in. */
-    async #updateStored(change: (stored: StoredPersonCredential) => StoredPersonCredential): Promise<void> {
+    /** Adds what was learned about the sign-in's organization to the stored record. */
+    async #updateStored(facts: Pick<StoredPersonCredential, 'workos_organization_id' | 'organization'>): Promise<void> {
+        await this.#whileStored(async (stored) => {
+            const updated: StoredPersonCredential = { ...stored, ...facts };
+            await writeStoredCredential(this.#io, { person: updated });
+            this.#adopt(updated);
+        });
+    }
+
+    /** Runs `change` under the lock, unless another process has rotated, replaced or ended this session's sign-in. */
+    async #whileStored<Result>(change: (stored: StoredPersonCredential) => Promise<Result>): Promise<void> {
         const release = await acquireCredentialLock(this.#io, this.#clock);
         try {
             const stored = await this.#readStoredPerson();
-            if (stored === undefined) return;
-            const updated = change(stored);
-            await writeStoredCredential(this.#io, { person: updated });
-            this.#adopt(updated);
+            if (stored?.refresh_token === this.#stored.refresh_token) await change(stored);
         } finally {
             await release();
         }
     }
 
-    #adopt(stored: StoredPersonCredential): void {
+    /** Continues with the sign-in found in the store, refusing one that is gone or acts in another organization. */
+    #adopt(stored: StoredPersonCredential | undefined): void {
+        if (stored === undefined) throw createCredentialAuthRequired('signed_out');
+        const organizationId = stored.workos_organization_id;
+        if (organizationId !== undefined && this.#organizationId !== undefined && organizationId !== this.#organizationId) {
+            throw createSwitchedElsewhere();
+        }
         this.#stored = stored;
         this.#rememberSecrets(stored);
     }
@@ -303,7 +340,7 @@ export class PersonCliSession implements CliSession {
         const result = await readStoredCredential(this.#io);
         if (result.status !== 'ok' || !('person' in result.credential)) return undefined;
         const person = result.credential.person;
-        return isSignedInAgainst(person, this) && person.authkit.issuer === this.#stored.authkit.issuer ? person : undefined;
+        return isSignInFor(person, this) && person.authkit.issuer === this.#stored.authkit.issuer ? person : undefined;
     }
 }
 
@@ -330,7 +367,7 @@ export async function resolveCliSession(dependencies: CliCommandDependencies): P
     if (result.status === 'error') throw createCredentialAuthRequired(result.reason);
     if ('api_key' in result.credential) throw createCredentialAuthRequired('legacy_api_key');
     const stored = result.credential.person;
-    if (!isSignedInAgainst(stored, origins)) throw createCredentialAuthRequired('other_origin');
+    if (!isSignInFor(stored, origins)) throw createCredentialAuthRequired('other_origin');
     // A sign-in is keyed by issuer too: with MODEM_AUTHKIT_DOMAIN naming another AuthKit, it is not this sign-in.
     const issuer = parseAuthkitDomain(io.env[MODEM_AUTHKIT_DOMAIN_ENVIRONMENT_VARIABLE]);
     if (issuer !== undefined && issuer.origin !== stored.authkit.issuer) throw createCredentialAuthRequired('other_origin');
@@ -344,52 +381,59 @@ export interface PersonSignIn {
     readonly identity: AgentIdentity;
 }
 
+/** The session a new sign-in runs with, and the sign-in it replaced, whose registration is still to be revoked. */
+export interface StoredSignIn {
+    readonly session: PersonCliSession;
+    readonly replaced: StoredPersonCredential | undefined;
+}
+
 /** Stores a just-completed claim, replacing whatever credential was there, under the refresh lock. */
 export async function storePersonSignIn(
     dependencies: CliCommandDependencies,
     origins: ModemOrigins,
     signIn: PersonSignIn,
-): Promise<PersonCliSession> {
-    const clock = dependencies.clock ?? SYSTEM_CLI_CLOCK;
+): Promise<StoredSignIn> {
+    const { io } = dependencies;
     const stored: StoredPersonCredential = {
-        app_origin: origins.appUrl.origin,
-        api_origin: origins.apiUrl.origin,
-        mcp_origin: origins.mcpUrl.origin,
+        ...describeSignInOrigins(origins),
         authkit: { ...signIn.authkit },
         email: signIn.email,
         assertion: signIn.identity.assertion,
         refresh_token: signIn.identity.refreshToken,
     };
-    const release = await acquireCredentialLock(dependencies.io, clock);
+    const release = await acquireCredentialLock(io, dependencies.clock ?? SYSTEM_CLI_CLOCK);
     try {
-        await writeStoredCredential(dependencies.io, { person: stored });
+        // Read under the lock: a refresh finishing now would leave an earlier reading with a retired token.
+        const previous = await readCredentialToEnd(io);
+        await writeStoredCredential(io, { person: stored });
+        const replaced = previous !== undefined && 'person' in previous ? previous.person : undefined;
+        return { session: new PersonCliSession(stored, origins, dependencies), replaced };
     } finally {
         await release();
     }
-    return new PersonCliSession(stored, origins, dependencies);
-}
-
-/** True when a stored sign-in was made against exactly the deployment this invocation addresses. */
-function isSignedInAgainst(stored: StoredPersonCredential, origins: ModemOrigins): boolean {
-    return (
-        stored.app_origin === origins.appUrl.origin &&
-        stored.api_origin === origins.apiUrl.origin &&
-        stored.mcp_origin === origins.mcpUrl.origin
-    );
 }
 
 /**
- * Refuses to attach a credential to a request for any origin but this deployment's API, dashboard or MCP
- * endpoint. Every authenticated request goes through a session's `fetch`, so this is the one place a bug or
- * a server-supplied URL could otherwise carry a token somewhere it does not belong. Returns the parsed URL.
+ * Refuses to attach a credential to a request for any origin but this deployment's API or MCP endpoint. Every
+ * authenticated request goes through a session's `fetch`, so this is the one place a bug or a server-supplied URL
+ * could otherwise carry a token somewhere it does not belong. Returns the parsed URL.
  */
 function assertCredentialDestination(input: Parameters<CliFetch>[0], origins: ModemOrigins): URL {
     const url = input instanceof Request ? new URL(input.url) : new URL(input);
-    if (url.origin === origins.apiUrl.origin || url.origin === origins.appUrl.origin || url.origin === origins.mcpUrl.origin) return url;
+    if (url.origin === origins.apiUrl.origin || url.origin === origins.mcpUrl.origin) return url;
     throw new CliExit('Refusing to send Modem credentials to an origin outside this deployment', 1, {
         code: 'CLI_CREDENTIAL_DESTINATION_REFUSED',
         safeDetails: { origin: url.origin },
     });
+}
+
+/** The stored sign-in now acts in another organization than this command started in; it was not used or changed. */
+function createSwitchedElsewhere(): CliExit {
+    return new CliExit(
+        'The stored sign-in was switched to another organization while this command was running, so the command stopped; run it again to act in the new one',
+        2,
+        { code: 'CLI_ORGANIZATION_CHANGED', nextStep: { action: 'check_status', argv: ['modem', 'auth', 'status'] } },
+    );
 }
 
 /** A refresh answered with a token for another organization than the one the person chose; nothing was adopted. */

@@ -1,10 +1,12 @@
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { readBoundedUtf8Chunks } from '../safety/bounded-text-input.ts';
-import type { CliCommandResult, CliIo, CliReadTextOptions } from './cli-io.ts';
+import { readBoundedBytes, readBoundedUtf8Chunks } from '../safety/bounded-text-input.ts';
+import type { CliCommandResult, CliInterruptSignal, CliIo, CliPathState, CliReadTextOptions } from './cli-io.ts';
 
 /** `HOME` shared by tests that need a stored credential to already exist on disk. */
 export const TEST_CLI_HOME = '/home/test';
+/** The machine name every test IO reports. */
+export const TEST_CLI_HOSTNAME = 'test-host';
 /** The stored API key `createAuthenticatedTestCliIo` writes under {@link TEST_CLI_HOME}. */
 export const TEST_CLI_API_KEY = 'modem_test_key';
 /** Where production resolves the credential file for {@link TEST_CLI_HOME}: `~/.modem/credentials.json`. */
@@ -36,8 +38,8 @@ export interface TestCliIo extends CliIo {
     readonly commands: TestCliCommandCall[];
     /** Questions `promptLine` asked, in order. */
     readonly prompts: string[];
-    /** Delivers Ctrl-C to every subscribed interrupt handler. */
-    interrupt(): void;
+    /** Delivers a signal (Ctrl-C by default) to every subscribed interrupt handler. */
+    interrupt(signal?: CliInterruptSignal): void;
 }
 
 /** Creates deterministic in-memory CLI IO with optional environment, files, and TTY modes. */
@@ -51,6 +53,10 @@ export function createTestCliIo(
         stderrIsTTY?: boolean;
         stdinIsTTY?: boolean;
         platform?: NodeJS.Platform;
+        /** The account's own home directory, used when `env` has no `HOME`. */
+        accountHome?: string;
+        /** Process ids `isProcessRunning` reports as gone. */
+        endedProcesses?: readonly number[];
         /** Scripted child processes. An unhandled command behaves like a missing binary. */
         runCommand?: TestCliCommandHandler;
         /** Answers returned by successive `promptLine` calls; once exhausted, stdin has ended. */
@@ -64,18 +70,30 @@ export function createTestCliIo(
     const commands: TestCliCommandCall[] = [];
     const prompts: string[] = [];
     const pendingAnswers = [...(options.answers ?? [])];
-    const interruptHandlers = new Set<() => void>();
+    const interruptHandlers = new Set<(signal: CliInterruptSignal) => void>();
     const currentDirectory = options.cwd ?? '/workspace';
     const files = new Map(
         Object.entries(options.files ?? {}).map(([filePath, contents]) => [normalizeTestPath(filePath, currentDirectory), contents]),
     );
     const links = new Map<string, string>();
+    const inspectPath = async (filePath: string): Promise<CliPathState> => {
+        const normalizedPath = normalizeTestPath(filePath, currentDirectory);
+        const linkTarget = links.get(normalizedPath);
+        if (linkTarget !== undefined) return { kind: 'symlink', target: linkTarget };
+        if (files.has(normalizedPath)) return { kind: 'other' };
+        // A directory exists here only implicitly, as the parent of a stored file or link.
+        if ([...files.keys(), ...links.keys()].some((entry) => entry.startsWith(`${normalizedPath}/`))) return { kind: 'directory' };
+        return { kind: 'missing' };
+    };
     return {
         env: options.env ?? {},
         stdoutIsTTY: options.stdoutIsTTY ?? false,
         stderrIsTTY: options.stderrIsTTY ?? false,
         stdinIsTTY: options.stdinIsTTY ?? false,
         platform: options.platform ?? 'linux',
+        hostname: TEST_CLI_HOSTNAME,
+        accountHomeDirectory: () => options.accountHome,
+        isProcessRunning: (processId) => options.endedProcesses?.includes(processId) !== true,
         stdout,
         stdoutBytes,
         stderr,
@@ -84,8 +102,8 @@ export function createTestCliIo(
         links,
         commands,
         prompts,
-        interrupt: () => {
-            for (const handler of interruptHandlers) handler();
+        interrupt: (signal = 'SIGINT') => {
+            for (const handler of interruptHandlers) handler(signal);
         },
         onInterrupt: (handler) => {
             interruptHandlers.add(handler);
@@ -105,14 +123,14 @@ export function createTestCliIo(
             return names.size === 0 ? undefined : [...names].sort();
         },
         cwd: () => currentDirectory,
-        inspectPath: async (filePath) => {
-            const normalizedPath = normalizeTestPath(filePath, currentDirectory);
-            const linkTarget = links.get(normalizedPath);
-            if (linkTarget !== undefined) return { kind: 'symlink', target: linkTarget };
-            if (files.has(normalizedPath)) return { kind: 'other' };
-            // A directory exists here only implicitly, as the parent of a stored file or link.
-            if ([...files.keys(), ...links.keys()].some((entry) => entry.startsWith(`${normalizedPath}/`))) return { kind: 'directory' };
-            return { kind: 'missing' };
+        inspectPath,
+        realPath: async (filePath) => {
+            // Only the last component can be a link here; a chain of links is followed to its end.
+            let current = normalizeTestPath(filePath, currentDirectory);
+            for (let target = links.get(current); target !== undefined; target = links.get(current)) {
+                current = path.resolve(path.dirname(current), target);
+            }
+            return (await inspectPath(current)).kind === 'missing' ? undefined : current;
         },
         mkdir: async () => undefined,
         createExclusiveFile: async (filePath, contents) => {
@@ -129,6 +147,15 @@ export function createTestCliIo(
         readStdin: async (readOptions) => {
             stdinReads.count += 1;
             return readTestText(options.stdin ?? '', readOptions);
+        },
+        readFileBytes: async (filePath, maximumBytes) => {
+            const contents = files.get(normalizeTestPath(filePath, currentDirectory));
+            if (contents === undefined) throw new Error(`Test file missing: ${filePath}`);
+            return readBoundedBytes(Readable.from([contents]), maximumBytes);
+        },
+        readStdinBytes: async (maximumBytes) => {
+            stdinReads.count += 1;
+            return readBoundedBytes(Readable.from([options.stdin ?? '']), maximumBytes);
         },
         removeFile: async (filePath) => {
             files.delete(normalizeTestPath(filePath, currentDirectory));
@@ -181,9 +208,33 @@ export function createTestCliIo(
         writeFile: async (filePath, contents) => {
             files.set(normalizeTestPath(filePath, currentDirectory), contents);
         },
+        stageFile: async (filePath) => {
+            const normalizedPath = normalizeTestPath(filePath, currentDirectory);
+            const chunks: Uint8Array[] = [];
+            return {
+                write: async (chunk) => {
+                    chunks.push(chunk.slice());
+                },
+                publish: async () => {
+                    if (files.has(normalizedPath) || links.has(normalizedPath)) return false;
+                    files.set(normalizedPath, Buffer.concat(chunks).toString('utf8'));
+                    return true;
+                },
+                discard: async () => undefined,
+            };
+        },
+        findUnwritableParent: async (filePath) => {
+            let parent = path.dirname(normalizeTestPath(filePath, currentDirectory));
+            while (parent !== path.dirname(parent)) {
+                if (files.has(parent)) return { path: parent, reason: 'not_a_directory' };
+                parent = path.dirname(parent);
+            }
+            return undefined;
+        },
         writeStdout: (text) => stdout.push(text),
         writeStdoutBytes: (bytes) => stdoutBytes.push(Uint8Array.from(bytes)),
         writeStderr: (text) => stderr.push(text),
+        flushOutput: async () => undefined,
     };
 }
 

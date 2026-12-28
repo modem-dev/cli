@@ -1,16 +1,33 @@
-import { spawn } from 'node:child_process';
-import { chmod, constants, lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+    chmod,
+    constants,
+    lstat,
+    mkdir,
+    open,
+    readdir,
+    readlink,
+    realpath,
+    rename,
+    rm,
+    rmdir,
+    symlink,
+    unlink,
+    writeFile,
+} from 'node:fs/promises';
+import { homedir, hostname } from 'node:os';
 import { createInterface, type Interface } from 'node:readline';
 import { InvalidArgumentError, type Command, type OutputConfiguration } from 'commander';
 import { z } from 'zod';
 import { pinProfileInPayload, pinProfileInProse } from '../auth/profile-argv.ts';
 import { getActiveProfile } from '../auth/profile-context.ts';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
-import type { CliCommandResult, CliIo, CliRunCommandOptions } from '../core/cli-io.ts';
-import { readCliWarnings, type CliWarning } from '../core/cli-warnings.ts';
+import type { CliCommandResult, CliInterruptSignal, CliIo, CliRunCommandOptions } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
-import { readBoundedUtf8Chunks, readUtf8FileWithLimit } from '../safety/bounded-text-input.ts';
+import { readBoundedBytes, readBoundedUtf8Chunks, readFileBytesWithLimit, readUtf8FileWithLimit } from '../safety/bounded-text-input.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
+import { createProcessOutput } from './process-output.ts';
+import { findUnwritableParent, stageFile } from './staged-file.ts';
 import { renderArgv, renderFailureText, renderGenericText } from './text-render.ts';
 
 const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl', 'text']);
@@ -70,21 +87,14 @@ export interface CliFailureEnvelope {
 }
 
 /**
- * The failure document as it leaves the CLI: this invocation's warnings attached, and every command it
- * names (`next_steps[].argv`, any `*_argv` in `details`, a backticked command in the message) pinned to the
- * active profile. Both the JSON envelope and the text a terminal shows are rendered from this.
+ * The failure document as it leaves the CLI: every command it names (`next_steps[].argv`, any `*_argv` in
+ * `details`, a backticked command in the message) is pinned to the active profile. Both the JSON envelope and
+ * the text a terminal shows are rendered from this.
  */
-export function createOutgoingCliFailureEnvelope(io: CliIo, error: CliExit): CliFailureEnvelope {
+function createOutgoingCliFailureEnvelope(io: CliIo, error: CliExit): CliFailureEnvelope {
     const profile = getActiveProfile(io);
-    const envelope = pinProfileInPayload(createCliFailureEnvelope(error, readCliWarnings(io)), profile);
+    const envelope = pinProfileInPayload(createCliFailureEnvelope(error), profile);
     return { ...envelope, error: { ...envelope.error, message: pinProfileInProse(envelope.error.message, profile) } };
-}
-
-/** Adds this invocation's warnings to a result's metadata as `warnings`; metadata is unchanged when there are none. */
-export function withCliWarnings(io: CliIo, meta: Readonly<CliSuccessMeta>): Readonly<CliSuccessMeta> {
-    const warnings = readCliWarnings(io);
-    if (warnings.length === 0) return meta;
-    return { ...meta, warnings: warnings.map(({ code, message }) => ({ code, message })) };
 }
 
 /** Builds the complete success document before projection, hashing, or output-file handling. */
@@ -93,7 +103,7 @@ export function createCliSuccessEnvelope<Data>(data: Data, meta: Readonly<CliSuc
 }
 
 /** Builds the complete failure document before stream-specific output routing. */
-export function createCliFailureEnvelope(error: CliExit, warnings: readonly CliWarning[] = []): CliFailureEnvelope {
+export function createCliFailureEnvelope(error: CliExit): CliFailureEnvelope {
     const safeDetailsResult = cliProtocolObjectSchema.safeParse(error.safeDetails);
     const safeValueResult = cliProtocolValueSchema.safeParse(error.safeDetails);
     const details: CliProtocolObject = safeDetailsResult.success
@@ -110,7 +120,6 @@ export function createCliFailureEnvelope(error: CliExit, warnings: readonly CliW
     if (error.status !== undefined) meta.status = error.status;
     if (error.requestId !== undefined) meta.request_id = error.requestId;
     if (error.retryAfter !== undefined) meta.retry_after = error.retryAfter;
-    if (warnings.length > 0) meta.warnings = warnings.map(({ code, message }) => ({ code, message }));
 
     const envelope: CliFailureEnvelope = {
         protocol_version: '1',
@@ -152,40 +161,59 @@ export function createCliResponseMeta(
 /** The line reader `promptLine` opened on stdin, kept so the entrypoint can release stdin when the command ends. */
 let promptLines: Interface | undefined;
 
-/** Releases stdin after prompting, so an interactive command does not keep the process alive. */
+/** Releases stdin once the command has ended, so a read nobody waits for any more does not keep the process alive. */
 export function closeProcessCliPrompts(): void {
     promptLines?.close();
     promptLines = undefined;
-    process.stdin.pause();
+    process.stdin.destroy();
 }
 
-/** Creates the sole process-backed IO implementation and handles asynchronous stdout pipe closure. */
+/** Creates the sole process-backed IO implementation; `onBrokenPipe` is called when the reader of stdout has gone away. */
 export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
     let stdinPromise: Promise<string> | undefined;
     let promptLineIterator: AsyncIterator<string> | undefined;
-    for (const stream of [process.stdout, process.stderr]) {
-        stream.on('error', (error: NodeJS.ErrnoException) => {
-            if (error.code === 'EPIPE') {
-                onBrokenPipe();
-                return;
-            }
-            throw error;
-        });
-    }
+    const stdout = createProcessOutput(process.stdout.fd, process.stdout, onBrokenPipe);
+    // Progress nobody reads is no reason to stop a command whose result still has a reader.
+    const stderr = createProcessOutput(process.stderr.fd, process.stderr, () => undefined);
     const processIo: CliIo = {
         env: process.env,
         stdoutIsTTY: Boolean(process.stdout.isTTY),
         stderrIsTTY: Boolean(process.stderr.isTTY),
         stdinIsTTY: Boolean(process.stdin.isTTY),
         platform: process.platform,
+        hostname: hostname(),
+        accountHomeDirectory: () => {
+            try {
+                return homedir() || undefined;
+            } catch {
+                // An account the system has no record of, as in a container run under an arbitrary user id.
+                return undefined;
+            }
+        },
+        isProcessRunning: (processId) => {
+            try {
+                // Signal 0 is delivered to nobody; it only reports whether the process exists.
+                return process.kill(processId, 0);
+            } catch (error) {
+                return !(error instanceof Error && 'code' in error && error.code === 'ESRCH');
+            }
+        },
         cwd: () => process.cwd(),
         inspectPath: async (path) => {
             try {
                 const stats = await lstat(path);
                 if (stats.isSymbolicLink()) return { kind: 'symlink', target: await readlink(path) };
-                return { kind: stats.isDirectory() ? 'directory' : 'other' };
+                return stats.isDirectory() ? { kind: 'directory' } : { kind: 'other', mode: stats.mode & 0o777 };
             } catch (error) {
                 if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return { kind: 'missing' };
+                throw error;
+            }
+        },
+        realPath: async (path) => {
+            try {
+                return await realpath(path);
+            } catch (error) {
+                if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined;
                 throw error;
             }
         },
@@ -203,6 +231,8 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
                 throw error;
             }
             try {
+                // The mode given to `open` is reduced by the umask.
+                if (options?.mode !== undefined) await handle.chmod(options.mode);
                 await handle.writeFile(contents, 'utf8');
             } finally {
                 await handle.close();
@@ -210,14 +240,24 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             return true;
         },
         readFile: (path, options) => readUtf8FileWithLimit(path, options),
+        readFileBytes: (path, maximumBytes) => readFileBytesWithLimit(path, maximumBytes),
+        readStdinBytes: (maximumBytes) => readBoundedBytes(process.stdin, maximumBytes),
         onInterrupt: (handler) => {
-            process.on('SIGINT', handler);
-            return () => {
-                process.off('SIGINT', handler);
+            const unsubscribe = (): void => {
+                process.off('SIGINT', onSignal);
+                process.off('SIGTERM', onSignal);
             };
+            // Unsubscribing first restores the signals' own effect: the next one ends the process.
+            const onSignal = (signal: CliInterruptSignal): void => {
+                unsubscribe();
+                handler(signal);
+            };
+            process.on('SIGINT', onSignal);
+            process.on('SIGTERM', onSignal);
+            return unsubscribe;
         },
         promptLine: async (question) => {
-            process.stderr.write(question);
+            stderr.write(question);
             promptLines ??= createInterface({ input: process.stdin, terminal: false });
             promptLineIterator ??= promptLines[Symbol.asyncIterator]();
             const next = await promptLineIterator.next();
@@ -249,11 +289,22 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
             await writeFile(path, contents, { encoding: 'utf8', mode: options?.mode });
             if (options?.mode !== undefined) await chmod(path, options.mode);
         },
-        writeStdout: (text) => process.stdout.write(text),
-        writeStdoutBytes: (bytes) => process.stdout.write(bytes),
-        writeStderr: (text) => process.stderr.write(text),
+        stageFile,
+        findUnwritableParent,
+        writeStdout: (text) => stdout.write(text),
+        writeStdoutBytes: (bytes) => stdout.write(bytes),
+        writeStderr: (text) => stderr.write(text),
+        flushOutput: async () => {
+            await stdout.flush();
+            await stderr.flush();
+        },
     };
     return processIo;
+}
+
+/** True for the IO object the real process runs on, which selects the real filesystem's no-follow implementation. */
+export function isProcessBackedCliIo(io: CliIo): boolean {
+    return io.env === process.env;
 }
 
 /** Preserves the legacy unbounded stdin behavior for callers that do not opt into a byte limit. */
@@ -303,10 +354,15 @@ function runChildProcess(
     options?: CliRunCommandOptions,
 ): Promise<CliCommandResult> {
     return new Promise((resolve) => {
-        const child = spawn(command, [...args], {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            env: { ...(options?.env ?? environment) },
-        });
+        let child: ChildProcessWithoutNullStreams;
+        try {
+            child = spawn(command, [...args], { stdio: 'pipe', env: { ...(options?.env ?? environment) } });
+        } catch (error) {
+            // Some failures to start are thrown instead of emitted, such as an argument holding a null byte.
+            const errorCode = error instanceof Error && 'code' in error ? String(error.code) : undefined;
+            resolve({ code: null, stdout: '', stderr: '', termination: 'spawn_error', errorCode });
+            return;
+        }
         let stdout = '';
         let stderr = '';
         let stdoutBytes = 0;
@@ -402,21 +458,6 @@ async function chmodDirectoryDescriptor(directoryPath: string, mode: number): Pr
     }
 }
 
-/** Writes a successful native response body to stdout without informational stderr. */
-export function writeSuccessfulCliResponse(io: CliIo, response: CliHttpResponse, format: CliOutputFormat | undefined): void {
-    const pretty = format === 'pretty' || format === 'text' || (format === undefined && io.stdoutIsTTY);
-    let body = response.rawText;
-    if (pretty && response.parsedBody !== undefined && response.parsedBody !== null) {
-        body = JSON.stringify(response.parsedBody, null, 2);
-    } else if ((format === 'json' || format === 'jsonl') && response.parsedBody !== undefined && response.parsedBody !== null) {
-        body = JSON.stringify(response.parsedBody);
-    }
-    if (body) {
-        const renderedBody = io.stdoutIsTTY ? renderTerminalSafeText(body, { preserveLineFeeds: true }) : body;
-        io.writeStdout(`${renderedBody.replace(/(?:\r?\n)+$/u, '')}\n`);
-    }
-}
-
 /** Writes native response bytes to a pipe, while making terminal control sequences inert for a TTY. */
 export function writeRawCliResponseBody(io: CliIo, response: CliHttpResponse): void {
     if (io.stdoutIsTTY) {
@@ -430,7 +471,7 @@ export function writeRawCliResponseBody(io: CliIo, response: CliHttpResponse): v
 /** Resolves the `--json` alias into `--format json` as a `preAction` hook, refusing a conflicting `--format`. */
 export function applyJsonFormatAlias(actionCommand: Command): void {
     if (actionCommand.getOptionValue('json') !== true) return;
-    const format = actionCommand.getOptionValue('format');
+    const format: unknown = actionCommand.getOptionValue('format');
     if (format !== undefined && format !== 'json') {
         throw new CliExit('--json cannot be combined with a different --format value', 3, {
             code: 'CLI_OUTPUT_FORMAT_CONFLICT',
@@ -453,7 +494,7 @@ export function writeCliSuccess<Data>(io: CliIo, data: Data, meta: Readonly<CliS
         writeCliText(io, renderGenericText(toCliProtocolValue(pinned)));
         return;
     }
-    writeJsonPayload(io, createCliSuccessEnvelope(pinned, withCliWarnings(io, meta)), effectiveFormat);
+    writeJsonPayload(io, createCliSuccessEnvelope(pinned, meta), effectiveFormat);
 }
 
 /**

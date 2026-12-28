@@ -8,6 +8,7 @@ import {
     type TestCliClock,
 } from '../auth/test-person-session.ts';
 import { runModemCli } from '../cli.ts';
+import { CliInterrupted } from '../core/interruption.ts';
 import { createTestCliIo, TEST_CLI_CREDENTIAL_PATH, TEST_CLI_HOME, type TestCliIo } from '../core/test-cli-io.ts';
 import { cliProtocolValueSchema, type CliProtocolObject, type CliProtocolValue } from '../output/cli-output.ts';
 import { FakeModem } from './fake-modem.ts';
@@ -33,7 +34,9 @@ const envelopeSchema = z.object({
 /** What one in-process invocation produced. */
 export interface CliRunResult {
     readonly exitCode: number;
+    /** What reached stdout, decoded; `stdoutBytes` holds what a raw response wrote, undecoded. */
     readonly stdout: string;
+    readonly stdoutBytes: Buffer;
     readonly stderr: string;
     /** Parses stdout as the JSON envelope; fails the test when it is not one. */
     envelope(): z.infer<typeof envelopeSchema>;
@@ -66,7 +69,7 @@ export interface CliHarnessOptions {
 export function createCliHarness(options: CliHarnessOptions = {}): CliHarness {
     const fake = new FakeModem();
     const clock = createTestClock(TEST_CLOCK_START_MS);
-    fake.now = clock.now;
+    fake.now = () => clock.now();
     fake.authkitIssuer = TEST_AUTHKIT_ISSUER;
     let files = { ...options.io?.files };
     if (options.signedIn !== false) {
@@ -98,13 +101,20 @@ export function createCliHarness(options: CliHarnessOptions = {}): CliHarness {
         },
         run: async (...argv) => {
             const stdoutStart = io.stdout.length;
+            const stdoutBytesStart = io.stdoutBytes.length;
             const stderrStart = io.stderr.length;
-            const exitCode = await runModemCli(argv, { io, fetchImplementation: fake.fetch, clock });
-            const stdout = io.stdout.slice(stdoutStart).join('');
+            // As `src/index.ts` does for the process: a signal aborts the run it arrives in.
+            const interruption = new AbortController();
+            const stopListening = io.onInterrupt((signal) => interruption.abort(new CliInterrupted(signal)));
+            const exitCode = await runModemCli(argv, { io, fetchImplementation: fake.fetch, clock, signal: interruption.signal });
+            stopListening();
+            const stdoutBytes = Buffer.concat(io.stdoutBytes.slice(stdoutBytesStart));
+            const stdout = io.stdout.slice(stdoutStart).join('') + stdoutBytes.toString('utf8');
             const envelope = (): z.infer<typeof envelopeSchema> => envelopeSchema.parse(JSON.parse(stdout));
             return {
                 exitCode,
                 stdout,
+                stdoutBytes,
                 stderr: io.stderr.slice(stderrStart).join(''),
                 envelope,
                 data: () => z.record(z.string(), cliProtocolValueSchema).parse(envelope().data),

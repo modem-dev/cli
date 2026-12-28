@@ -58,8 +58,6 @@ describe('idempotent mutation executor', () => {
             {
                 status: 201,
                 headers: new Headers({ 'Request-Id': 'req_applied', 'Retry-After': '5' }),
-                rawText: '{}',
-                parsedBody: {},
             },
             'same-key',
         );

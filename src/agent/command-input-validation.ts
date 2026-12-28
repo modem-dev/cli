@@ -27,45 +27,8 @@ addFormats(ajv, {
     formats: ['date-time', 'email', 'uri', 'uuid'],
 });
 
-/** Semantic-search inputs kept in the catalog schema but not yet a supported public capability. */
-const UNAVAILABLE_SEMANTIC_SEARCH_FIELDS = ['embeddingSearch', 'minSimilarity'];
-
-/** Reads the declared property names of an object JSON Schema without asserting the schema's runtime shape. */
-const declaredPropertiesSchema = z.object({ properties: z.record(z.string(), z.unknown()).optional() });
-
-/** True only for the operation whose catalog schema carries the semantic-search fields (the topic-list schema). */
-function schemaDeclaresSemanticSearch(inputSchema: AgentCommandDefinition['inputSchema']): boolean {
-    const parsed = declaredPropertiesSchema.safeParse(inputSchema);
-    const properties = parsed.success ? parsed.data.properties : undefined;
-    if (properties === undefined) return false;
-    return UNAVAILABLE_SEMANTIC_SEARCH_FIELDS.some((field) => Object.hasOwn(properties, field));
-}
-
-/**
- * Rejects semantic-search inputs locally, before authentication or any network access.
- *
- * The catalog topic-list schema still carries `embeddingSearch`, `minSimilarity`, and a `similarity` sort so the
- * contract stays faithful to the OpenAPI document, but the capability is not yet supported, so these are refused
- * with a stable unavailable-capability error rather than sent. The check is scoped to the operation whose schema
- * declares these fields; every other command reaches its own schema-validation result.
- */
-function assertSemanticSearchUnavailable(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): void {
-    if (input === undefined) return;
-    if (!schemaDeclaresSemanticSearch(definition.inputSchema)) return;
-    const unavailable = UNAVAILABLE_SEMANTIC_SEARCH_FIELDS.filter((field) => Object.hasOwn(input, field));
-    const sortByResult = z.string().safeParse(input.sortBy);
-    if (sortByResult.success && sortByResult.data === 'similarity') unavailable.push('sortBy=similarity');
-    if (unavailable.length === 0) return;
-    throw new CliExit(`Semantic search is not an available capability for ${definition.command}`, 3, {
-        code: 'CLI_CAPABILITY_UNAVAILABLE',
-        safeDetails: { capability: 'semantic_search', fields: unavailable },
-        nextStep: describeCommandNextStep(definition),
-    });
-}
-
 /** Validates command input against the exact JSON Schema carried by the public OpenAPI document. */
 export function assertAgentCommandInput(definition: AgentCommandDefinition, input: AgentJsonObject | undefined): void {
-    assertSemanticSearchUnavailable(definition, input);
     const validator = getCommandInputValidator(definition);
     const candidate = input ?? {};
     const schemaValid = validator(candidate);
@@ -77,7 +40,6 @@ export function assertAgentCommandInput(definition: AgentCommandDefinition, inpu
     if (!schemaValid) {
         throwInputValidationFailure(definition, schemaErrors.map(toCliFieldIssue));
     }
-    if (semanticIssues.length > 0) throwInputValidationFailure(definition, semanticIssues);
 }
 
 /** Identifies generated combinator errors that an operation-specific semantic issue can explain more concisely. */
@@ -158,18 +120,25 @@ function getCommandPathValidator(definition: AgentCommandDefinition, schema: Age
     return validator;
 }
 
-/** Builds the input validator for one command, closing generated mutation objects first. */
+/** Builds the input validator for one command. */
 function compileCommandInputValidator(definition: AgentCommandDefinition): ValidateFunction {
+    return compileCatalogSchema(getEnforcedInputSchema(definition), `Command input schema cannot be compiled for ${definition.command}`);
+}
+
+/**
+ * The JSON Schema `--input` is checked against, which `modem describe` shows.
+ *
+ * A request body is the spec's schema with every object that lists its properties closed, so a misspelled
+ * field is refused instead of silently dropped by the server.
+ */
+export function getEnforcedInputSchema(definition: AgentCommandDefinition): AgentJsonObject {
     const schemaResult = agentJsonObjectSchema.safeParse(definition.inputSchema);
     if (!schemaResult.success) {
         throw new CliExit(`Command input schema is invalid for ${definition.command}`, 1, {
             code: 'CLI_CATALOG_INVALID',
         });
     }
-    const closedSchemaResult = agentJsonObjectSchema.safeParse(closeGeneratedMutationObjectSchemas(schemaResult.data));
-    const validationSchema =
-        definition.sideEffect === 'mutation' && closedSchemaResult.success ? closedSchemaResult.data : schemaResult.data;
-    return compileCatalogSchema(validationSchema, `Command input schema cannot be compiled for ${definition.command}`);
+    return definition.inputDestination === 'body' ? closeObjectSchema(schemaResult.data) : schemaResult.data;
 }
 
 /** Builds the positional path validator for one command. */
@@ -188,7 +157,11 @@ function compileCatalogSchema(schema: AgentJsonObject, message: string): Validat
     try {
         return ajv.compile(schema);
     } catch (cause) {
-        throw new CliExit(message, 1, { code: 'CLI_CATALOG_INVALID', cause });
+        throw new CliExit(message, 1, {
+            code: 'CLI_CATALOG_INVALID',
+            safeDetails: { reason: cause instanceof Error ? cause.message : 'the schema was refused' },
+            cause,
+        });
     }
 }
 
@@ -211,22 +184,59 @@ function toCliFieldIssue(issue: ErrorObject): CliFieldIssue {
     };
 }
 
-/**
- * Closes every generated mutation object that declares properties. Zod's OpenAPI conversion can temporarily omit
- * `additionalProperties: false`; mutation commands must still reject misspelled fields instead of silently dropping them.
- */
-function closeGeneratedMutationObjectSchemas(value: AgentJsonValue): AgentJsonValue {
-    const arrayResult = agentJsonArraySchema.safeParse(value);
-    if (arrayResult.success) return arrayResult.data.map(closeGeneratedMutationObjectSchemas);
+/** Keywords whose value maps names to schemas, holds one schema or a list of them, each for a value of its own. */
+const SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set(['properties', 'patternProperties', '$defs']);
+const NESTED_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set(['items', 'prefixItems', 'additionalProperties']);
+/** Keywords listing alternative schemas for the same value. */
+const ALTERNATIVE_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set(['anyOf', 'oneOf']);
+/** Keywords that describe an object's properties, or schemas that may add to them. */
+const OBJECT_SHAPE_KEYWORDS = [
+    'properties',
+    'patternProperties',
+    'additionalProperties',
+    'unevaluatedProperties',
+    'allOf',
+    'anyOf',
+    'oneOf',
+    'if',
+    'dependentSchemas',
+    '$ref',
+] as const;
 
-    const recordResult = agentJsonObjectSchema.safeParse(value);
-    if (!recordResult.success) return value;
-    const transformed = Object.fromEntries(
-        Object.entries(recordResult.data).map(([key, nestedValue]) => [key, closeGeneratedMutationObjectSchemas(nestedValue)]),
+/**
+ * Refuses undeclared properties wherever one schema alone lists an object's properties.
+ *
+ * An object several schemas describe together, as the parts of an `allOf` do, stays as declared: closing one
+ * part would refuse the properties the others add. So does an object that says itself what else it takes.
+ */
+function closeObjectSchema(schema: AgentJsonObject): AgentJsonObject {
+    const shapeKeywords = OBJECT_SHAPE_KEYWORDS.filter((keyword) => Object.hasOwn(schema, keyword));
+    const hasOneShape = shapeKeywords.length === 1;
+    const closed = Object.fromEntries(
+        Object.entries(schema).map(([keyword, value]) => {
+            if (SCHEMA_MAP_KEYWORDS.has(keyword)) return [keyword, closeSchemaMap(value)];
+            const isNested = NESTED_SCHEMA_KEYWORDS.has(keyword) || (hasOneShape && ALTERNATIVE_SCHEMA_KEYWORDS.has(keyword));
+            return [keyword, isNested ? closeNestedSchema(value) : value];
+        }),
     );
-    const propertiesResult = agentJsonObjectSchema.safeParse(recordResult.data.properties);
-    if (recordResult.data.type === 'object' && propertiesResult.success) transformed.additionalProperties = false;
-    return transformed;
+    return hasOneShape && shapeKeywords[0] === 'properties' && schema.type === 'object'
+        ? { ...closed, additionalProperties: false }
+        : closed;
+}
+
+/** Closes each schema of a name-to-schema map. */
+function closeSchemaMap(value: AgentJsonValue): AgentJsonValue {
+    const mapResult = agentJsonObjectSchema.safeParse(value);
+    if (!mapResult.success) return value;
+    return Object.fromEntries(Object.entries(mapResult.data).map(([name, schema]) => [name, closeNestedSchema(schema)]));
+}
+
+/** Closes one schema or a list of them; `true` and `false` are schemas with nothing to close. */
+function closeNestedSchema(value: AgentJsonValue): AgentJsonValue {
+    const listResult = agentJsonArraySchema.safeParse(value);
+    if (listResult.success) return listResult.data.map(closeNestedSchema);
+    const schemaResult = agentJsonObjectSchema.safeParse(value);
+    return schemaResult.success ? closeObjectSchema(schemaResult.data) : value;
 }
 
 /** Returns operation-level input safety issues that remain enforced when a generated schema is temporarily permissive. */
@@ -291,11 +301,6 @@ export function collectAgentOperationSemanticIssues(operationId: string, input: 
         }
     }
 
-    const createIdentityFields = getCreateOperationIdentityFields(operationId);
-    if (createIdentityFields !== undefined) {
-        collectDuplicateCreateIdentifierIssues(input, createIdentityFields, issues);
-    }
-
     const mergeFields = getMergeOperationFields(operationId);
     if (mergeFields !== undefined) {
         collectMergeIdentifierIssues(input, mergeFields.sourceField, mergeFields.targetField, issues);
@@ -350,56 +355,6 @@ function hasEffectiveMutationValue(value: AgentJsonValue): boolean {
     const recordResult = agentJsonObjectSchema.safeParse(value);
     if (!recordResult.success) return true;
     return Object.values(recordResult.data).some(hasEffectiveMutationValue);
-}
-
-interface CreateOperationIdentityFields {
-    readonly collectionField: string;
-    readonly identifierFields: readonly string[];
-}
-
-/** Maps batch create operations onto the stable identifiers required to bind their response rows. */
-function getCreateOperationIdentityFields(operationId: string): CreateOperationIdentityFields | undefined {
-    switch (operationId) {
-        case 'companies.createCompanies':
-            return { collectionField: 'companies', identifierFields: ['domain', 'name'] };
-        case 'people.createPeople':
-            return { collectionField: 'people', identifierFields: ['displayName'] };
-        default:
-            return undefined;
-    }
-}
-
-/** Rejects duplicate create identifiers before the server applies a batch that cannot be safely rebound for recovery. */
-function collectDuplicateCreateIdentifierIssues(
-    input: AgentJsonObject,
-    fields: CreateOperationIdentityFields,
-    issues: CliFieldIssue[],
-): void {
-    const itemsResult = agentJsonArraySchema.safeParse(input[fields.collectionField]);
-    if (!itemsResult.success) return;
-
-    const firstIndexByIdentifier = new Map<string, number>();
-    for (const [index, item] of itemsResult.data.entries()) {
-        const itemResult = agentJsonObjectSchema.safeParse(item);
-        if (!itemResult.success) continue;
-        const identifiersResult = z.array(z.string()).safeParse(fields.identifierFields.map((field) => itemResult.data[field]));
-        if (!identifiersResult.success) continue;
-
-        const identifierKey = JSON.stringify(identifiersResult.data);
-        const firstIndex = firstIndexByIdentifier.get(identifierKey);
-        if (firstIndex === undefined) {
-            firstIndexByIdentifier.set(identifierKey, index);
-            continue;
-        }
-
-        const identifierDescription =
-            fields.identifierFields.length === 1 ? fields.identifierFields[0] : `${fields.identifierFields.join(' and ')} tuple`;
-        issues.push({
-            path: `/${fields.collectionField}/${index}`,
-            message: `Create entries must use a unique ${identifierDescription}; duplicates /${fields.collectionField}/${firstIndex}`,
-            code: 'duplicate_create_identifier',
-        });
-    }
 }
 
 /** Maps the three canonical merge operations onto their resource-specific identifier fields. */

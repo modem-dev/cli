@@ -3,12 +3,14 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { onTestFinished } from 'vitest';
 import { z } from 'zod';
-import { CliExit } from '../core/cli-errors.ts';
+import { runModemCli } from '../cli.ts';
+import { type CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import { createTestCliIo } from '../core/test-cli-io.ts';
 import { createProcessCliIo, directoryLinkType } from '../output/cli-output.ts';
 import { MODEM_CLI_SKILL_PATH, MODEM_CLI_VERSION } from '../package-assets.ts';
 import { createModemCliCommand } from '../program.ts';
+import { createCliHarness } from '../testing/cli-harness.ts';
 import { SKILL_COPY_MARKER_FILE } from './skill-copy.ts';
 
 const skillInstallReceiptSchema = z
@@ -18,14 +20,13 @@ const skillInstallReceiptSchema = z
         data: z
             .object({
                 installed: z.boolean(),
-                repaired: z.boolean().optional(),
                 path: z.string(),
                 canonical_path: z.string(),
             })
-            .passthrough(),
+            .loose(),
         meta: z.object({ operation_id: z.literal('skill.install') }),
     })
-    .passthrough();
+    .loose();
 
 describe('modem skill', () => {
     it('prints the canonical package-owned skill path without auth or network access', async () => {
@@ -117,8 +118,11 @@ describe('modem skill', () => {
         } satisfies Partial<CliExit>);
     });
 
-    it('reports but refuses to automatically repair a stale link', async () => {
-        const io = createTestCliIo({ cwd: '/repo' });
+    it('reports but refuses to replace a link to something else that exists', async () => {
+        const io = createTestCliIo({
+            cwd: '/repo',
+            files: { '/usr/local/lib/node_modules/@modem-dev/cli-0.0.1/skills/modem-cli/SKILL.md': 'other' },
+        });
         const installPath = '/repo/.agents/skills/modem-cli';
         const previousTarget = '/usr/local/lib/node_modules/@modem-dev/cli-0.0.1/skills/modem-cli';
         io.links.set(installPath, previousTarget);
@@ -136,29 +140,41 @@ describe('modem skill', () => {
         expect(io.links.get(installPath)).toBe(previousTarget);
     });
 
+    it.each([
+        [[], 'copied'],
+        [['--link'], 'linked'],
+    ] as const)('install %j repairs a link that points at nothing', async (method, status) => {
+        const harness = createCliHarness();
+        const installPath = '/home/test/.claude/skills/modem-cli';
+        harness.io.links.set(installPath, '/old/npx-cache/skills/modem-cli');
+
+        const before = await harness.run('skill', 'status', '--json');
+        const installed = await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude', ...method);
+
+        expect(before.data()).toMatchObject({ hosts: { claude: { user: { status: 'stale_link', target_missing: true } } } });
+        expect(installed.data()).toMatchObject({ installed: true, status, previous_status: 'stale_link' });
+        expect([...harness.io.links.values()]).toEqual(status === 'linked' ? [MODEM_CLI_SKILL_PATH] : []);
+    });
+
     it('preserves a non-link substituted concurrently for the inspected stale link', async () => {
         const io = createTestCliIo({ cwd: '/repo' });
         const installPath = '/repo/.agents/skills/modem-cli';
         const staleTarget = '/old/modem-cli';
-        const originalInspectPath = io.inspectPath;
         io.links.set(installPath, staleTarget);
-        let substituted = false;
         const racingIo = {
             ...io,
-            inspectPath: async (candidatePath: string) => {
-                const state = await originalInspectPath(candidatePath);
-                if (!substituted && candidatePath === installPath) {
-                    substituted = true;
+            renameFile: async (from: string, to: string) => {
+                if (from === installPath) {
                     io.links.delete(installPath);
                     io.files.set(installPath, 'concurrent owner content');
                 }
-                return state;
+                await io.renameFile(from, to);
             },
         };
         const command = createModemCliCommand({ io: racingIo, fetchImplementation: async () => new Response() });
 
         await expect(command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link'])).rejects.toMatchObject({
-            code: 'CLI_SKILL_STALE_LINK_REPAIR_REFUSED',
+            code: 'CLI_SKILL_INSTALL_CONFLICT',
         } satisfies Partial<CliExit>);
         expect(io.files.get(installPath)).toBe('concurrent owner content');
         expect(io.links.has(installPath)).toBe(false);
@@ -200,36 +216,60 @@ describe('modem skill', () => {
         });
     });
 
-    it.each([[[]], [['--link']]])('refuses install %j when a parent directory is a symlink', async (method: string[]) => {
-        const root = await mkdtemp(path.join(tmpdir(), 'modem-skill-parent-link-'));
+    it.each([[[]], [['--link']]])('installs %j for a person whose HOME and agent directory are links', async (method: string[]) => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-skill-linked-home-'));
         onTestFinished(async () => rm(root, { recursive: true, force: true }));
-        const realAgents = path.join(root, 'real-agents');
-        const project = path.join(root, 'project');
-        await mkdir(path.join(realAgents, 'skills'), { recursive: true });
-        await mkdir(project, { recursive: true });
-        await symlink(realAgents, path.join(project, '.agents'), directoryLinkType(process.platform));
-        const installPath = path.join(project, '.agents', 'skills', 'modem-cli');
-
-        const processIo = createProcessCliIo(() => undefined);
-        const stdout: string[] = [];
-        const io = {
-            ...processIo,
-            cwd: () => project,
-            writeStdout: (text: string) => stdout.push(text),
-        };
-        const command = () => createModemCliCommand({ io, fetchImplementation: async () => new Response() });
-
-        await expect(command().parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', ...method])).rejects.toMatchObject({
-            code: 'CLI_FS_ANCESTOR_SYMLINK_REJECTED',
-        } satisfies Partial<CliExit>);
-        await expect(lstat(installPath)).rejects.toMatchObject({ code: 'ENOENT' });
-        expect(await readdir(realAgents)).toEqual(['skills']);
-
-        stdout.length = 0;
-        await command().parseAsync(['node', 'modem', 'skill', 'status', '--json']);
-        expect(JSON.parse(stdout.join(''))).toMatchObject({
-            data: { installations: { project: { path: installPath, status: 'missing' } } },
+        const dotfiles = path.join(root, 'dotfiles', 'claude');
+        const realHome = path.join(root, 'real-home');
+        const home = path.join(root, 'home');
+        await mkdir(dotfiles, { recursive: true });
+        await mkdir(realHome);
+        await symlink(realHome, home, directoryLinkType(process.platform));
+        await symlink(dotfiles, path.join(home, '.claude'), directoryLinkType(process.platform));
+        vi.stubEnv('HOME', home);
+        onTestFinished(() => {
+            vi.unstubAllEnvs();
         });
+        const stdout: string[] = [];
+        const io: CliIo = {
+            ...createProcessCliIo(() => undefined),
+            cwd: () => root,
+            writeStdout: (text) => stdout.push(text),
+        };
+        const run = async (...argv: string[]) =>
+            createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync(['node', 'modem', 'skill', ...argv]);
+
+        await run('install', '--scope', 'user', '--host', 'claude', ...method);
+        expect(await readFile(path.join(dotfiles, 'skills', 'modem-cli', 'SKILL.md'), 'utf8')).toContain('Modem CLI');
+
+        await run('uninstall', '--scope', 'user', '--host', 'claude');
+        expect(await readdir(dotfiles)).toEqual(['skills']);
+        expect(await readdir(path.join(dotfiles, 'skills'))).toEqual([]);
+    });
+
+    it('does not take a relative link beneath a linked directory for a broken one', async () => {
+        const root = await mkdtemp(path.join(tmpdir(), 'modem-skill-relative-'));
+        onTestFinished(async () => rm(root, { recursive: true, force: true }));
+        const project = path.join(root, 'project');
+        const agents = path.join(root, 'elsewhere', 'agents');
+        await mkdir(path.join(agents, 'skills'), { recursive: true });
+        await mkdir(path.join(root, 'elsewhere', 'mine'));
+        await mkdir(project);
+        await symlink(agents, path.join(project, '.agents'), directoryLinkType(process.platform));
+        // Leads to `elsewhere/mine` from the directory it is really in; read against the project it leads nowhere.
+        await symlink(path.join('..', '..', 'mine'), path.join(agents, 'skills', 'modem-cli'));
+        const io: CliIo = { ...createProcessCliIo(() => undefined), cwd: () => project };
+
+        await expect(
+            createModemCliCommand({ io, fetchImplementation: async () => new Response() }).parseAsync([
+                'node',
+                'modem',
+                'skill',
+                'install',
+                '--scope',
+                'project',
+            ]),
+        ).rejects.toMatchObject({ code: 'CLI_SKILL_STALE_LINK_REPAIR_REFUSED' });
     });
 
     it('treats equivalent lexical link targets as linked by real identity', async () => {
@@ -261,7 +301,7 @@ describe('modem skill', () => {
 
         stdout.length = 0;
         await command.parseAsync(['node', 'modem', 'skill', 'install', '--scope', 'project', '--link']);
-        expect(JSON.parse(stdout.join(''))).toMatchObject({ data: { installed: false, repaired: false, status: 'linked' } });
+        expect(JSON.parse(stdout.join(''))).toMatchObject({ data: { installed: false, status: 'linked' } });
         expect(await readlink(installPath)).toBe(aliasPath);
     });
 
@@ -467,13 +507,27 @@ describe('modem skill install: a copy, the default', () => {
         expect(io.links.size).toBe(0);
     });
 
+    it.each(['.DS_Store', 'Thumbs.db', 'references/desktop.ini'])(
+        'still knows its copy when the system leaves a %s in it',
+        async (name) => {
+            const io = createTestCliIo({ cwd: '/repo' });
+            await runSkill(io, 'install', '--scope', 'project');
+            lastResult(io);
+            io.files.set(`${installPath}/${name}`, 'metadata');
+
+            expect(await projectStatus(io)).toEqual({ status: 'copied', version: MODEM_CLI_VERSION });
+            await runSkill(io, 'uninstall', '--scope', 'project');
+            expect(io.files.size).toBe(0);
+        },
+    );
+
     it('refuses to replace a link to somewhere else', async () => {
-        const io = createTestCliIo({ cwd: '/repo' });
+        const io = createTestCliIo({ cwd: '/repo', files: { '/old/npx-cache/skills/modem-cli/SKILL.md': 'another skill' } });
         io.links.set(installPath, '/old/npx-cache/skills/modem-cli');
 
         await expect(runSkill(io, 'install', '--scope', 'project')).rejects.toMatchObject({ code: 'CLI_SKILL_STALE_LINK_REPAIR_REFUSED' });
         expect(io.links.get(installPath)).toBe('/old/npx-cache/skills/modem-cli');
-        expect(io.files.size).toBe(0);
+        expect(io.files.size).toBe(1);
     });
 
     it('replaces its own link with a copy, and its own copy with a link under --link', async () => {
@@ -613,5 +667,57 @@ describe('modem skill install: a copy, the default', () => {
         await expect(run('install', '--scope', 'project')).rejects.toMatchObject({ code: 'CLI_SKILL_INSTALL_CONFLICT' });
         await expect(run('uninstall', '--scope', 'project')).rejects.toMatchObject({ code: 'CLI_SKILL_UNINSTALL_REFUSED' });
         expect(await readFile(path.join(copyPath, 'SKILL.md'), 'utf8')).toBe('mine');
+    });
+});
+
+describe('modem skill: refusals and recovery', () => {
+    it('uninstall says the skill was removed when only the result could not be delivered', async () => {
+        const harness = createCliHarness();
+        await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude');
+
+        const removed = await harness.run('skill', 'uninstall', '--scope', 'user', '--host', 'claude', '--jq', '.data');
+        const again = await harness.run('skill', 'uninstall', '--scope', 'user', '--host', 'claude', '--jq', '.data');
+
+        expect(removed.envelope().error?.details).toMatchObject({ local_state_outcome: 'applied' });
+        // Nothing was there the second time, so nothing is claimed.
+        expect(again.exitCode).not.toBe(0);
+        expect(again.envelope().error?.details).not.toHaveProperty('local_state_outcome');
+    });
+
+    it('says where the previous skill is when it could be neither replaced nor put back', async () => {
+        const harness = createCliHarness();
+        await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude', '--link');
+        let renames = 0;
+        const io = {
+            ...harness.io,
+            // Moving the link aside works; everything after that fails.
+            renameFile: async (from: string, to: string) => {
+                renames += 1;
+                if (renames > 1) throw new Error('EIO');
+                await harness.io.renameFile(from, to);
+            },
+        };
+
+        const exitCode = await runModemCli(['skill', 'install', '--scope', 'user', '--host', 'claude'], {
+            io,
+            fetchImplementation: harness.fake.fetch,
+        });
+
+        expect(exitCode).toBe(1);
+        const failure = z
+            .object({ error: z.object({ code: z.string(), details: z.object({ previous_path: z.string() }) }) })
+            .parse(JSON.parse(harness.io.stdout.at(-1) ?? ''));
+        expect(failure.error.code).toBe('CLI_SKILL_INSTALL_FAILED');
+        expect(harness.io.links.has(failure.error.details.previous_path)).toBe(true);
+    });
+
+    it.each([
+        [['--scope', 'global'], 'scope must be'],
+        [['--scope', 'user', '--host', 'emacs'], 'host must be'],
+    ])('rejects %j', async (options, message) => {
+        const result = await createCliHarness().run('skill', 'install', ...options);
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error).toMatchObject({ code: 'CLI_ARGUMENT_INVALID', message: expect.stringContaining(message) });
     });
 });

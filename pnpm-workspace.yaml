@@ -1,2 +1,5 @@
 allowBuilds:
     esbuild: true
+
+# Minutes. A version published less than 7 days ago is not installed, so a compromised release has time to be found.
+minimumReleaseAge: 10080

@@ -152,7 +152,7 @@ describe('commands a result names, by how the profile was selected', () => {
         const asText = await text.run('auth', 'login', '--email', 'ada@example.test', '--no-wait', '--profile=staging');
 
         expect(asJson.data()).toMatchObject({ status: 'pending', resume_argv: PINNED_RESUME });
-        expect(asText.stdout).toContain("Then run: modem --profile staging auth login --resume --code '<code>'\n");
+        expect(asText.stdout).toContain("template: modem --profile staging auth login --resume --code '<code>'\n");
     });
 
     it('pins when MODEM_PROFILE selected the profile', async () => {

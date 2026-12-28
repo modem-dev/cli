@@ -31,7 +31,7 @@ export function registerProfileCommands(program: Command, dependencies: CliComma
         .addHelpText(
             'after',
             `
-Each profile has its own endpoints, sign-in, selected organization and pending sign-in.
+Each profile has its own endpoints, sign-in (and so its organization) and pending sign-in.
 The active profile is, in order: ${PROFILE_FLAG} <name> on any command, ${PROFILE_ENVIRONMENT_VARIABLE},
 the profile chosen with \`modem profile use\`, then "default" (production).
 MODEM_APP_URL, MODEM_API_URL and MODEM_MCP_URL still override the active profile's endpoints.

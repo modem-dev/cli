@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliOutputFormat } from '../output/cli-output.ts';
+import { isJsonDeeperThan, MAX_JSON_DEPTH } from '../safety/secret-redaction.ts';
 import type { AgentCommandDefinition } from './openapi-command-catalog.ts';
 
 /** Scalar values accepted in generated command JSON input and returned by JSON API responses. */
@@ -22,76 +23,13 @@ export const agentJsonValueSchema: z.ZodType<AgentJsonValue> = z.lazy(() =>
 /** Parses top-level JSON objects accepted and emitted by generated commands. */
 export const agentJsonObjectSchema = z.record(z.string(), agentJsonValueSchema);
 
-/** Maximum nesting depth accepted before recursive generated-response validation begins. */
-export const MAX_AGENT_RESPONSE_JSON_DEPTH = 100;
-
-/** Maximum decoded values accepted before recursive generated-response validation begins. */
-export const MAX_AGENT_RESPONSE_JSON_NODES = 10_000;
-
-interface PendingAgentJsonValue {
-    readonly depth: number;
-    readonly value: AgentJsonValue;
-}
-
-/** Rejects oversized decoded response structures iteratively, before recursive Zod schemas can exhaust the stack. */
-export function assertAgentResponseJsonWithinBudget(
-    value: AgentJsonValue | undefined,
-    maximumDepth = MAX_AGENT_RESPONSE_JSON_DEPTH,
-    maximumNodes = MAX_AGENT_RESPONSE_JSON_NODES,
-): void {
-    if (value === undefined) return;
-    const pendingValues: PendingAgentJsonValue[] = [{ depth: 0, value }];
-    let scheduledNodes = 1;
-
-    while (pendingValues.length > 0) {
-        const pendingValue = pendingValues.pop();
-        if (pendingValue === undefined) break;
-        if (pendingValue.depth > maximumDepth || scheduledNodes > maximumNodes) {
-            throw new CliExit('Generated command response exceeds safe JSON structure limits', 1, {
-                code: 'CLI_RESPONSE_STRUCTURE_LIMIT',
-                safeDetails: { maximum_depth: maximumDepth, maximum_nodes: maximumNodes },
-            });
-        }
-
-        const { value: currentValue } = pendingValue;
-        if (!isAgentJsonContainer(currentValue)) continue;
-        if (isAgentJsonArray(currentValue)) {
-            if (currentValue.length > maximumNodes - scheduledNodes) {
-                throw new CliExit('Generated command response exceeds safe JSON structure limits', 1, {
-                    code: 'CLI_RESPONSE_STRUCTURE_LIMIT',
-                    safeDetails: { maximum_depth: maximumDepth, maximum_nodes: maximumNodes },
-                });
-            }
-            scheduledNodes += currentValue.length;
-            for (const childValue of currentValue) {
-                pendingValues.push({ depth: pendingValue.depth + 1, value: childValue });
-            }
-            continue;
-        }
-
-        const childFields = Object.keys(currentValue);
-        if (childFields.length > maximumNodes - scheduledNodes) {
-            throw new CliExit('Generated command response exceeds safe JSON structure limits', 1, {
-                code: 'CLI_RESPONSE_STRUCTURE_LIMIT',
-                safeDetails: { maximum_depth: maximumDepth, maximum_nodes: maximumNodes },
-            });
-        }
-        scheduledNodes += childFields.length;
-        for (const field of childFields) {
-            const childValue = currentValue[field];
-            if (childValue !== undefined) pendingValues.push({ depth: pendingValue.depth + 1, value: childValue });
-        }
-    }
-}
-
-/** Narrows one generated JSON value to a traversable array or object. */
-function isAgentJsonContainer(value: AgentJsonValue): value is readonly AgentJsonValue[] | AgentJsonObject {
-    return value !== null && Object(value) === value;
-}
-
-/** Narrows one generated JSON container to its array representation. */
-function isAgentJsonArray(value: readonly AgentJsonValue[] | AgentJsonObject): value is readonly AgentJsonValue[] {
-    return Array.isArray(value);
+/** Refuses a response nested too deeply for the recursive schemas and serializers that follow. Its size is bounded by the transport. */
+export function assertAgentResponseJsonWithinBudget(value: AgentJsonValue | undefined): void {
+    if (value === undefined || !isJsonDeeperThan(value, MAX_JSON_DEPTH)) return;
+    throw new CliExit('Generated command response is nested too deeply', 1, {
+        code: 'CLI_RESPONSE_STRUCTURE_LIMIT',
+        safeDetails: { maximum_depth: MAX_JSON_DEPTH },
+    });
 }
 
 /** Every option a generated resource command can accept, across read, mutation, and pagination variants. */

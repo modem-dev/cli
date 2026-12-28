@@ -39,6 +39,37 @@ describe('generated commands beside hand-written ones', () => {
         expect(result.envelope().meta?.excluded_operations ?? []).toEqual([]);
     });
 
+    // What makes the test above fail for an operation the CLI would otherwise call wrongly or not mention.
+    it.each([
+        [
+            'input a command cannot send',
+            'input_unsupported',
+            {
+                '/widgets': {
+                    post: {
+                        ...createTestSpecOperation('widgets.upload', 'Upload'),
+                        requestBody: { required: true, content: { 'multipart/form-data': {} } },
+                    },
+                },
+            },
+        ],
+        ['an unknown method', 'method_unsupported', { '/widgets': { head: createTestSpecOperation('widgets.check', 'Check') } }],
+        [
+            'a three-part operation id',
+            'operation_id_unsupported',
+            { '/widgets': { post: createTestSpecOperation('widgets.comments.create', 'Comment') } },
+        ],
+    ])('lists an operation with %s as excluded', async (_name, reason, paths) => {
+        const spec = createEditedCatalogSpec((document) => Object.assign(document.paths, paths));
+        const harness = createCliHarness({
+            io: { env: { MODEM_CATALOG_FILE: '/work/spec.json' }, files: { '/work/spec.json': spec.text } },
+        });
+
+        const listing = await harness.run('commands', 'list');
+
+        expect(listing.envelope().meta?.excluded_operations).toEqual([expect.objectContaining({ reason })]);
+    });
+
     it('excludes an operation that derives any hand-written root command name, and keeps every other command', async () => {
         const handWrittenNames = listHandWrittenRootNames();
         expect(handWrittenNames).toEqual(expect.arrayContaining(['api', 'ask', 'auth', 'init', 'mcp', 'org', 'profile', 'status']));

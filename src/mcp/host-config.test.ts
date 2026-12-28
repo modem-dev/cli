@@ -147,7 +147,7 @@ describe('mcp host registration: Claude Code user scope', () => {
             scope: 'user',
             state: 'installed',
             changed: true,
-            ran_argv: ADD_ARGV,
+            ran_argv: [ADD_ARGV],
             path: FAKE_CLAUDE_CONFIG_PATH,
         });
         expect(ranArgv(io)).toEqual([ADD_ARGV]);
@@ -186,7 +186,7 @@ describe('mcp host registration: Claude Code user scope', () => {
         expect(await inspectMcpHost(io, 'claude', 'user', MCP_URL)).toMatchObject({ state: 'different_url' });
         const report = await installMcpHost(io, 'claude', 'user', MCP_URL);
 
-        expect(report).toMatchObject({ state: 'installed', changed: true, ran_argv: ADD_ARGV });
+        expect(report).toMatchObject({ state: 'installed', changed: true, ran_argv: [REMOVE_ARGV, ADD_ARGV] });
         expect(ranArgv(io)).toEqual([REMOVE_ARGV, ADD_ARGV]);
         expect(JSON.parse(readConfig(io))).toEqual({ mcpServers: { sentry: { type: 'http', url: 'https://s' }, modem: OURS } });
     });
@@ -216,7 +216,7 @@ describe('mcp host registration: Claude Code user scope', () => {
         expect(await uninstallMcpHost(present, 'claude', 'user', MCP_URL)).toMatchObject({
             state: 'absent',
             changed: true,
-            ran_argv: REMOVE_ARGV,
+            ran_argv: [REMOVE_ARGV],
         });
         expect(JSON.parse(readConfig(present))).toEqual({ mcpServers: {} });
         expect(await uninstallMcpHost(absent, 'claude', 'user', MCP_URL)).toMatchObject({ state: 'absent', changed: false });
@@ -248,7 +248,7 @@ describe('mcp host registration: Claude Code user scope', () => {
 
         const report = await installMcpHost(io, 'claude', 'user', MCP_URL);
 
-        expect(report).toMatchObject({ state: 'unconfirmed', changed: false, ran_argv: ADD_ARGV, manual_argv: GET_ARGV });
+        expect(report).toMatchObject({ state: 'unconfirmed', changed: false, ran_argv: [ADD_ARGV], manual_argv: GET_ARGV });
         expect(report.note).toContain('does not show the change');
 
         const stillThere = createTestCliIo({
@@ -259,7 +259,7 @@ describe('mcp host registration: Claude Code user scope', () => {
         expect(await uninstallMcpHost(stillThere, 'claude', 'user', MCP_URL)).toMatchObject({
             state: 'unconfirmed',
             changed: false,
-            ran_argv: REMOVE_ARGV,
+            ran_argv: [REMOVE_ARGV],
             manual_argv: GET_ARGV,
         });
     });
@@ -309,6 +309,54 @@ describe('mcp host registration: Claude Code user scope', () => {
         expect(await inspectMcpHost(io, 'claude', 'user', MCP_URL)).toMatchObject({ state: 'absent' });
     });
 
+    it.each([
+        ['fails', { code: 1, stdout: '', stderr: 'policy forbids it' }],
+        ['cannot be started', undefined],
+    ])('says the previous entry is gone, and how to restore it, when `add` %s after `remove`', async (_label, outcome) => {
+        const io = createTestCliIo({
+            env: { HOME: TEST_CLI_HOME },
+            files: {
+                [FAKE_CLAUDE_CONFIG_PATH]: JSON.stringify({ mcpServers: { modem: { type: 'http', url: 'https://old.test/mcp?a=1&b=2' } } }),
+            },
+            runCommand: (call, files) => (call.args[1] === 'add' ? outcome : runFakeClaude(call, files)),
+        });
+
+        await expect(installMcpHost(io, 'claude', 'user', MCP_URL)).rejects.toMatchObject({
+            code: 'CLI_MCP_HOST_COMMAND_FAILED',
+            exitCode: 1,
+            message: expect.stringMatching(
+                /previous entry was removed.*claude mcp add --transport http --scope user modem 'https:\/\/old\.test\/mcp\?a=1&b=2'/u,
+            ),
+            safeDetails: {
+                argv: ADD_ARGV,
+                ran_argv: [REMOVE_ARGV, ADD_ARGV],
+                restore_argv: [...ADD_ARGV.slice(0, -1), 'https://old.test/mcp?a=1&b=2'],
+            },
+        });
+        expect(ranArgv(io)).toEqual([REMOVE_ARGV, ADD_ARGV]);
+    });
+
+    it('does not claim the previous entry is gone when the file still shows it', async () => {
+        const io = createTestCliIo({
+            env: { HOME: TEST_CLI_HOME },
+            files: { [FAKE_CLAUDE_CONFIG_PATH]: JSON.stringify({ mcpServers: { modem: { type: 'http', url: 'https://old.test/mcp' } } }) },
+            runCommand: (call) => ({ code: call.args[1] === 'add' ? 1 : 0, stdout: '', stderr: 'already exists' }),
+        });
+
+        await expect(installMcpHost(io, 'claude', 'user', MCP_URL)).rejects.toMatchObject({
+            code: 'CLI_MCP_HOST_COMMAND_FAILED',
+            message: expect.not.stringContaining('was removed'),
+        });
+    });
+
+    it('replaces an entry with no type, which Claude Code refuses to load', async () => {
+        const io = createClaudeIo({ mcpServers: { modem: { url: MCP_URL.toString() } } });
+
+        expect(await inspectMcpHost(io, 'claude', 'user', MCP_URL)).toMatchObject({ state: 'incomplete' });
+        expect(await installMcpHost(io, 'claude', 'user', MCP_URL)).toMatchObject({ state: 'installed', changed: true });
+        expect(JSON.parse(readConfig(io))).toEqual({ mcpServers: { modem: OURS } });
+    });
+
     it("fails with Claude's own words when `claude mcp add` fails, and reports nothing as installed", async () => {
         const io = createTestCliIo({
             env: { HOME: TEST_CLI_HOME },
@@ -319,35 +367,95 @@ describe('mcp host registration: Claude Code user scope', () => {
             code: 'CLI_MCP_HOST_COMMAND_FAILED',
             exitCode: 1,
             message: expect.stringMatching(/^Claude Code did not complete `claude mcp add .*`: Invalid scope/u),
-            safeDetails: { argv: ADD_ARGV },
+            safeDetails: { argv: ADD_ARGV, ran_argv: [ADD_ARGV] },
         });
     });
 });
 
 describe('mcp host registration: Codex TOML', () => {
-    it('appends a marked block and leaves the rest of the file byte-for-byte', async () => {
-        const original = 'model = "gpt-5"\n\n[mcp_servers.linear]\nurl = "https://mcp.linear.app/mcp"\n';
+    const OTHER_URL = new URL('https://mcp.example.test/mcp');
+    const TABLE = '[mcp_servers.modem]\nurl = "https://mcp.modem.dev/mcp"\n';
+    const LINEAR = '[mcp_servers.linear]\nurl = "https://mcp.linear.app/mcp"\n';
+
+    it('appends its table and leaves the rest of the file byte-for-byte', async () => {
+        const original = `model = "gpt-5"\n\n${LINEAR}`;
         const io = createIo({ [CODEX_USER]: original });
 
         await installMcpHost(io, 'codex', 'user', MCP_URL);
 
-        const written = io.files.get(CODEX_USER) ?? '';
-        expect(written.startsWith(original)).toBe(true);
-        expect(written).toContain('[mcp_servers.modem]\nurl = "https://mcp.modem.dev/mcp"\n');
+        expect(io.files.get(CODEX_USER)).toBe(`${original}\n${TABLE}`);
         expect(await inspectMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ state: 'installed' });
     });
 
-    it('uninstall restores the original file', async () => {
-        const original = 'model = "gpt-5"\n';
+    it.each([
+        ['ordinary', 'model = "gpt-5"\n'],
+        ['commented', '# mine\nmodel = "gpt-5" # why\n\n[projects."/a"] # trust\ntrust_level = "trusted"\n\n# the end\n'],
+        ['CRLF', 'model = "gpt-5"\r\n\r\n[tui]\r\ntheme = "x"\r\n'],
+        ['unterminated', 'model = "gpt-5"'],
+        ['CRLF unterminated', '[tui]\r\ntheme = "x"'],
+        ['blank-ended', 'model = "gpt-5"\n\n\n'],
+        ['large-integer', 'big = 9223372036854775807\nwhen = 2026-01-02T03:04:05Z\n'],
+    ])('install, install again, another URL and uninstall give back the %s file exactly', async (_label, original) => {
         const io = createIo({ [CODEX_USER]: original });
-        await installMcpHost(io, 'codex', 'user', MCP_URL);
+
+        expect(await installMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ changed: true });
+        const written = io.files.get(CODEX_USER) ?? '';
+        expect(written.startsWith(original)).toBe(true);
+        expect(written.replaceAll('\r\n', '').includes('\n')).toBe(!original.includes('\r\n'));
+        expect(await installMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ state: 'installed', changed: false });
+        expect(io.files.get(CODEX_USER)).toBe(written);
+        await installMcpHost(io, 'codex', 'user', OTHER_URL);
+        expect(io.files.get(CODEX_USER)).toBe(written.replace(MCP_URL.toString(), OTHER_URL.toString()));
 
         await uninstallMcpHost(io, 'codex', 'user', MCP_URL);
-
         expect(io.files.get(CODEX_USER)).toBe(original);
     });
 
-    it('uninstall deletes a config.toml that held nothing but its block', async () => {
+    it.each(['uninstall', 'another URL'])('keeps a table Codex added after ours, through %s', async (change) => {
+        const io = createIo({ [CODEX_USER]: 'model = "gpt-5"\n' });
+        await installMcpHost(io, 'codex', 'user', MCP_URL);
+        // Codex inserts a new table after the last one, before any comment that ends the file.
+        const text = io.files.get(CODEX_USER) ?? '';
+        const lastKey = 'url = "https://mcp.modem.dev/mcp"\n';
+        const at = text.indexOf(lastKey) + lastKey.length;
+        io.files.set(CODEX_USER, `${text.slice(0, at)}\n${LINEAR}${text.slice(at)}`);
+
+        if (change === 'uninstall') await uninstallMcpHost(io, 'codex', 'user', MCP_URL);
+        else await installMcpHost(io, 'codex', 'user', OTHER_URL);
+
+        expect(io.files.get(CODEX_USER)).toContain(LINEAR);
+        expect(io.files.get(CODEX_USER)).toContain('model = "gpt-5"');
+        expect(io.files.get(CODEX_USER)).not.toContain('mcp.modem.dev');
+    });
+
+    describe('a file that brackets the table with marker comments', () => {
+        const START = '# >>> modem mcp server (managed by `modem mcp install`; remove with `modem mcp uninstall`) >>>\n';
+        const END = '# <<< modem mcp server <<<\n';
+        const marked = `model = "gpt-5"\n\n${START}${TABLE}\n${LINEAR}\n[projects."/a"]\ntrust_level = "trusted"\n${END}`;
+        const others = `${LINEAR}\n[projects."/a"]\ntrust_level = "trusted"\n`;
+
+        it('loses only the table and the markers on uninstall', async () => {
+            const io = createIo({ [CODEX_USER]: marked });
+
+            await uninstallMcpHost(io, 'codex', 'user', MCP_URL);
+
+            expect(io.files.get(CODEX_USER)).toBe(`model = "gpt-5"\n\n${others}`);
+        });
+
+        it('loses the markers on install, whether or not the URL changes', async () => {
+            for (const url of [MCP_URL, OTHER_URL]) {
+                const io = createIo({ [CODEX_USER]: marked });
+
+                expect(await inspectMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ state: 'installed' });
+                expect(await installMcpHost(io, 'codex', 'user', url)).toMatchObject({ state: 'installed', changed: true });
+
+                const table = TABLE.replace(MCP_URL.toString(), url.toString());
+                expect(io.files.get(CODEX_USER)).toBe(`model = "gpt-5"\n\n${table}\n${others}`);
+            }
+        });
+    });
+
+    it('uninstall deletes a config.toml that held nothing but its table', async () => {
         const io = createIo();
         await installMcpHost(io, 'codex', 'user', MCP_URL);
 
@@ -357,29 +465,179 @@ describe('mcp host registration: Codex TOML', () => {
         expect(await inspectMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ state: 'absent' });
     });
 
-    it('replaces its own block rather than adding a second one', async () => {
-        const io = createIo();
-        await installMcpHost(io, 'codex', 'user', new URL('http://localhost:8787/mcp'));
-
-        await installMcpHost(io, 'codex', 'user', MCP_URL);
-
-        const written = io.files.get(CODEX_USER) ?? '';
-        expect(written.match(/\[mcp_servers\.modem\]/gu)).toHaveLength(1);
-        expect(written).not.toContain('localhost');
-    });
-
-    it('refuses when the person already has their own [mcp_servers.modem] table', async () => {
-        const original = '[mcp_servers.modem]\ncommand = "modem-proxy"\n';
+    it.each([
+        [
+            'an inline server list without it',
+            'mcp_servers = { linear = { url = "https://l" } }\n',
+            'absent',
+            'CLI_MCP_HOST_CONFIG_UNSUPPORTED',
+        ],
+        ['an inline entry', '[mcp_servers]\nmodem = { url = "https://l" }\n', 'conflict', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a dotted key', 'mcp_servers.modem.url = "https://l"\n', 'conflict', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a quoted header', '["mcp_servers".modem]\nurl = "https://l"\n', 'conflict', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a command', '[mcp_servers.modem]\ncommand = "modem-proxy"\n', 'conflict', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a key beside the URL', `${TABLE}enabled = false\n`, 'conflict', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a table below it', `${TABLE}\n[mcp_servers.modem.http_headers]\nA = "b"\n`, 'conflict', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a syntax error', 'model = \n', 'unreadable', 'CLI_MCP_HOST_CONFIG_UNREADABLE'],
+        ['a server list that is no table', 'mcp_servers = 3\n', 'unreadable', 'CLI_MCP_HOST_CONFIG_UNREADABLE'],
+    ])('refuses %s and leaves the file as it was', async (_label, original, state, code) => {
         const io = createIo({ [CODEX_USER]: original });
 
-        await expect(installMcpHost(io, 'codex', 'user', MCP_URL)).rejects.toMatchObject({ code: 'CLI_MCP_HOST_CONFIG_CONFLICT' });
+        expect(await inspectMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ state });
+        await expect(installMcpHost(io, 'codex', 'user', MCP_URL)).rejects.toMatchObject({ code, exitCode: 3 });
         expect(io.files.get(CODEX_USER)).toBe(original);
     });
 
-    it('has no project scope', async () => {
+    it.each([
+        ['a command', '[mcp_servers.modem]\ncommand = "modem-proxy"\n', 'CLI_MCP_HOST_CONFIG_CONFLICT'],
+        ['a syntax error', 'model = \n', 'CLI_MCP_HOST_CONFIG_UNREADABLE'],
+    ])('uninstall refuses %s and leaves the file as it was', async (_label, original, code) => {
+        const io = createIo({ [CODEX_USER]: original });
+
+        await expect(uninstallMcpHost(io, 'codex', 'user', MCP_URL)).rejects.toMatchObject({ code, exitCode: 3 });
+        expect(io.files.get(CODEX_USER)).toBe(original);
+    });
+
+    it('is not misled by its own table quoted inside a string', async () => {
+        const original = `notes = """\n${TABLE}"""\n`;
+        const io = createIo({ [CODEX_USER]: original });
+
+        expect(await inspectMcpHost(io, 'codex', 'user', MCP_URL)).toMatchObject({ state: 'absent' });
+        await installMcpHost(io, 'codex', 'user', MCP_URL);
+        await uninstallMcpHost(io, 'codex', 'user', MCP_URL);
+
+        expect(io.files.get(CODEX_USER)).toBe(original);
+    });
+
+    it('edits the file in CODEX_HOME when that is set', async () => {
+        const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME, CODEX_HOME: '/elsewhere/codex' } });
+
+        const report = await installMcpHost(io, 'codex', 'user', MCP_URL);
+
+        expect(report.path).toBe('/elsewhere/codex/config.toml');
+        expect([...io.files.keys()]).toEqual(['/elsewhere/codex/config.toml']);
+    });
+
+    it('has no project scope, and says only what this CLI does', async () => {
         await expect(installMcpHost(createIo(), 'codex', 'project', MCP_URL)).rejects.toMatchObject({
             code: 'CLI_MCP_HOST_SCOPE_UNSUPPORTED',
+            message: expect.stringContaining('This CLI installs the Codex entry at user scope only'),
         });
+    });
+});
+
+describe('mcp host registration: JSON files keep their form', () => {
+    it.each([
+        ['tabs', '{\n\t"theme": "dark",\n\t"mcpServers": {\n\t\t"other": {\n\t\t\t"command": "x"\n\t\t}\n\t}\n}\n'],
+        ['numbers JavaScript cannot hold', '{\n  "a": 1.0,\n  "b": 12345678901234567890,\n  "mcpServers": {\n    "o": {}\n  }\n}\n'],
+        ['no final newline', '{\n    "mcpServers": {\n        "o": { "args": ["a", "b"] }\n    }\n}'],
+        ['CRLF', '{\r\n  "mcpServers": {\r\n    "o": {}\r\n  }\r\n}\r\n'],
+        ['one line', '{"mcpServers":{"o":{"url":"https://o"}},"z":[1,{"mcpServers":{}}]}'],
+        ['escapes and braces in strings', '{"a\\"}{":"\\u00e9 ]}{[","mcpServers":{"o":{"k":"}"}}}'],
+        ['an empty server list', '{"x":1,"mcpServers":{}}'],
+        ['an empty server list on its own line', '{\n  "x": 1,\n  "mcpServers": {}\n}\n'],
+    ])('%s: another URL and uninstall change nothing else', async (_label, original) => {
+        const io = createIo({ [CURSOR_USER]: original });
+
+        await installMcpHost(io, 'cursor', 'user', new URL('https://mcp.example.test/mcp'));
+        await installMcpHost(io, 'cursor', 'user', MCP_URL);
+        const written = io.files.get(CURSOR_USER) ?? '';
+        expect(JSON.parse(written)).toMatchObject({ mcpServers: { modem: { url: MCP_URL.toString() } } });
+        // Written the way the rest of the file is: on one line, or with its line endings.
+        expect(written.includes('\n')).toBe(original.includes('\n'));
+        expect(written.replaceAll('\r\n', '').includes('\n')).toBe(original.replaceAll('\r\n', '').includes('\n'));
+        await uninstallMcpHost(io, 'cursor', 'user', MCP_URL);
+
+        expect(io.files.get(CURSOR_USER)).toBe(original);
+    });
+
+    it('adds a server list in the style of a file that has none', async () => {
+        const io = createIo({ [CURSOR_USER]: '{\n\t"n": 1.0\n}\n' });
+
+        await installMcpHost(io, 'cursor', 'user', MCP_URL);
+
+        expect(io.files.get(CURSOR_USER)).toBe(
+            '{\n\t"n": 1.0,\n\t"mcpServers": {\n\t\t"modem": {\n\t\t\t"url": "https://mcp.modem.dev/mcp"\n\t\t}\n\t}\n}\n',
+        );
+    });
+
+    it('removes its entry from before another one', async () => {
+        const io = createIo({ [CURSOR_USER]: '{"mcpServers": {"modem": {"url": "https://mcp.modem.dev/mcp"}, "o": {}}}' });
+
+        await uninstallMcpHost(io, 'cursor', 'user', MCP_URL);
+
+        expect(io.files.get(CURSOR_USER)).toBe('{"mcpServers": {"o": {}}}');
+    });
+
+    it('refuses a file that names the entry twice, where one edit would leave the other', async () => {
+        const original = '{"mcpServers":{"modem":{"url":"https://a"},"modem":{"url":"https://b"}}}';
+        const io = createIo({ [CURSOR_USER]: original });
+
+        await expect(uninstallMcpHost(io, 'cursor', 'user', MCP_URL)).rejects.toMatchObject({
+            code: 'CLI_MCP_HOST_CONFIG_UNSUPPORTED',
+            exitCode: 3,
+        });
+        expect(io.files.get(CURSOR_USER)).toBe(original);
+    });
+
+    it('repairs a Claude Code entry with no type, which Claude Code refuses to load', async () => {
+        const io = createIo({ [CLAUDE_PROJECT]: '{"mcpServers":{"modem":{"url":"https://mcp.modem.dev/mcp"}}}' });
+
+        const before = await inspectMcpHost(io, 'claude', 'project', MCP_URL);
+        const report = await installMcpHost(io, 'claude', 'project', MCP_URL);
+
+        expect(before.state).toBe('incomplete');
+        expect(before.note).toContain('"type"');
+        expect(report).toMatchObject({ state: 'installed', changed: true });
+        expect(io.files.get(CLAUDE_PROJECT)).toBe('{"mcpServers":{"modem":{"type":"http","url":"https://mcp.modem.dev/mcp"}}}');
+    });
+});
+
+describe('mcp host registration: a file that changes while it is being edited', () => {
+    /** IO on which the host writes `concurrent` once this CLI has read the file and written its temporary copy. */
+    function createRacingIo(file: string, original: string, concurrent: string): TestCliIo {
+        const io = createIo({ [file]: original });
+        return {
+            ...io,
+            createExclusiveFile: async (...args) => {
+                io.files.set(file, concurrent);
+                return io.createExclusiveFile(...args);
+            },
+            writeFile: async (...args) => {
+                io.files.set(file, concurrent);
+                return io.writeFile(...args);
+            },
+        };
+    }
+
+    it('keeps the other write and says to try again', async () => {
+        const io = createRacingIo(CURSOR_USER, '{}', '{"mcpServers":{"linear":{"url":"https://l"}}}');
+
+        await expect(installMcpHost(io, 'cursor', 'user', MCP_URL)).rejects.toMatchObject({
+            code: 'CLI_MCP_HOST_CONFIG_CHANGED',
+            exitCode: 1,
+            retryable: true,
+        });
+
+        expect([...io.files]).toEqual([[CURSOR_USER, '{"mcpServers":{"linear":{"url":"https://l"}}}']]);
+    });
+
+    it('does not delete a file that gained something after it was read', async () => {
+        const io = createIo();
+        await installMcpHost(io, 'codex', 'user', MCP_URL);
+        const gained = `${io.files.get(CODEX_USER) ?? ''}\n[projects."/a"]\ntrust_level = "trusted"\n`;
+        let reads = 0;
+        const racing: TestCliIo = {
+            ...io,
+            readFile: async (...args) => {
+                reads += 1;
+                if (reads === 2) io.files.set(CODEX_USER, gained);
+                return io.readFile(...args);
+            },
+        };
+
+        await expect(uninstallMcpHost(racing, 'codex', 'user', MCP_URL)).rejects.toMatchObject({ code: 'CLI_MCP_HOST_CONFIG_CHANGED' });
+        expect(io.files.get(CODEX_USER)).toBe(gained);
     });
 });
 
@@ -401,9 +659,16 @@ describe('mcp host registration: safety', () => {
         await expect(installMcpHost(io, 'cursor', 'user', MCP_URL)).rejects.toMatchObject({ code: 'CLI_MCP_HOST_CONFIG_UNREADABLE' });
     });
 
-    it('needs HOME for a user-scoped file', async () => {
+    it('finds user-scoped files in the account home directory when HOME is unset', async () => {
+        const io = createTestCliIo({ accountHome: '/accounts/ada' });
+
+        expect(await installMcpHost(io, 'cursor', 'user', MCP_URL)).toMatchObject({ path: '/accounts/ada/.cursor/mcp.json' });
+        expect(await inspectMcpHost(io, 'cursor', 'user', MCP_URL)).toMatchObject({ state: 'installed' });
+    });
+
+    it('needs a home directory for a user-scoped file only', async () => {
         const io = createTestCliIo();
 
-        await expect(installMcpHost(io, 'cursor', 'user', MCP_URL)).rejects.toMatchObject({ code: 'CLI_MCP_HOST_HOME_REQUIRED' });
+        await expect(installMcpHost(io, 'cursor', 'user', MCP_URL)).rejects.toMatchObject({ code: 'CLI_HOME_REQUIRED', exitCode: 3 });
     });
 });

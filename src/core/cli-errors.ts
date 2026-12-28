@@ -36,6 +36,22 @@ export function createAuthenticationNextStep(arguments_: readonly string[] = [])
     return { action: 'authenticate', argv: ['modem', 'auth', 'login', ...arguments_] };
 }
 
+/** What a caller can do about a credential the server refused. */
+export interface RejectedCredentialRecovery {
+    /** Set only when the server's own words would mislead. */
+    readonly message?: string;
+    readonly nextStep?: CliNextStep;
+}
+
+/**
+ * Says how to recover from a refused credential. An API key comes from `MODEM_API_KEY`, which wins over a stored
+ * sign-in, so signing in cannot replace it and is not offered.
+ */
+export function createRejectedCredentialRecovery(credentialKind: 'api_key' | 'person'): RejectedCredentialRecovery {
+    if (credentialKind === 'person') return { nextStep: createAuthenticationNextStep() };
+    return { message: 'The API key in MODEM_API_KEY was rejected; replace it, or unset it to use a stored sign-in' };
+}
+
 interface CliExitDetails {
     readonly code?: string;
     readonly status?: number;
@@ -234,7 +250,7 @@ const cliSafeDetailsObjectSchema = z.record(z.string(), z.unknown());
 const appliedLocalStateDetailsSchema = z.object({
     local_state_outcome: z.literal('applied'),
     credential_state: z.enum(['absent', 'stored']).optional(),
-    skill_state: z.literal('linked').optional(),
+    skill_state: z.enum(['linked', 'copied']).optional(),
     path: z.string().optional(),
 });
 const mutationOutcomeDetailsSchema = z.object({

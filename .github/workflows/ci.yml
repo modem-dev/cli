@@ -1,14 +1,20 @@
 name: CI
 
 on:
-    push:
     pull_request:
+    push:
+        branches: [main]
     # Weekly, so a change in a coding agent's CLI is noticed even when this repository is quiet.
     schedule:
         - cron: '17 6 * * 1'
 
 permissions:
     contents: read
+
+# A new push to a pull request cancels the run it supersedes. Runs on `main` and the weekly run always finish.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
     verify:
@@ -17,6 +23,8 @@ jobs:
         steps:
             - name: Checkout
               uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+              with:
+                  persist-credentials: false
 
             - name: Setup pnpm
               uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
@@ -38,8 +46,11 @@ jobs:
             - name: Format and lint
               run: pnpm lint:check
 
-            - name: Unit and contract tests
-              run: pnpm test
+            - name: Dead code
+              run: pnpm deadcode
+
+            - name: Unit and contract tests with coverage thresholds
+              run: pnpm test:coverage
 
             - name: End-to-end tests (built CLI against a local fake server)
               run: pnpm test:e2e
@@ -60,6 +71,8 @@ jobs:
         steps:
             - name: Checkout
               uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+              with:
+                  persist-credentials: false
 
             - name: Setup pnpm
               uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9

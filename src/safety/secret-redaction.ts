@@ -1,16 +1,12 @@
 import { createHash } from 'node:crypto';
 
-/** Conventional credential-bearing field names redacted from decoded JSON values. */
-const SENSITIVE_FIELD_NAME_PATTERN = /(?:api[_-]?key|authorization|cookie|credential|password|secret|token)/iu;
+const REDACTED = '[REDACTED]';
 
-/** Fixed non-secret replacement for a decoded JSON subtree that exceeds a traversal budget. */
-const TRUNCATED_JSON_SUBTREE_SENTINEL = '[TRUNCATED]';
-
-/** Maximum decoded JSON nesting level retained in a redacted result. */
-const MAX_REDACTED_JSON_DEPTH = 100;
-
-/** Maximum number of decoded JSON values visited while producing a redacted result. */
-const MAX_REDACTION_VISITED_NODES = 10_000;
+/**
+ * Deepest JSON nesting the CLI validates, renders or re-serialises. Those steps recurse and run out of stack
+ * near 2,000 levels, so a deeper value is refused by name instead; API records nest a handful of levels.
+ */
+export const MAX_JSON_DEPTH = 1_000;
 
 /** Maximum UTF-8 bytes retained for an opaque response's parsed media type. */
 const MAX_OPAQUE_MEDIA_TYPE_BYTES = 255;
@@ -23,29 +19,6 @@ interface SecretTextRange {
     readonly end: number;
 }
 
-interface PendingJsonValueRedaction {
-    readonly kind: 'value';
-    readonly assign: (safeValue: DecodedJsonValue) => void;
-    readonly depth: number;
-    readonly value: DecodedJsonValue;
-}
-
-interface PendingJsonArrayRedaction {
-    readonly kind: 'array';
-    readonly depth: number;
-    readonly sourceValues: Iterator<DecodedJsonValue>;
-    readonly target: DecodedJsonValue[];
-}
-
-interface PendingJsonObjectRedaction {
-    readonly kind: 'object';
-    readonly depth: number;
-    readonly sourceEntries: Iterator<[string, DecodedJsonValue]>;
-    readonly target: DecodedJsonObject;
-}
-
-type PendingJsonRedaction = PendingJsonValueRedaction | PendingJsonArrayRedaction | PendingJsonObjectRedaction;
-
 /** JSON object decoded from response or request text at an explicit parser boundary. */
 export interface DecodedJsonObject {
     readonly [name: string]: DecodedJsonValue;
@@ -54,11 +27,10 @@ export interface DecodedJsonObject {
 /** Closed set of values that a standards-compliant JSON parser can produce. */
 export type DecodedJsonValue = string | number | boolean | null | readonly DecodedJsonValue[] | DecodedJsonObject;
 
-/** A bounded decoded JSON redaction plus whether any source subtree was omitted. */
-export interface DecodedJsonRedactionResult {
-    readonly redactedValue: DecodedJsonValue;
-    readonly wasTruncated: boolean;
-}
+/** A container whose children are still to be copied into `target`. */
+type PendingJsonCopy =
+    | { readonly kind: 'array'; readonly source: readonly DecodedJsonValue[]; readonly target: DecodedJsonValue[] }
+    | { readonly kind: 'object'; readonly source: DecodedJsonObject; readonly target: DecodedJsonObject };
 
 /** Metadata emitted instead of an opaque or malformed response body. */
 export interface OpaqueBodySummary {
@@ -68,20 +40,69 @@ export interface OpaqueBodySummary {
     readonly sha256: string;
 }
 
-/** Replaces exact known secrets in decoded text without exposing the original value. */
+/** Replaces known secrets in decoded text, in every spelling {@link listSecretSpellings} names. */
 export function redactKnownSecretText(value: string, secrets: readonly string[]): string {
-    const matchedRanges: SecretTextRange[] = [];
-    for (const secret of new Set(secrets)) {
+    return redactSpellings(value, listSecretSpellings(secrets));
+}
+
+/**
+ * The characters that percent-encoders leave as they are: `encodeURIComponent`, RFC 3986, HTML forms, an encoder
+ * that keeps only letters and digits, and one that keeps nothing. Tokens and API keys rarely hold a character the
+ * first three change, so the last two are the ones that matter for them.
+ */
+const PERCENT_ENCODER_KEPT_CHARACTERS = [/[\w.!~*'()-]/u, /[\w.~-]/u, /[\w.*-]/u, /[A-Za-z0-9]/u, /(?!)/u] as const;
+
+/**
+ * Every way a server may write a secret it repeats: as it is, as a JSON string escapes it (only where it must, or
+ * throughout), and percent-encoded, with hexadecimal digits in either case. Every check for a secret uses this list.
+ */
+function listSecretSpellings(secrets: readonly string[]): readonly string[] {
+    const spellings = new Set<string>();
+    for (const secret of secrets) {
         if (!secret) continue;
-        let searchIndex = 0;
-        while (searchIndex <= value.length - secret.length) {
-            const matchIndex = value.indexOf(secret, searchIndex);
-            if (matchIndex === -1) break;
-            matchedRanges.push({ start: matchIndex, end: matchIndex + secret.length });
-            searchIndex = matchIndex + 1;
+        spellings.add(secret);
+        spellings.add(JSON.stringify(secret).slice(1, -1));
+        const codeUnits = Array.from({ length: secret.length }, (_, index) => secret.charCodeAt(index).toString(16).padStart(4, '0'));
+        spellings.add(codeUnits.map((hex) => `\\u${hex}`).join(''));
+        spellings.add(codeUnits.map((hex) => `\\u${hex.toUpperCase()}`).join(''));
+        const bytes = Array.from(Buffer.from(secret), (byte) => ({
+            character: String.fromCharCode(byte),
+            hex: byte.toString(16).padStart(2, '0'),
+        }));
+        for (const kept of PERCENT_ENCODER_KEPT_CHARACTERS) {
+            const lowerCase = bytes.map(({ character, hex }) => (kept.test(character) ? character : `%${hex}`)).join('');
+            const upperCase = bytes.map(({ character, hex }) => (kept.test(character) ? character : `%${hex.toUpperCase()}`)).join('');
+            for (const encoded of [lowerCase, upperCase]) spellings.add(encoded).add(encoded.replaceAll('%20', '+'));
         }
     }
-    if (matchedRanges.length === 0) return value;
+    return [...spellings];
+}
+
+function redactSpellings(value: string, spellings: readonly string[]): string {
+    const secretRanges = findSecretRanges(value, spellings);
+    if (secretRanges.length === 0) return value;
+    const safeParts: string[] = [];
+    let retainedIndex = 0;
+    for (const range of secretRanges) {
+        const isUtf16 = value.slice(range.start, range.end).includes('\0');
+        safeParts.push(value.slice(retainedIndex, range.start), isUtf16 ? toUtf16ByteText(REDACTED) : REDACTED);
+        retainedIndex = range.end;
+    }
+    safeParts.push(value.slice(retainedIndex));
+    return safeParts.join('');
+}
+
+/** Locates every occurrence of every spelling, merging the ones that overlap, in order. */
+function findSecretRanges(value: string, spellings: readonly string[]): readonly SecretTextRange[] {
+    const matchedRanges: SecretTextRange[] = [];
+    for (const spelling of spellings) {
+        let matchIndex = value.indexOf(spelling);
+        while (matchIndex !== -1) {
+            matchedRanges.push({ start: matchIndex, end: matchIndex + spelling.length });
+            matchIndex = value.indexOf(spelling, matchIndex + 1);
+        }
+    }
+    if (matchedRanges.length < 2) return matchedRanges;
 
     matchedRanges.sort((left, right) => left.start - right.start || right.end - left.end);
     const mergedRanges: SecretTextRange[] = [];
@@ -89,100 +110,79 @@ export function redactKnownSecretText(value: string, secrets: readonly string[])
         const previousRange = mergedRanges.at(-1);
         if (previousRange === undefined || matchedRange.start >= previousRange.end) {
             mergedRanges.push(matchedRange);
-            continue;
-        }
-        if (matchedRange.end > previousRange.end) {
+        } else if (matchedRange.end > previousRange.end) {
             mergedRanges[mergedRanges.length - 1] = { start: previousRange.start, end: matchedRange.end };
         }
     }
-
-    const safeParts: string[] = [];
-    let retainedIndex = 0;
-    for (const matchedRange of mergedRanges) {
-        safeParts.push(value.slice(retainedIndex, matchedRange.start), '[REDACTED]');
-        retainedIndex = matchedRange.end;
-    }
-    safeParts.push(value.slice(retainedIndex));
-    return safeParts.join('');
+    return mergedRanges;
 }
 
-/** Checks decoded JSON strings and keys for known secrets, failing closed if the traversal budget is exceeded. */
-export function decodedJsonContainsKnownSecret(value: DecodedJsonValue, secrets: readonly string[]): boolean {
-    const knownSecrets = [...new Set(secrets)].filter(Boolean);
-    if (knownSecrets.length === 0) return false;
-
-    const pendingValues: DecodedJsonValue[] = [value];
-    const visitedContainers = new Set<object>();
-    let visitedNodes = 0;
-    while (pendingValues.length > 0) {
-        visitedNodes += 1;
-        if (visitedNodes > MAX_REDACTION_VISITED_NODES) return true;
-        const currentValue = pendingValues.pop();
-        if (currentValue === undefined) continue;
-        if (isDecodedJsonString(currentValue)) {
-            if (knownSecrets.some((secret) => currentValue.includes(secret))) return true;
-            continue;
-        }
-        if (!isDecodedJsonContainer(currentValue)) continue;
-        if (visitedContainers.has(currentValue)) return true;
-        visitedContainers.add(currentValue);
-        if (isDecodedJsonArray(currentValue)) {
-            pendingValues.push(...currentValue);
-            continue;
-        }
-        for (const [name, childValue] of Object.entries(currentValue)) {
-            if (knownSecrets.some((secret) => name.includes(secret))) return true;
-            pendingValues.push(childValue);
-        }
-    }
-    return false;
+/** Replaces known secrets in a complete body, leaving every other byte; returns `bytes` itself when none occurs. */
+export function redactSecretBytes(bytes: Uint8Array, secrets: readonly string[]): Uint8Array {
+    const text = toByteText(bytes);
+    const redactedText = redactSpellings(text, listSecretByteTexts(secrets));
+    return redactedText === text ? bytes : Buffer.from(redactedText, 'latin1');
 }
 
-/** Checks JSON escape sequences in incomplete text for known secrets and fails closed on invalid escapes. */
-export function jsonEscapedTextContainsKnownSecret(value: string, secrets: readonly string[]): boolean {
-    const knownSecrets = [...new Set(secrets)].filter(Boolean);
-    if (knownSecrets.length === 0 || !value.includes('\\')) return false;
-
-    let decoded = '';
-    for (let index = 0; index < value.length; index += 1) {
-        const character = value[index];
-        if (character !== '\\') {
-            decoded += character;
-            continue;
-        }
-        const escape = value[index + 1];
-        if (escape === undefined) return true;
-        const simpleEscape = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' }[escape];
-        if (simpleEscape !== undefined) {
-            decoded += simpleEscape;
-            index += 1;
-            continue;
-        }
-        if (escape !== 'u') return true;
-        const hexadecimalCodeUnit = value.slice(index + 2, index + 6);
-        if (!/^[0-9a-fA-F]{4}$/u.test(hexadecimalCodeUnit)) return true;
-        decoded += String.fromCharCode(Number.parseInt(hexadecimalCodeUnit, 16));
-        index += 5;
-    }
-    return knownSecrets.some((secret) => decoded.includes(secret));
+/** Replaces known secrets in a body that arrives in chunks. */
+export interface SecretByteRedactor {
+    /** Takes the next chunk and returns the bytes that can no longer be part of a secret. */
+    redact(chunk: Uint8Array): Uint8Array;
+    /** Returns the bytes still held back once the body has ended. */
+    finish(): Uint8Array;
 }
 
-/** Decodes valid percent-escape runs and checks whether they reveal a known secret. */
-export function percentEncodedTextContainsKnownSecret(value: string, secrets: readonly string[]): boolean {
-    const knownSecrets = [...new Set(secrets)].filter(Boolean);
-    if (knownSecrets.length === 0 || !/%[0-9a-fA-F]{2}/u.test(value)) return false;
-
-    let invalidEncoding = false;
-    const decoded = value.replace(/(?:%[0-9a-fA-F]{2})+/gu, (encodedRun) => {
-        try {
-            return decodeURIComponent(encodedRun);
-        } catch {
-            invalidEncoding = true;
-            return encodedRun;
+/** Creates a redactor that holds back only the tail a secret could still continue from; `getSecrets` is read per chunk. */
+export function createSecretByteRedactor(getSecrets: () => readonly string[]): SecretByteRedactor {
+    let heldText = '';
+    let knownSecrets: readonly string[] = [];
+    let spellings: readonly string[] = [];
+    // A body has many chunks and its secrets seldom change, so they are spelled out only when they do.
+    const readSpellings = (): readonly string[] => {
+        const secrets = getSecrets();
+        if (secrets.length !== knownSecrets.length || secrets.some((secret, index) => secret !== knownSecrets[index])) {
+            knownSecrets = [...secrets];
+            spellings = listSecretByteTexts(knownSecrets);
         }
-    });
-    if (invalidEncoding) return true;
-    return knownSecrets.some((secret) => decoded.includes(secret) || decoded.replaceAll('+', ' ').includes(secret));
+        return spellings;
+    };
+    return {
+        redact: (chunk) => {
+            const byteTexts = readSpellings();
+            const longestSecret = Math.max(1, ...byteTexts.map((byteText) => byteText.length));
+            const text = heldText + toByteText(chunk);
+            let releasedLength = Math.max(0, text.length - (longestSecret - 1));
+            for (const range of findSecretRanges(text, byteTexts)) {
+                if (range.start < releasedLength && range.end > releasedLength) releasedLength = range.start;
+            }
+            heldText = text.slice(releasedLength);
+            return Buffer.from(redactSpellings(text.slice(0, releasedLength), byteTexts), 'latin1');
+        },
+        finish: () => {
+            const text = redactSpellings(heldText, readSpellings());
+            heldText = '';
+            return Buffer.from(text, 'latin1');
+        },
+    };
+}
+
+/** Views bytes as text with one character per byte, so replacing part of it cannot change the rest. */
+function toByteText(bytes: Uint8Array): string {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
+}
+
+/** The byte sequences each secret appears as in a body, whatever charset the body declares: UTF-8 and UTF-16. */
+function listSecretByteTexts(secrets: readonly string[]): readonly string[] {
+    return listSecretSpellings(secrets).flatMap((spelling) => [toByteText(Buffer.from(spelling)), toUtf16ByteText(spelling)]);
+}
+
+/**
+ * The bytes UTF-16 text has in both byte orders: from its first character's low byte to its last one's, with a zero
+ * between each two. Matching and replacing exactly these keeps the text around them aligned. A credential is sent in
+ * a header, so it has no character whose high byte is not zero.
+ */
+function toUtf16ByteText(text: string): string {
+    return text.split('').join('\0');
 }
 
 /** Decodes valid JSON text into the closed JSON domain used by redaction and transport code. */
@@ -191,132 +191,67 @@ export function parseDecodedJsonText(serializedJson: string): DecodedJsonValue {
     return JSON.parse(serializedJson) as DecodedJsonValue;
 }
 
-/** Redacts decoded JSON secrets and reports when traversal budgets omit a source subtree. */
-export function createDecodedJsonRedactionResult(value: DecodedJsonValue, secrets: readonly string[]): DecodedJsonRedactionResult {
-    let redactedValue: DecodedJsonValue = TRUNCATED_JSON_SUBTREE_SENTINEL;
-    let wasTruncated = false;
-    let remainingVisitedNodeBudget = MAX_REDACTION_VISITED_NODES - 1;
-    const pendingValues: PendingJsonRedaction[] = [
-        {
-            assign: (safeValue: DecodedJsonValue) => {
-                redactedValue = safeValue;
-            },
-            depth: 0,
-            kind: 'value',
-            value,
-        },
-    ];
+/**
+ * Replaces known secrets in every string and property name, returning `value` itself when none occurs.
+ * Nothing else is changed or left out, whatever the size, and nesting depth costs no stack.
+ */
+export function redactDecodedJsonSecrets(value: DecodedJsonValue, secrets: readonly string[]): DecodedJsonValue {
+    const spellings = listSecretSpellings(secrets);
+    if (spellings.length === 0) return value;
+    const pendingCopies: PendingJsonCopy[] = [];
+    let secretFound = false;
+    const redactText = (text: string): string => {
+        const redactedText = redactSpellings(text, spellings);
+        if (redactedText !== text) secretFound = true;
+        return redactedText;
+    };
+    const copyValue = (source: DecodedJsonValue): DecodedJsonValue => {
+        if (isDecodedJsonString(source)) return redactText(source);
+        if (isDecodedJsonArray(source)) {
+            const target: DecodedJsonValue[] = [];
+            pendingCopies.push({ kind: 'array', source, target });
+            return target;
+        }
+        if (isDecodedJsonObject(source)) {
+            const target: DecodedJsonObject = {};
+            pendingCopies.push({ kind: 'object', source, target });
+            return target;
+        }
+        return source;
+    };
 
-    while (pendingValues.length > 0) {
-        const pendingValue = pendingValues.pop();
-        if (!pendingValue) break;
-
-        if (pendingValue.kind === 'array') {
-            const { depth, sourceValues, target } = pendingValue;
-            const nextValue = sourceValues.next();
-            if (nextValue.done) continue;
-            const index = target.length;
-            target.push(TRUNCATED_JSON_SUBTREE_SENTINEL);
-            pendingValues.push(pendingValue);
-            pendingValues.push({
-                assign: (safeValue: DecodedJsonValue) => {
-                    target[index] = safeValue;
-                },
-                depth,
-                kind: 'value',
-                value: nextValue.value,
+    const redactedValue = copyValue(value);
+    for (let pending = pendingCopies.pop(); pending !== undefined; pending = pendingCopies.pop()) {
+        if (pending.kind === 'array') {
+            for (const child of pending.source) pending.target.push(copyValue(child));
+            continue;
+        }
+        for (const [name, child] of Object.entries(pending.source)) {
+            // Defined, not assigned: a server may name a property `__proto__`.
+            Object.defineProperty(pending.target, redactText(name), {
+                configurable: true,
+                enumerable: true,
+                value: copyValue(child),
+                writable: true,
             });
-            continue;
         }
-
-        if (pendingValue.kind === 'object') {
-            const { depth, sourceEntries, target } = pendingValue;
-            const nextProperty = sourceEntries.next();
-            if (nextProperty.done) continue;
-
-            const [name, sourceValue] = nextProperty.value;
-            const redactedName = redactKnownSecretText(name, secrets);
-            pendingValues.push(pendingValue);
-            pendingValues.push({
-                assign: (safeValue: DecodedJsonValue) => {
-                    Object.defineProperty(target, redactedName, {
-                        configurable: true,
-                        enumerable: true,
-                        value: safeValue,
-                        writable: true,
-                    });
-                },
-                depth,
-                kind: 'value',
-                value: SENSITIVE_FIELD_NAME_PATTERN.test(name) ? '[REDACTED]' : sourceValue,
-            });
-            continue;
-        }
-
-        const { assign, depth, value: currentValue } = pendingValue;
-        if (depth > MAX_REDACTED_JSON_DEPTH) {
-            wasTruncated = true;
-            assign(TRUNCATED_JSON_SUBTREE_SENTINEL);
-            continue;
-        }
-
-        if (isDecodedJsonString(currentValue)) {
-            assign(redactKnownSecretText(currentValue, secrets));
-            continue;
-        }
-        if (!isDecodedJsonContainer(currentValue)) {
-            assign(currentValue);
-            continue;
-        }
-        if (depth === MAX_REDACTED_JSON_DEPTH) {
-            wasTruncated = true;
-            assign(TRUNCATED_JSON_SUBTREE_SENTINEL);
-            continue;
-        }
-
-        if (isDecodedJsonArray(currentValue)) {
-            if (currentValue.length > remainingVisitedNodeBudget) {
-                wasTruncated = true;
-                assign(TRUNCATED_JSON_SUBTREE_SENTINEL);
-                continue;
-            }
-            remainingVisitedNodeBudget -= currentValue.length;
-
-            const safeEntries: DecodedJsonValue[] = [];
-            assign(safeEntries);
-            pendingValues.push({
-                depth: depth + 1,
-                kind: 'array',
-                sourceValues: currentValue[Symbol.iterator](),
-                target: safeEntries,
-            });
-            continue;
-        }
-
-        if (!isDecodedJsonObject(currentValue)) {
-            assign(currentValue);
-            continue;
-        }
-
-        const retainedPropertyCount = countOwnEnumerablePropertiesWithinBudget(currentValue, remainingVisitedNodeBudget);
-        if (retainedPropertyCount === undefined) {
-            wasTruncated = true;
-            assign(TRUNCATED_JSON_SUBTREE_SENTINEL);
-            continue;
-        }
-        remainingVisitedNodeBudget -= retainedPropertyCount;
-
-        const safeRecord: DecodedJsonObject = {};
-        assign(safeRecord);
-        pendingValues.push({
-            depth: depth + 1,
-            kind: 'object',
-            sourceEntries: Object.entries(currentValue)[Symbol.iterator](),
-            target: safeRecord,
-        });
     }
+    return secretFound ? redactedValue : value;
+}
 
-    return { redactedValue, wasTruncated };
+/** Reports whether arrays and objects nest more than `maximumDepth` levels, without recursing. */
+export function isJsonDeeperThan(value: DecodedJsonValue, maximumDepth: number): boolean {
+    let level: readonly DecodedJsonValue[] = isDecodedJsonArray(value) || isDecodedJsonObject(value) ? [value] : [];
+    for (let depth = 1; level.length > 0; depth += 1) {
+        if (depth > maximumDepth) return true;
+        const nextLevel: DecodedJsonValue[] = [];
+        for (const container of level) {
+            const children = isDecodedJsonArray(container) ? container : isDecodedJsonObject(container) ? Object.values(container) : [];
+            for (const child of children) if (isDecodedJsonArray(child) || isDecodedJsonObject(child)) nextLevel.push(child);
+        }
+        level = nextLevel;
+    }
+    return false;
 }
 
 /** Narrows a decoded JSON value to a string without reinterpreting unparsed input. */
@@ -324,35 +259,14 @@ function isDecodedJsonString(value: DecodedJsonValue): value is string {
     return Object.prototype.toString.call(value) === '[object String]';
 }
 
-/** Narrows a decoded JSON value to one of the two traversable container variants. */
-function isDecodedJsonContainer(value: DecodedJsonValue): value is readonly DecodedJsonValue[] | DecodedJsonObject {
-    return value !== null && Object(value) === value;
-}
-
-/** Narrows a decoded JSON container to its array variant. */
+/** Narrows a decoded JSON value to its array variant. */
 function isDecodedJsonArray(value: DecodedJsonValue): value is readonly DecodedJsonValue[] {
     return Array.isArray(value);
 }
 
-/** Narrows a decoded JSON container to its string-keyed object variant. */
+/** Narrows a decoded JSON value to its string-keyed object variant. */
 function isDecodedJsonObject(value: DecodedJsonValue): value is DecodedJsonObject {
     return value !== null && Object(value) === value && !Array.isArray(value);
-}
-
-/** Counts object properties only until the next property would exceed the retained-node budget. */
-function countOwnEnumerablePropertiesWithinBudget(value: DecodedJsonObject, maximumCount: number): number | undefined {
-    let propertyCount = 0;
-    for (const name in value) {
-        if (!Object.hasOwn(value, name)) continue;
-        propertyCount += 1;
-        if (propertyCount > maximumCount) return undefined;
-    }
-    return propertyCount;
-}
-
-/** Redacts decoded JSON secrets within explicit depth and retained-node safety budgets. */
-export function redactDecodedJsonSecrets(value: DecodedJsonValue, secrets: readonly string[]): DecodedJsonValue {
-    return createDecodedJsonRedactionResult(value, secrets).redactedValue;
 }
 
 /** Retains only a bounded media type token after exact-secret redaction; parameters and invalid values are omitted. */

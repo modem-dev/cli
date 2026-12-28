@@ -21,6 +21,7 @@ import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions 
 import { renderArgv } from '../output/text-render.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { recordOnboardingEvent } from '../telemetry/onboarding-telemetry.ts';
+import { createLoginPending } from './auth-command.ts';
 import { renderIntegrationTable } from './integrations-command.ts';
 import { installBundledSkill } from './skill-command.ts';
 
@@ -105,10 +106,10 @@ async function runSetupWizard(options: InitOptions, dependencies: CliCommandDepe
             force: false,
             prompt: true,
         });
-        if (signIn.status !== 'signed_in') throw new CliExit('Sign-in did not complete', 6, { code: 'CLI_LOGIN_PENDING', retryable: true });
+        if (signIn.status !== 'signed_in') throw createLoginPending(signIn);
         say(
-            `${signIn.already_signed_in ? 'Already signed in' : 'Signed in'} as ${signIn.person.email}, working in ` +
-                `${signIn.organization.name} (${signIn.organization.slug}). To work in another, run: ${renderArgv(pin(ORGANIZATION_SWITCH_ARGV))}`,
+            `${signIn.already_signed_in ? 'Already signed in' : 'Signed in'} as ${renderTerminalSafeText(signIn.person.email)}, working in ` +
+                `${renderTerminalSafeText(`${signIn.organization.name} (${signIn.organization.slug})`)}. To work in another, run: ${renderArgv(pin(ORGANIZATION_SWITCH_ARGV))}`,
         );
     }
 
@@ -143,7 +144,10 @@ async function runSetupWizard(options: InitOptions, dependencies: CliCommandDepe
             }
             if (report.changed) recordOnboardingEvent(dependencies, 'mcp_installed', { host: report.host, user_scope: true });
             // Claude Code user scope is changed by Claude's own CLI; every other target is a file this CLI wrote.
-            const where = report.ran_argv !== undefined ? ` by running \`${renderArgv(report.ran_argv)}\`` : ` in ${report.path ?? ''}`;
+            const where =
+                report.ran_argv !== undefined
+                    ? ` by running ${report.ran_argv.map((argv) => `\`${renderArgv(argv)}\``).join(' and ')}`
+                    : ` in ${report.path ?? ''}`;
             say(`${report.changed ? 'Registered' : 'Already registered'}${where} (URL only; no credential written).`);
         });
     } else if (mcpAnswer !== '') say('Not a known agent; skipped.');
@@ -177,10 +181,11 @@ async function connectIntegrations(dependencies: CliCommandDependencies, say: (t
                 timeoutSeconds: DEFAULT_CONNECT_TIMEOUT_SECONDS,
                 intervalSeconds: DEFAULT_CONNECT_POLL_INTERVAL_SECONDS,
             });
+            const name = renderTerminalSafeText(outcome.display_name);
             say(
                 outcome.status === 'connected'
-                    ? `${outcome.display_name} is connected.`
-                    : `${outcome.display_name} is not connected yet. Check later with: ${renderArgv(pin(outcome.resume_argv ?? []))}`,
+                    ? `${name} is connected.`
+                    : `${name} is not connected yet. Check later with: ${renderArgv(pin(outcome.resume_argv ?? []))}`,
             );
         }
     });

@@ -5,11 +5,11 @@ import { collectToolText, createToolError } from './tool-call.ts';
 
 /** The tools that make up the Modem agent's run lifecycle on the MCP server. */
 export const AGENT_INVOKE_TOOL = 'modem_agent_invoke';
-export const AGENT_SEND_MESSAGE_TOOL = 'modem_agent_send_message';
-export const AGENT_GET_RUN_TOOL = 'modem_agent_get_run';
-export const AGENT_CANCEL_RUN_TOOL = 'modem_agent_cancel_run';
+const AGENT_SEND_MESSAGE_TOOL = 'modem_agent_send_message';
+const AGENT_GET_RUN_TOOL = 'modem_agent_get_run';
+const AGENT_CANCEL_RUN_TOOL = 'modem_agent_cancel_run';
 /** The longest the server holds one `modem_agent_get_run` open. */
-export const AGENT_MAX_WAIT_SECONDS = 25;
+const AGENT_MAX_WAIT_SECONDS = 25;
 
 const runHandleSchema = z.object({ conversation_id: z.string().min(1), run_id: z.string().min(1) });
 
@@ -44,11 +44,12 @@ export async function startAgentRun(
 
 /** Reads a run once, letting the server hold the request up to `waitSeconds` for it to finish. */
 export async function readAgentRun(client: McpClient, handle: AgentRunHandle, waitSeconds: number): Promise<AgentRunState> {
-    const result = await client.callTool(AGENT_GET_RUN_TOOL, {
+    const input = {
         conversation_id: handle.conversation_id,
         run_id: handle.run_id,
         wait_seconds: Math.max(0, Math.min(AGENT_MAX_WAIT_SECONDS, Math.floor(waitSeconds))),
-    });
+    };
+    const result = await client.callTool(AGENT_GET_RUN_TOOL, input, true);
     if (result.isError) throw createToolError(AGENT_GET_RUN_TOOL, result);
     const state = parseStructured(AGENT_GET_RUN_TOOL, result, runStateSchema);
     // Older servers put the answer only in the text content; keep it rather than report an empty answer.
@@ -56,9 +57,10 @@ export async function readAgentRun(client: McpClient, handle: AgentRunHandle, wa
     return state;
 }
 
-/** Asks the server to cancel a run; returns the status it reports (`cancelled` or `already_terminal`). */
+/** Asks the server to cancel a run, which is safe to repeat; returns the status it reports (`cancelled` or `already_terminal`). */
 export async function cancelAgentRun(client: McpClient, handle: AgentRunHandle): Promise<string> {
-    const result = await client.callTool(AGENT_CANCEL_RUN_TOOL, { conversation_id: handle.conversation_id, run_id: handle.run_id });
+    const input = { conversation_id: handle.conversation_id, run_id: handle.run_id };
+    const result = await client.callTool(AGENT_CANCEL_RUN_TOOL, input, true);
     if (result.isError) throw createToolError(AGENT_CANCEL_RUN_TOOL, result);
     return parseStructured(AGENT_CANCEL_RUN_TOOL, result, z.object({ status: z.string() })).status;
 }

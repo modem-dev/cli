@@ -1,9 +1,10 @@
 import { CliExit } from '../core/cli-errors.ts';
 
-const MAXIMUM_PATH_DECODING_PASSES = 8;
+/** A `.` or `..` path segment, however its dots are written: URL parsing resolves these away. */
+const DOT_SEGMENT_PATTERN = /^(?:\.|%2e){1,2}$/iu;
 
 /** Parses a query option at its first equals sign and requires the documented key=value form. */
-export function parseCliQueryEntry(entry: string): readonly [string, string] {
+function parseCliQueryEntry(entry: string): readonly [string, string] {
     const equalsIndex = entry.indexOf('=');
     if (equalsIndex === -1) throw new CliExit('Query entry must use the form "key=value"', 3);
 
@@ -28,26 +29,15 @@ export function resolveApiRequestUrl(baseUrl: URL, rawPath: string, queryEntries
         throw new CliExit('Request path must be a relative path beneath the API root', 3);
     }
 
-    let decodedPathname = rawPathname;
-    for (let decodePass = 0; decodedPathname.includes('%') && decodePass < MAXIMUM_PATH_DECODING_PASSES; decodePass += 1) {
-        try {
-            decodedPathname = decodeURIComponent(decodedPathname);
-        } catch {
-            throw new CliExit('Request path contains invalid percent encoding', 3);
-        }
+    if (/%(?![\da-f]{2})/iu.test(rawPathname)) {
+        throw new CliExit('Request path contains invalid percent encoding; write a literal percent sign as %25', 3);
     }
-    if (decodedPathname.includes('%')) {
-        throw new CliExit(`Request path exceeds ${MAXIMUM_PATH_DECODING_PASSES} percent-decoding passes`, 3);
-    }
-    if (
-        decodedPathname.startsWith('//') ||
-        decodedPathname.includes('\\') ||
-        decodedPathname.split('/').some((segment) => segment === '..' || segment === '.')
-    ) {
+    if (rawPathname.split('/').some((segment) => DOT_SEGMENT_PATTERN.test(segment))) {
         throw new CliExit('Request path cannot contain traversal or escape the API root', 3);
     }
 
-    const requestUrl = new URL(rawPathname.replace(/^\/+/u, ''), baseUrl);
+    // `./` keeps a first segment that contains a colon from being read as a URL scheme.
+    const requestUrl = new URL(`./${rawPathname.replace(/^\//u, '')}`, baseUrl);
     const basePath = baseUrl.pathname;
     if (requestUrl.origin !== baseUrl.origin || !requestUrl.pathname.startsWith(basePath)) {
         throw new CliExit('Request path escaped the configured API root', 3);

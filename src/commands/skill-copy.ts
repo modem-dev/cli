@@ -25,6 +25,9 @@ const MAX_SKILL_COPY_ENTRIES = 256;
 const MAX_SKILL_COPY_FILE_BYTES = 1024 * 1024;
 const MAX_SKILL_COPY_MARKER_BYTES = 4096;
 
+/** Files an operating system's file manager leaves in a directory it shows; they are not part of a skill. */
+const OS_METADATA_FILE_NAMES: ReadonlySet<string> = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+
 /** One skill file, by its `/`-separated path relative to the skill directory. */
 interface SkillFile {
     readonly relativePath: string;
@@ -80,7 +83,7 @@ function readBundledSkillFiles(): Promise<readonly SkillFile[]> {
         const entries = await readdir(MODEM_CLI_SKILL_PATH, { recursive: true, withFileTypes: true });
         const files = await Promise.all(
             entries
-                .filter((entry) => entry.isFile())
+                .filter((entry) => entry.isFile() && !OS_METADATA_FILE_NAMES.has(entry.name))
                 .map(async (entry) => {
                     const absolutePath = path.join(entry.parentPath, entry.name);
                     return {
@@ -106,7 +109,7 @@ async function readSkillCopyMarker(io: CliIo, directory: string): Promise<z.infe
     }
 }
 
-/** Reads every file of an installed copy except the marker; `undefined` when anything in it is not a plain file or directory. */
+/** Reads every file of an installed copy except the marker and OS metadata; `undefined` when anything in it is not a plain file or directory. */
 async function readInstalledSkillFiles(io: CliIo, root: string): Promise<readonly SkillFile[] | undefined> {
     const files: SkillFile[] = [];
     const pending = [''];
@@ -126,6 +129,7 @@ async function readInstalledSkillFiles(io: CliIo, root: string): Promise<readonl
                 continue;
             }
             if (state.kind !== 'other') return undefined;
+            if (OS_METADATA_FILE_NAMES.has(name)) continue;
             try {
                 files.push({ relativePath, contents: await io.readFile(absolutePath, { maxBytes: MAX_SKILL_COPY_FILE_BYTES }) });
             } catch {

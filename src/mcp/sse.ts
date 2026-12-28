@@ -2,7 +2,6 @@
 export interface ServerSentEvent {
     readonly event: string;
     readonly data: string;
-    readonly id?: string;
 }
 
 /** Raised when an event stream grows past the byte budget its reader was given. */
@@ -17,7 +16,7 @@ export class ServerSentEventLimitError extends Error {
  * Parses a `text/event-stream` body into events as they arrive (WHATWG HTML, "server-sent events").
  *
  * Lines end with LF, CR, or CRLF; a blank line dispatches the event; `:` lines are comments (servers send
- * them as keep-alives); a leading BOM is ignored. An event with no `data` field is not dispatched. Reading
+ * them as keep-alives); a leading BOM is dropped by the decoder. An event with no `data` field is not dispatched. Reading
  * stops with {@link ServerSentEventLimitError} once more than `maximumBytes` have been received, so a
  * misbehaving server cannot grow the CLI's memory without bound.
  */
@@ -31,15 +30,12 @@ export async function* readServerSentEvents(
     let receivedBytes = 0;
     let dataLines: string[] = [];
     let eventName = '';
-    let eventId: string | undefined;
-    let atStreamStart = true;
 
     const dispatch = (): ServerSentEvent | undefined => {
         const event = dataLines.length === 0 ? undefined : { event: eventName === '' ? 'message' : eventName, data: dataLines.join('\n') };
         dataLines = [];
         eventName = '';
-        if (event === undefined) return undefined;
-        return eventId === undefined ? event : { ...event, id: eventId };
+        return event;
     };
     const acceptLine = (line: string): ServerSentEvent | undefined => {
         if (line === '') return dispatch();
@@ -50,7 +46,6 @@ export async function* readServerSentEvents(
         if (value.startsWith(' ')) value = value.slice(1);
         if (field === 'data') dataLines.push(value);
         else if (field === 'event') eventName = value;
-        else if (field === 'id' && !value.includes('\0')) eventId = value;
         return undefined;
     };
 
@@ -61,10 +56,6 @@ export async function* readServerSentEvents(
             receivedBytes += value.byteLength;
             if (receivedBytes > maximumBytes) throw new ServerSentEventLimitError(maximumBytes);
             buffer += decoder.decode(value, { stream: true });
-            if (atStreamStart && buffer.length > 0) {
-                if (buffer.startsWith('﻿')) buffer = buffer.slice(1);
-                atStreamStart = false;
-            }
             while (true) {
                 const lineEnd = buffer.search(/[\r\n]/u);
                 if (lineEnd === -1) break;

@@ -343,3 +343,118 @@ describe('modem profile remove', () => {
         expect((await harness.run('profile', 'remove', 'ghost')).envelope().error?.code).toBe('CLI_PROFILE_UNKNOWN');
     });
 });
+
+describe('modem profile: results', () => {
+    it('reads as sentences on a terminal', async () => {
+        const harness = createCliHarness({ io: { stdoutIsTTY: true } });
+        await harness.run('profile', 'add', 'staging', '--use');
+
+        expect((await harness.run('profile', 'remove', 'staging')).stdout).toBe(
+            'Removed profile staging. The active profile is now default.\n',
+        );
+        await harness.run('profile', 'add', 'other');
+        expect((await harness.run('profile', 'remove', 'other')).stdout).toBe('Removed profile other.\n');
+    });
+
+    it.each([
+        ['add', ['profile', 'add', 'staging']],
+        ['use', ['profile', 'use', 'local']],
+        ['remove', ['profile', 'remove', 'local']],
+    ])('`profile %s` says it was applied when only its result could not be delivered', async (_name, argv) => {
+        const harness = createCliHarness();
+        await harness.run('profile', 'add', 'local');
+
+        // No jq on this machine: the change is made, the projection is not.
+        const result = await harness.run(...argv, '--jq', '.data');
+
+        expect(result.exitCode).not.toBe(0);
+        expect(result.envelope().error?.details).toMatchObject({ local_state_outcome: 'applied' });
+    });
+
+    it.each(['', '../x', 'Staging', 'a b'])('refuses the name %j', async (name) => {
+        const harness = createCliHarness();
+        const before = [...harness.io.files.keys()];
+
+        expect((await harness.run('profile', 'add', name)).exitCode).toBe(3);
+        expect([...harness.io.files.keys()]).toEqual(before);
+    });
+});
+
+describe('a chosen profile that cannot be used', () => {
+    const CONFIG_PATH = `${TEST_CLI_HOME}/.modem/config.json`;
+    const SETTINGS_PATH = `${PROFILE_DIRECTORY}/profile.json`;
+
+    async function createHarnessUsingLocal() {
+        const harness = createCliHarness();
+        await harness.run('profile', 'add', 'local', ...LOCAL_ENDPOINTS, '--use');
+        return harness;
+    }
+
+    it.each([
+        ['the stored choice is damaged', CONFIG_PATH, '{"active_profile":', 'modem profile use <name>'],
+        ['the profile’s settings are damaged', SETTINGS_PATH, '{}', 'modem profile add local'],
+        [
+            'the profile’s settings name an unsafe endpoint',
+            SETTINGS_PATH,
+            JSON.stringify({ app_url: 'http://example.test', api_url: 'https://example.test/v1', mcp_url: 'https://example.test/mcp' }),
+            'modem profile add local',
+        ],
+    ])('fails, sending nothing, when %s', async (_name, path, contents, repair) => {
+        const harness = await createHarnessUsingLocal();
+        harness.io.files.set(path, contents);
+
+        const result = await harness.run('integrations', 'list');
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error).toMatchObject({
+            code: 'CLI_PROFILE_UNUSABLE',
+            message: expect.stringContaining(repair),
+            details: { path, reason: 'invalid' },
+        });
+        expect(harness.fake.requests).toEqual([]);
+    });
+
+    it('fails as for an unknown profile when the chosen one is gone', async () => {
+        const harness = await createHarnessUsingLocal();
+        harness.io.files.delete(SETTINGS_PATH);
+
+        const result = await harness.run('integrations', 'list');
+
+        expect(result.exitCode).toBe(3);
+        expect(result.envelope().error).toMatchObject({ code: 'CLI_PROFILE_UNKNOWN', details: { profile: 'local' } });
+        expect(harness.fake.requests).toEqual([]);
+    });
+
+    it('is repaired by the command the failure names', async () => {
+        const harness = await createHarnessUsingLocal();
+        harness.io.files.set(SETTINGS_PATH, '{}');
+        harness.io.files.set(CONFIG_PATH, 'not json');
+
+        expect((await harness.run('profile', 'show', 'local')).envelope().error?.code).toBe('CLI_PROFILE_UNUSABLE');
+        expect((await harness.run('profile', 'add', 'local', ...LOCAL_ENDPOINTS)).exitCode).toBe(0);
+        expect((await harness.run('profile', 'use', 'local')).exitCode).toBe(0);
+
+        expect((await harness.run('profile', 'list')).data()).toMatchObject({ active: 'local', selected_by: 'config' });
+    });
+
+    it('can be removed', async () => {
+        const harness = await createHarnessUsingLocal();
+        harness.io.files.set(SETTINGS_PATH, '{}');
+
+        expect((await harness.run('profile', 'remove', 'local')).data()).toMatchObject({ removed: true, active_reset_to_default: true });
+        expect((await harness.run('auth', 'status')).exitCode).toBe(0);
+    });
+
+    it('can be left, signed in to a server that is gone, with `auth logout --local`', async () => {
+        const harness = createCliHarness({ signedIn: false, io: { env: LOCAL_ENVIRONMENT } });
+        await harness.run('profile', 'add', 'second', '--use');
+        await harness.run('auth', 'login', '--email', 'ada@example.test', '--no-wait');
+        await harness.run('auth', 'login', '--resume', '--code', harness.fake.approveClaim());
+        harness.fake.failNext('/oauth2/revoke', () => new Response('gone', { status: 502 }), 10);
+        expect((await harness.run('auth', 'logout')).exitCode).toBe(1);
+
+        expect((await harness.run('auth', 'logout', '--local')).exitCode).toBe(0);
+
+        expect((await harness.run('profile', 'remove', 'second')).exitCode).toBe(0);
+    });
+});

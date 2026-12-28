@@ -3,7 +3,13 @@ import { CliExit, createAppliedLocalStateOutputFailure, routeJsonlStreamFailure 
 import { createTestCliIo, type TestCliIo } from '../core/test-cli-io.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { createCliFailureEnvelope, createCliSuccessEnvelope } from './cli-output.ts';
-import { reserveRawCommandOutput, writeCliFailureWithFallback, writeCommandPayload } from './command-output.ts';
+import {
+    assertCommandOutputWritable,
+    reserveRawCommandOutput,
+    writeCliFailureWithFallback,
+    writeCommandPayload,
+} from './command-output.ts';
+import { writeRawApiResponse } from './raw-api-output.ts';
 
 const HOSTILE_PATH_CONTROL = '\u009b';
 /** Payload text far above any size a caller could mistake for a truncation limit. */
@@ -244,4 +250,31 @@ describe.each([
         expect(receipt).not.toHaveProperty('next_steps');
         expect(io.stderr).toEqual([]);
     });
+});
+
+it.each(['~/x.json', '~'])('refuses %s, which no shell expanded', async (outputFile) => {
+    await expect(assertCommandOutputWritable(createTestCliIo(), outputFile)).rejects.toMatchObject({
+        code: 'CLI_OUTPUT_PATH_INVALID',
+        exitCode: 3,
+        message: expect.stringContaining('write the home directory out in full'),
+    });
+});
+
+it('sends response bytes to a pipe unchanged, and to a terminal as inert text', async () => {
+    const bytes = new Uint8Array([0x1b, 0x5b, 0x32, 0x4a, 0xff]);
+    const pipe = createTestCliIo();
+    const terminal = createTestCliIo({ stdoutIsTTY: true });
+
+    const response = {
+        status: 200,
+        headers: new Headers(),
+        rawBytes: bytes,
+        rawText: Buffer.from(bytes).toString('utf8'),
+        parsedBody: undefined,
+    };
+    for (const io of [pipe, terminal]) await writeRawApiResponse(io, response, undefined);
+
+    expect(pipe.stdoutBytes).toEqual([bytes]);
+    expect(pipe.stdout).toEqual([]);
+    expect(terminal.stdout.join('')).toBe('\\u001b[2J\uFFFD\n');
 });

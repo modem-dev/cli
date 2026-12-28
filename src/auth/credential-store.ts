@@ -5,10 +5,10 @@ import { z } from 'zod';
 import type { CliClock } from '../core/cli-clock.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
+import { requireHomeDirectory } from '../core/home-directory.ts';
 import { isValidHttpHeaderValue } from '../http/http-header-value.ts';
-import { isProcessBackedCliIo } from '../output/command-output.ts';
-import { assertNoSymlinkOrJunctionAncestors } from '../safety/fs-containment.ts';
-import { authkitEndpointsSchema } from './agent-registration.ts';
+import { isProcessBackedCliIo } from '../output/cli-output.ts';
+import { authkitEndpointsSchema, SIGN_IN_REQUEST_DEADLINE_MS } from './agent-registration.ts';
 import { DEFAULT_PROFILE_NAME, getActiveProfile } from './profile-context.ts';
 
 /**
@@ -31,12 +31,19 @@ const PENDING_LOGIN_FILE_NAME = 'pending-login.json';
 const CREDENTIAL_LOCK_FILE_NAME = 'credentials.lock';
 /** How often a process waiting on another's token refresh re-checks the lock. */
 const CREDENTIAL_LOCK_POLL_MS = 100;
-/** A lock held longer than this belongs to a process that died mid-refresh; one refresh is a single HTTP round trip. */
-const CREDENTIAL_LOCK_STALE_MS = 15_000;
+/** A lock held longer than this is abandoned: a holder makes one sign-in request, then a few local file writes. */
+const CREDENTIAL_LOCK_STALE_MS = SIGN_IN_REQUEST_DEADLINE_MS + 5_000;
+/**
+ * The longest to wait for the lock, however many processes are ahead. Whatever
+ * waits for a credential allows more than this, so the failure a person sees names the lock.
+ */
+const CREDENTIAL_LOCK_WAIT_LIMIT_MS = CREDENTIAL_LOCK_STALE_MS + 3_000;
+/** How far ahead of this process's clock a lock may be stamped before the stamp is taken for wrong. */
+const CREDENTIAL_LOCK_CLOCK_TOLERANCE_MS = 1_000;
 
 const MODEM_API_KEY_PREFIX = 'modem_';
 
-/** Bound on stored credential bytes; the one-field record is a few hundred at most. Reading bounded is what makes the read no-follow. */
+/** Bound on stored credential bytes; a record is a few thousand at most. Reading bounded is what makes the read no-follow. */
 const MAX_CREDENTIAL_FILE_BYTES = 64 * 1024;
 /** Permission bits that must never be set on the credential file, which the CLI writes at 0600. */
 const CREDENTIAL_FORBIDDEN_MODE_BITS = 0o077;
@@ -57,7 +64,8 @@ export const modemApiKeySchema = z
 
 const bearerTokenSchema = z.string().min(1).max(16_384).refine(isValidHttpHeaderValue, 'token contains invalid control characters');
 
-const personCredentialSchema = z.strictObject({
+// Unknown fields are dropped, not refused: a record another version of this CLI wrote is still this person's sign-in.
+const personCredentialSchema = z.object({
     /** Dashboard origin the person signed in through. */
     app_origin: z.string().min(1),
     /** API and MCP origins in force when the person signed in; an access token is never sent to any other. */
@@ -73,8 +81,8 @@ const personCredentialSchema = z.strictObject({
     refresh_token: bearerTokenSchema,
     /** The WorkOS organization picked on the claim page, once the first access token has named it. */
     workos_organization_id: z.string().min(1).optional(),
-    /** The Modem organization `/v1/whoami` reported for it. */
-    organization: z.strictObject({ id: z.string(), slug: z.string(), name: z.string() }).optional(),
+    /** The same organization as Modem named it at sign-in, so a dashboard link needs no request. */
+    organization: z.object({ id: z.string(), slug: z.string(), name: z.string() }).optional(),
 });
 
 const storedCredentialSchema = z.union([
@@ -88,7 +96,10 @@ export type StoredCredential = z.infer<typeof storedCredentialSchema>;
 export type StoredPersonCredential = z.infer<typeof personCredentialSchema>;
 
 const pendingLoginSchema = z.strictObject({
+    /** The origins the sign-in was started against; it is finished against these or not at all. */
     app_origin: z.string().min(1),
+    api_origin: z.string().min(1),
+    mcp_origin: z.string().min(1),
     authkit: authkitEndpointsSchema,
     email: z.string().min(1),
     /** The claim token: a secret that mints new attempts and redeems the code. It never leaves this file. */
@@ -105,7 +116,7 @@ export type PendingLogin = z.infer<typeof pendingLoginSchema>;
 /**
  * Why a stored credential could not be used, mapped to the public `error.details.reason`.
  *
- * `missing` — no file; `invalid` — present but not a valid one-field record; `unreadable` — the file
+ * `missing` — no file; `invalid` — present but not a record this CLI wrote; `unreadable` — the file
  * could not be read; `insecure` — the path is unsafe to read: a symlink or non-regular leaf that could
  * redirect the read, or a file another user owns; `unprotected` — this user's own credential, but left
  * readable by other local users.
@@ -125,6 +136,11 @@ type PrivateFileReadResult =
     | { readonly status: 'ok'; readonly serialized: string }
     | { readonly status: 'error'; readonly reason: Exclude<CredentialFailureReason, 'invalid'> };
 
+/** One private record, or the reason it is unavailable. */
+export type PrivateRecordReadResult<Value> =
+    | { readonly status: 'ok'; readonly value: Value }
+    | { readonly status: 'error'; readonly reason: CredentialFailureReason };
+
 /** Resolves the credential path under the user's home directory. */
 export function resolveCredentialFilePath(io: CliIo): string {
     return resolvePrivateModemFilePath(io, CREDENTIAL_FILE_NAME);
@@ -137,13 +153,15 @@ function resolvePrivateModemFilePath(io: CliIo, fileName: string): string {
 
 /** Resolves a path under the private `~/.modem` directory, which every profile shares. */
 export function resolveModemHomePath(io: CliIo, ...segments: readonly string[]): string {
-    const home = io.env.HOME?.trim();
-    if (!home) {
-        throw new CliExit('The HOME environment variable is required to locate the Modem credential', 1, {
-            code: 'CLI_HOME_REQUIRED',
-        });
-    }
-    return path.join(home, CREDENTIAL_DIRECTORY_NAME, ...segments);
+    return path.join(requireCredentialHome(io), CREDENTIAL_DIRECTORY_NAME, ...segments);
+}
+
+/** The home directory, for a command that cannot work without the state stored in it. */
+function requireCredentialHome(io: CliIo): string {
+    return requireHomeDirectory(
+        io,
+        'A home directory is required to locate the Modem credential; set HOME, or authenticate with MODEM_API_KEY',
+    );
 }
 
 /** Resolves one file of a named profile; the default profile's files sit directly under `~/.modem`. */
@@ -175,9 +193,20 @@ export async function readPrivateRecord<Schema extends z.ZodType>(
     filePath: string,
     schema: Schema,
 ): Promise<z.output<Schema> | undefined> {
+    const result = await inspectPrivateRecord(io, filePath, schema);
+    return result.status === 'ok' ? result.value : undefined;
+}
+
+/** As {@link readPrivateRecord}, but says why an unavailable record is unavailable. */
+export async function inspectPrivateRecord<Schema extends z.ZodType>(
+    io: CliIo,
+    filePath: string,
+    schema: Schema,
+): Promise<PrivateRecordReadResult<z.output<Schema>>> {
     const result = await readPrivateModemFile(io, filePath);
-    if (result.status === 'error') return undefined;
-    return parseStoredRecord(schema, result.serialized);
+    if (result.status === 'error') return result;
+    const value = parseStoredRecord(schema, result.serialized);
+    return value === undefined ? { status: 'error', reason: 'invalid' } : { status: 'ok', value };
 }
 
 /** Atomically writes one private JSON record at mode 0600. */
@@ -201,20 +230,32 @@ export async function deletePrivateFile(io: CliIo, filePath: string): Promise<bo
  * same path and so does carry a residual TOCTOU window; it is a second line behind the no-follow open.
  */
 export async function readStoredCredential(io: CliIo): Promise<CredentialReadResult> {
-    const result = await readPrivateModemFile(io, resolveCredentialFilePath(io));
-    if (result.status === 'error') return result;
-    const credential = parseStoredRecord(storedCredentialSchema, result.serialized);
-    if (credential === undefined) return { status: 'error', reason: 'invalid' };
-    return { status: 'ok', credential };
+    const result = await inspectPrivateRecord(io, resolveCredentialFilePath(io), storedCredentialSchema);
+    return result.status === 'ok' ? { status: 'ok', credential: result.value } : result;
+}
+
+/**
+ * Reads the credential that is about to be revoked, deleted or replaced. One other local users could read is
+ * refused for authenticating but returned here: it is the one that most needs revoking.
+ */
+export async function readCredentialToEnd(io: CliIo): Promise<StoredCredential | undefined> {
+    const result = await readPrivateModemFile(io, resolveCredentialFilePath(io), { allowUnprotected: true });
+    return result.status === 'ok' ? parseStoredRecord(storedCredentialSchema, result.serialized) : undefined;
 }
 
 /** Reads one private Modem file under the bounded, no-follow, owner-checked discipline the credential uses. */
-async function readPrivateModemFile(io: CliIo, credentialPath: string): Promise<PrivateFileReadResult> {
+async function readPrivateModemFile(
+    io: CliIo,
+    credentialPath: string,
+    options: { readonly allowUnprotected?: boolean } = {},
+): Promise<PrivateFileReadResult> {
     const state = await io.inspectPath(credentialPath).catch(() => undefined);
     if (state?.kind === 'missing') return { status: 'error', reason: 'missing' };
     if (state?.kind === 'symlink') return { status: 'error', reason: 'insecure' };
     const posixReason = await checkCredentialFilePosixState(io, credentialPath);
-    if (posixReason !== undefined) return { status: 'error', reason: posixReason };
+    if (posixReason !== undefined && !(posixReason === 'unprotected' && options.allowUnprotected === true)) {
+        return { status: 'error', reason: posixReason };
+    }
 
     let serialized: string;
     try {
@@ -263,6 +304,17 @@ export async function writeStoredCredential(io: CliIo, credential: StoredCredent
     await writePrivateModemFile(io, resolveCredentialFilePath(io), JSON.stringify(storedCredentialSchema.parse(credential)));
 }
 
+/**
+ * Fails unless a private file can be written, replaced and deleted beside the credential. Checked before the
+ * sign-in server is asked for something it hands out once or counts, so a full disk or a read-only home cannot
+ * lose it.
+ */
+export async function assertCredentialStoreWritable(io: CliIo): Promise<void> {
+    const probePath = `${resolveCredentialFilePath(io)}.check`;
+    await writePrivateModemFile(io, probePath, '');
+    await deletePrivateModemFile(io, probePath);
+}
+
 /** Deletes the stored credential file. Returns whether one was actually present. */
 export async function deleteStoredCredential(io: CliIo): Promise<boolean> {
     return deletePrivateModemFile(io, resolveCredentialFilePath(io));
@@ -309,44 +361,79 @@ export async function deletePendingLogin(io: CliIo): Promise<boolean> {
  * Takes the cross-process credential lock, returning the function that releases it.
  *
  * Refresh tokens rotate, so two processes refreshing with the same token would leave one holding a token
- * the server already retired. Holding this lock while refreshing, and re-reading the store once it is held,
- * lets the second process adopt the pair the first one stored instead of spending the retired token.
+ * the server already retired. Everything that changes the stored sign-in holds this lock and re-reads the store
+ * under it, so a second process adopts what the first one stored instead of spending the retired token.
  *
- * A lock whose recorded `acquired_at` is more than {@link CREDENTIAL_LOCK_STALE_MS} old is taken over: its
- * holder died mid-refresh. Age is read from the lock itself, so a process that arrives late does not wait
- * out a dead holder's full timeout again, and one that arrives while a live holder works never takes it over.
- * A lock with no readable `acquired_at` (a holder that died between creating and writing it) ages from when
- * this process first saw it.
+ * An abandoned lock is taken over at once: its holder is a process on this machine that has ended, or it was
+ * taken more than {@link CREDENTIAL_LOCK_STALE_MS} ago, or at a time that has not come yet. A lock with no
+ * readable holder (one that died between creating and writing it) ages from when this process started waiting.
  */
 export async function acquireCredentialLock(io: CliIo, clock: CliClock): Promise<() => Promise<void>> {
     const lockPath = resolvePrivateModemFilePath(io, CREDENTIAL_LOCK_FILE_NAME);
-    await ensurePrivateModemDirectory(io, lockPath);
-    const firstSeenAt = clock.now();
-    while (true) {
-        const acquiredAt = clock.now();
-        const acquired = await io.createExclusiveFile(lockPath, `${JSON.stringify({ pid: process.pid, acquired_at: acquiredAt })}\n`, {
-            mode: 0o600,
-        });
-        if (acquired) return () => releaseCredentialLock(io, lockPath, acquiredAt);
-        const heldSince = (await readPrivateRecord(io, lockPath, credentialLockSchema))?.acquired_at ?? firstSeenAt;
-        if (clock.now() - heldSince >= CREDENTIAL_LOCK_STALE_MS) {
-            await io.removeFile(lockPath).catch(() => undefined);
-            continue;
+    const id = randomUUID();
+    try {
+        await ensurePrivateModemDirectory(io, lockPath);
+        for (let waitedMs = 0; waitedMs <= CREDENTIAL_LOCK_WAIT_LIMIT_MS; waitedMs += CREDENTIAL_LOCK_POLL_MS) {
+            const holder: CredentialLockHolder = { id, pid: process.pid, host: io.hostname, acquired_at: clock.now() };
+            const contents = `${JSON.stringify(holder)}\n`;
+            if (await io.createExclusiveFile(lockPath, contents, { mode: 0o600 })) {
+                return async () => {
+                    await removeCredentialLock(io, lockPath, id);
+                };
+            }
+            const current = await inspectPrivateRecord(io, lockPath, credentialLockSchema);
+            const heldBy = current.status === 'ok' ? current.value : undefined;
+            const abandoned = heldBy === undefined ? waitedMs >= CREDENTIAL_LOCK_STALE_MS : isAbandoned(io, heldBy, clock.now());
+            if (abandoned && (await removeCredentialLock(io, lockPath, heldBy?.id))) continue;
+            await clock.sleep(CREDENTIAL_LOCK_POLL_MS);
         }
-        await clock.sleep(CREDENTIAL_LOCK_POLL_MS);
+    } catch (cause) {
+        // The wait itself was ended, which is not a problem with the lock file.
+        if (cause instanceof CliExit) throw cause;
+        throw createCredentialWriteFailure(lockPath, cause);
     }
+    throw new CliExit(`Another modem command is still using the stored sign-in; if none is running, delete ${lockPath}`, 1, {
+        code: 'CLI_CREDENTIAL_LOCKED',
+        safeDetails: { path: lockPath },
+    });
 }
 
-const credentialLockSchema = z.object({ pid: z.number().int(), acquired_at: z.number().int() });
+/** Who holds the lock. `id` is unique to one acquisition and names a file, so nothing but a UUID is accepted. */
+const credentialLockSchema = z.object({ id: z.uuid(), pid: z.number().int().positive(), host: z.string(), acquired_at: z.number().int() });
+type CredentialLockHolder = z.infer<typeof credentialLockSchema>;
+
+function isAbandoned(io: CliIo, holder: CredentialLockHolder, now: number): boolean {
+    // A process id means nothing on another machine, or in another container, sharing this home directory.
+    if (holder.host === io.hostname && !io.isProcessRunning(holder.pid)) return true;
+    const heldMs = now - holder.acquired_at;
+    return heldMs >= CREDENTIAL_LOCK_STALE_MS || heldMs < -CREDENTIAL_LOCK_CLOCK_TOLERANCE_MS;
+}
 
 /**
- * Removes the lock only while it is still the one this process created. A holder slow enough to have had its
- * lock taken over must not delete the lock its successor now holds.
+ * Removes the lock one acquisition created (`undefined` for a lock with no readable holder), returning whether it
+ * did. Whoever removes a lock, its holder included, first creates a file named after that lock, which only one
+ * process can do; so a lock is removed once, and never one that another process has created in its place. If that
+ * process dies in between, the lock stays and waiting for it fails with the file to delete.
  */
-async function releaseCredentialLock(io: CliIo, lockPath: string, acquiredAt: number): Promise<void> {
-    const current = await readPrivateRecord(io, lockPath, credentialLockSchema);
-    if (current !== undefined && (current.pid !== process.pid || current.acquired_at !== acquiredAt)) return;
-    await io.removeFile(lockPath).catch(() => undefined);
+async function removeCredentialLock(io: CliIo, lockPath: string, id: string | undefined): Promise<boolean> {
+    const removalPath = `${lockPath}.${id ?? 'unreadable'}`;
+    try {
+        if (!(await io.createExclusiveFile(removalPath, '', { mode: 0o600 }))) return false;
+    } catch {
+        // The directory stopped being writable. The lock stays, and is taken over as abandoned.
+        return false;
+    }
+    try {
+        const current = await inspectPrivateRecord(io, lockPath, credentialLockSchema);
+        if (current.status === 'error' && current.reason === 'missing') return false;
+        if ((current.status === 'ok' ? current.value.id : undefined) !== id) return false;
+        await io.removeFile(lockPath);
+        return true;
+    } catch {
+        return false;
+    } finally {
+        await io.removeFile(removalPath).catch(() => undefined);
+    }
 }
 
 /** Deletes one private Modem file, refusing an unsafe ancestor path. Returns whether one was present. */
@@ -363,7 +450,11 @@ async function deletePrivateModemFile(io: CliIo, credentialPath: string): Promis
             cause,
         });
     }
-    await io.removeFile(credentialPath);
+    try {
+        await io.removeFile(credentialPath);
+    } catch (cause) {
+        throw createCredentialWriteFailure(credentialPath, cause);
+    }
     return true;
 }
 
@@ -384,25 +475,33 @@ async function writePrivateModemFile(io: CliIo, credentialPath: string, serializ
         await io.renameFile(temporaryPath, credentialPath);
     } catch (cause) {
         await io.removeFile(temporaryPath).catch(() => undefined);
-        throw new CliExit(`Modem credential could not be written: ${credentialPath}`, 1, {
-            code: 'CLI_CREDENTIAL_WRITE_FAILED',
-            safeDetails: { path: credentialPath },
-            cause,
-        });
+        throw createCredentialWriteFailure(credentialPath, cause);
     }
 }
 
-/** Refuses credential writes through a symlink or junction beneath the configured HOME boundary. */
+/** A local file could not be changed. Never retryable: the same command meets the same disk. */
+function createCredentialWriteFailure(filePath: string, cause: unknown): CliExit {
+    // The operating system's own words name the path and the call that failed; no file contents are in them.
+    const reason = cause instanceof Error ? cause.message : undefined;
+    return new CliExit(`Modem credential could not be written: ${filePath}${reason === undefined ? '' : ` (${reason})`}`, 1, {
+        code: 'CLI_CREDENTIAL_WRITE_FAILED',
+        safeDetails: reason === undefined ? { path: filePath } : { path: filePath, reason },
+        cause,
+    });
+}
+
+/**
+ * Refuses a credential path that passes through a symlink or junction beneath the home directory. The home
+ * directory itself may be one, as when it lives on another volume: it is the person's own, and trusted.
+ */
 async function assertCredentialDirectoryIsSafe(io: CliIo, credentialPath: string): Promise<void> {
-    const credentialDirectory = path.dirname(credentialPath);
-    const state = await io.inspectPath(credentialDirectory);
-    if (state.kind === 'symlink') {
-        throw new Error(`Modem credential directory is a symlink or junction: ${credentialDirectory}`);
+    const home = requireCredentialHome(io);
+    let directory = home;
+    for (const segment of path.relative(home, path.dirname(credentialPath)).split(path.sep)) {
+        directory = path.join(directory, segment);
+        const state = await io.inspectPath(directory);
+        if (state.kind === 'symlink') throw new Error(`${directory} is a symbolic link or junction`);
     }
-    if (!isProcessBackedCliIo(io)) return;
-    const home = io.env.HOME?.trim();
-    if (!home) return;
-    await assertNoSymlinkOrJunctionAncestors(credentialPath, { boundaryDirectory: home });
 }
 
 /** Validates a serialized record, discarding anything outside its strict schema. */

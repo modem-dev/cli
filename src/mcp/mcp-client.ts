@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { createCredentialAuthRequired } from '../auth/cli-config.ts';
 import { CliExit, type CliExitCode } from '../core/cli-errors.ts';
-import type { CliFetch } from '../http/http-contracts.ts';
+import { untilAborted } from '../core/interruption.ts';
+import type { CliSessionFetch } from '../http/http-contracts.ts';
 import { cliProtocolValueSchema, type CliProtocolObject, type CliProtocolValue } from '../output/cli-output.ts';
 import {
     parseDecodedJsonText,
@@ -23,15 +23,19 @@ import { readServerSentEvents, ServerSentEventLimitError } from './sse.ts';
  */
 
 /** The protocol revision this client asks for. */
-export const MCP_REQUESTED_PROTOCOL_VERSION = '2025-06-18';
+const MCP_REQUESTED_PROTOCOL_VERSION = '2025-06-18';
 /** Revisions whose `tools/list` and `tools/call` wire format this client reads correctly. */
-export const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ['2025-11-25', '2025-06-18', '2025-03-26'];
+const MCP_SUPPORTED_PROTOCOL_VERSIONS: readonly string[] = ['2025-11-25', '2025-06-18', '2025-03-26'];
 /** JSON-RPC error code the MCP server library answers `initialize` with when it serves no version the client offers. */
 const MCP_UNSUPPORTED_PROTOCOL_VERSION_CODE = -32022;
 /** Largest response body (JSON or event stream) the client reads into memory. */
 const MAX_MCP_RESPONSE_BYTES = 16 * 1024 * 1024;
-/** A response that sends no bytes for this long is abandoned; long-polling tools answer or keep-alive well within it. */
-const MCP_IDLE_TIMEOUT_MS = 90_000;
+/** Longest wait for response headers, and then between chunks; long-polling tools answer or keep-alive within it. */
+const MCP_IDLE_TIMEOUT_MS = 30_000;
+/** Longest one request may take from sending it to the end of its answer, however many keep-alives arrive. */
+const MCP_TOTAL_TIMEOUT_MS = 5 * 60_000;
+/** Longest wait for the server to acknowledge the end of the session; the command's result is already out. */
+const MCP_CLOSE_TIMEOUT_MS = 2_000;
 /** Bound on `tools/list` pages followed, so a server that never ends its cursor cannot loop the CLI. */
 const MAX_TOOL_LIST_PAGES = 50;
 /** Bound on server-supplied text carried into an error message. */
@@ -107,15 +111,29 @@ export interface McpServerIdentity {
 /** Everything the client needs from its caller. */
 export interface McpClientOptions {
     /** An authenticated fetch (a session's): it adds credentials and retries once after refreshing on a 401. */
-    readonly fetch: CliFetch;
+    readonly fetch: CliSessionFetch;
+    /** What `fetch` authenticates with, to say what the server refused when it answers 401. */
+    readonly credentialKind: 'api_key' | 'person';
     readonly url: URL;
     /** Live list of credential values to redact from anything the server sends back. */
     readonly secrets: readonly string[];
     readonly clientVersion: string;
     /** Receives progress and log text the server streams while a call runs. */
     readonly onProgress?: (text: string) => void;
-    /** Aborts the request in flight; the caller decides what an interrupt means. */
-    readonly signal?: AbortSignal;
+    /** Milliseconds the caller has left; a request that would outlast them fails with {@link McpDeadlineReached}. */
+    readonly remainingMs?: () => number;
+}
+
+/** Whether a request reached the server and was never answered, so whatever it asked for may have happened. */
+interface McpDelivery {
+    isUnanswered: boolean;
+}
+
+/** One HTTP answer whose body is read under the request's deadlines. */
+interface McpAnswer {
+    readonly status: number;
+    readonly headers: Headers;
+    readonly body: ReadableStream<Uint8Array> | null;
 }
 
 /** A connected MCP session. */
@@ -124,6 +142,8 @@ export class McpClient {
     #identity: McpServerIdentity;
     #sessionId: string | undefined;
     #nextRequestId = 1;
+    /** Tools the server marks read-only, as far as {@link listTools} has read them. */
+    readonly #readOnlyTools = new Set<string>();
 
     private constructor(options: McpClientOptions, identity: McpServerIdentity, sessionId: string | undefined) {
         this.#options = options;
@@ -134,7 +154,12 @@ export class McpClient {
     /** Opens a session: negotiates the protocol version and acknowledges initialization. */
     static async connect(options: McpClientOptions): Promise<McpClient> {
         const client = new McpClient(options, { protocolVersion: MCP_REQUESTED_PROTOCOL_VERSION }, undefined);
-        await client.#initialize();
+        try {
+            await client.#initialize();
+        } catch (cause) {
+            await client.close();
+            throw cause;
+        }
         return client;
     }
 
@@ -153,7 +178,9 @@ export class McpClient {
             for (const candidate of result.data.tools) {
                 // A tool this client cannot read is skipped, not fatal: the rest of the list is still usable.
                 const tool = toolSchema.safeParse(candidate);
-                if (tool.success) tools.push(tool.data);
+                if (!tool.success) continue;
+                tools.push(tool.data);
+                if (tool.data.annotations?.readOnlyHint === true) this.#readOnlyTools.add(tool.data.name);
             }
             cursor = result.data.nextCursor;
             if (cursor === undefined || cursor === '') return tools;
@@ -161,9 +188,26 @@ export class McpClient {
         throw createResponseInvalid('The MCP server did not finish listing its tools');
     }
 
-    /** Calls one tool. A tool-level failure comes back as `isError: true`, not as a thrown error. */
-    async callTool(name: string, toolArguments: CliProtocolObject): Promise<McpToolCallResult> {
-        const result = toolCallResultSchema.safeParse(await this.#request('tools/call', { name, arguments: toolArguments }));
+    /**
+     * Calls one tool. A tool-level failure comes back as `isError: true`, not as a thrown error.
+     *
+     * When a call was sent and never answered, the tool may have run: unless `canRepeat` (by default, the server
+     * marks the tool read-only) the failure says so and is not retryable.
+     */
+    async callTool(
+        name: string,
+        toolArguments: CliProtocolObject,
+        canRepeat: boolean = this.#readOnlyTools.has(name),
+    ): Promise<McpToolCallResult> {
+        const delivery: McpDelivery = { isUnanswered: false };
+        let answer: CliProtocolValue | undefined;
+        try {
+            answer = await this.#request('tools/call', { name, arguments: toolArguments }, delivery);
+        } catch (cause) {
+            if (canRepeat || !delivery.isUnanswered || !(cause instanceof CliExit)) throw cause;
+            throw createUnknownOutcome(cause);
+        }
+        const result = toolCallResultSchema.safeParse(answer);
         if (!result.success) throw createResponseInvalid('The MCP server returned an unrecognized tool result');
         const callResult: McpToolCallResult = { content: result.data.content ?? [], isError: result.data.isError === true };
         return result.data.structuredContent === undefined
@@ -175,8 +219,7 @@ export class McpClient {
     async close(): Promise<void> {
         if (this.#sessionId === undefined) return;
         try {
-            const response = await this.#options.fetch(this.#options.url, { method: 'DELETE', headers: this.#headers() });
-            await response.body?.cancel().catch(() => undefined);
+            await this.#exchange({ method: 'DELETE' }, discardBody, { isUnanswered: false }, MCP_CLOSE_TIMEOUT_MS);
         } catch {
             // The session expires on its own; nothing a caller could do about a failed goodbye.
         }
@@ -212,14 +255,14 @@ export class McpClient {
     }
 
     /** Sends one request, re-initializing once when the server no longer knows this session. */
-    async #request(method: string, params: CliProtocolObject): Promise<CliProtocolValue | undefined> {
+    async #request(method: string, params: CliProtocolObject, delivery?: McpDelivery): Promise<CliProtocolValue | undefined> {
         try {
-            return (await this.#send(method, params)).result;
+            return (await this.#send(method, params, delivery)).result;
         } catch (cause) {
             if (!(cause instanceof McpSessionExpired)) throw cause;
             await this.#initialize();
             try {
-                return (await this.#send(method, params)).result;
+                return (await this.#send(method, params, delivery)).result;
             } catch (retryCause) {
                 if (retryCause instanceof McpSessionExpired) throw createResponseInvalid('The MCP server kept ending the session');
                 throw retryCause;
@@ -228,29 +271,36 @@ export class McpClient {
     }
 
     async #notify(method: string): Promise<void> {
-        const response = await this.#post({ jsonrpc: '2.0', method });
-        await response.body?.cancel().catch(() => undefined);
-        if (response.status >= 400) await this.#throwHttpFailure(response, false);
+        await this.#post({ jsonrpc: '2.0', method }, async (answer) => {
+            if (answer.status >= 400) await this.#throwHttpFailure(answer, false);
+            await discardBody(answer);
+        });
     }
 
     async #send(
         method: string,
         params: CliProtocolObject,
+        delivery: McpDelivery = { isUnanswered: false },
     ): Promise<{ result: CliProtocolValue | undefined; sessionId: string | undefined }> {
         const id = this.#nextRequestId;
         this.#nextRequestId += 1;
         const hadSession = this.#sessionId !== undefined;
-        const response = await this.#post({ jsonrpc: '2.0', id, method, params });
-        if (response.status !== 200) {
-            await this.#throwHttpFailure(response, hadSession);
-        }
-        const sessionId = response.headers.get('mcp-session-id') ?? this.#sessionId;
-        const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-        const message = contentType.includes('text/event-stream')
-            ? await this.#readEventStreamResponse(response, id)
-            : await this.#readJsonResponse(response, id);
-        if (message.error !== undefined) throw this.#createRpcFailure(message.error);
-        return { result: message.result, sessionId };
+        const read = async (answer: McpAnswer): Promise<{ result: CliProtocolValue | undefined; sessionId: string | undefined }> => {
+            if (answer.status !== 200) {
+                // Below 500 the server refused the request; from 500 up a gateway may be answering for one that ran.
+                if (answer.status < 500) delivery.isUnanswered = false;
+                await this.#throwHttpFailure(answer, hadSession);
+            }
+            const sessionId = answer.headers.get('mcp-session-id') ?? this.#sessionId;
+            const contentType = (answer.headers.get('content-type') ?? '').toLowerCase();
+            const message = contentType.includes('text/event-stream')
+                ? await this.#readEventStreamResponse(answer, id)
+                : await this.#readJsonResponse(answer, id);
+            delivery.isUnanswered = false;
+            if (message.error !== undefined) throw this.#createRpcFailure(message.error);
+            return { result: message.result, sessionId };
+        };
+        return this.#post({ jsonrpc: '2.0', id, method, params }, read, delivery);
     }
 
     #headers(): Headers {
@@ -260,26 +310,67 @@ export class McpClient {
         return headers;
     }
 
-    async #post(message: CliProtocolObject): Promise<Response> {
+    #post<Result>(
+        message: CliProtocolObject,
+        read: (answer: McpAnswer) => Promise<Result>,
+        delivery: McpDelivery = { isUnanswered: false },
+    ): Promise<Result> {
+        return this.#exchange({ method: 'POST', body: JSON.stringify(message) }, read, delivery);
+    }
+
+    /**
+     * Sends one request and reads its answer with `read`, both under the same deadlines: headers and every chunk
+     * within the idle limit, and the whole exchange within `timeoutMs`, or by default the total limit or the time
+     * the caller has left. A redirect is refused, because the request carries a credential and the tool's input.
+     */
+    async #exchange<Result>(
+        init: Pick<RequestInit, 'method' | 'body'>,
+        read: (answer: McpAnswer) => Promise<Result>,
+        delivery: McpDelivery,
+        timeoutMs?: number,
+    ): Promise<Result> {
+        const remainingMs = timeoutMs === undefined ? (this.#options.remainingMs?.() ?? MCP_TOTAL_TIMEOUT_MS) : timeoutMs;
+        if (remainingMs <= 0) throw new McpDeadlineReached();
+        const limits =
+            remainingMs < MCP_TOTAL_TIMEOUT_MS
+                ? new RequestLimits(remainingMs, new McpDeadlineReached())
+                : new RequestLimits(MCP_TOTAL_TIMEOUT_MS, createTimeout(MCP_TOTAL_TIMEOUT_MS));
+        let hasAnswer = false;
         try {
-            return await this.#options.fetch(this.#options.url, {
-                method: 'POST',
-                headers: this.#headers(),
-                body: JSON.stringify(message),
-                signal: this.#options.signal,
+            const response = await untilAborted(limits.signal, () => {
+                delivery.isUnanswered = true;
+                return this.#options.fetch(
+                    this.#options.url,
+                    { ...init, headers: this.#headers(), redirect: 'manual', signal: limits.signal },
+                    (authenticating) => {
+                        delivery.isUnanswered = !authenticating;
+                        // Obtaining a credential has deadlines of its own, longer together than the idle limit.
+                        if (authenticating) limits.pauseIdle();
+                        else limits.restartIdle();
+                    },
+                );
             });
+            hasAnswer = true;
+            limits.restartIdle();
+            if (response.status >= 300 && response.status < 400) {
+                delivery.isUnanswered = false;
+                await response.body?.cancel().catch(() => undefined);
+                throw createRedirectRefused(response.status);
+            }
+            const body = response.body === null ? null : response.body.pipeThrough(limits.watch());
+            return await read({ status: response.status, headers: response.headers, body });
         } catch (cause) {
-            if (cause instanceof CliExit) throw cause;
-            if (this.#options.signal?.aborted === true) throw new McpRequestAborted();
-            throw new CliExit('The Modem MCP server could not be reached', 1, {
-                code: 'CLI_MCP_UNAVAILABLE',
-                retryable: true,
-                cause,
-            });
+            if (cause instanceof CliExit || cause instanceof McpDeadlineReached || cause instanceof McpSessionExpired) throw cause;
+            const message = hasAnswer
+                ? 'The connection to the Modem MCP server was lost before it answered'
+                : 'The Modem MCP server could not be reached';
+            throw new CliExit(message, 1, { code: 'CLI_MCP_UNAVAILABLE', retryable: true, cause });
+        } finally {
+            limits.clear();
         }
     }
 
-    async #readJsonResponse(response: Response, id: number): Promise<z.infer<typeof rpcResponseSchema>> {
+    async #readJsonResponse(response: McpAnswer, id: number): Promise<z.infer<typeof rpcResponseSchema>> {
         const text = await this.#readBoundedText(response);
         const message = rpcResponseSchema.safeParse(this.#decode(text));
         if (!message.success || message.data.id !== id) throw createResponseInvalid('The MCP server returned a malformed response');
@@ -287,11 +378,10 @@ export class McpClient {
     }
 
     /** Reads the event stream until the response to request `id` arrives, surfacing progress on the way. */
-    async #readEventStreamResponse(response: Response, id: number): Promise<z.infer<typeof rpcResponseSchema>> {
+    async #readEventStreamResponse(response: McpAnswer, id: number): Promise<z.infer<typeof rpcResponseSchema>> {
         if (response.body === null) throw createResponseInvalid('The MCP server returned an empty event stream');
-        const idle = createIdleDeadline(MCP_IDLE_TIMEOUT_MS);
         try {
-            const events = readServerSentEvents(response.body.pipeThrough(idle.watch()), MAX_MCP_RESPONSE_BYTES);
+            const events = readServerSentEvents(response.body, MAX_MCP_RESPONSE_BYTES);
             for await (const event of events) {
                 if (event.event !== 'message') continue;
                 const decoded = this.#decode(event.data);
@@ -306,16 +396,8 @@ export class McpClient {
                 else await this.#refuseServerRequest(inbound.data.id, inbound.data.method);
             }
         } catch (cause) {
-            if (cause instanceof CliExit) throw cause;
             if (cause instanceof ServerSentEventLimitError) throw createResponseInvalid('The MCP server response is too large');
-            if (this.#options.signal?.aborted === true) throw new McpRequestAborted();
-            throw new CliExit('The connection to the Modem MCP server was lost before it answered', 1, {
-                code: 'CLI_MCP_UNAVAILABLE',
-                retryable: true,
-                cause,
-            });
-        } finally {
-            idle.clear();
+            throw cause;
         }
         throw new CliExit('The Modem MCP server closed the stream before it answered', 1, { code: 'CLI_MCP_UNAVAILABLE', retryable: true });
     }
@@ -340,14 +422,13 @@ export class McpClient {
                 ? { jsonrpc: '2.0', id, result: {} }
                 : { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not supported by this client: ${method}` } };
         try {
-            const response = await this.#post(reply);
-            await response.body?.cancel().catch(() => undefined);
+            await this.#post(reply, discardBody);
         } catch {
             // The server asked for something optional; failing to decline it must not fail the tool call.
         }
     }
 
-    async #readBoundedText(response: Response): Promise<string> {
+    async #readBoundedText(response: McpAnswer): Promise<string> {
         if (response.body === null) return '';
         const reader = response.body.getReader();
         const decoder = new TextDecoder('utf-8');
@@ -363,13 +444,7 @@ export class McpClient {
             }
         } catch (cause) {
             await reader.cancel().catch(() => undefined);
-            if (cause instanceof CliExit) throw cause;
-            if (this.#options.signal?.aborted === true) throw new McpRequestAborted();
-            throw new CliExit('The connection to the Modem MCP server was lost before it answered', 1, {
-                code: 'CLI_MCP_UNAVAILABLE',
-                retryable: true,
-                cause,
-            });
+            throw cause;
         }
         return text + decoder.decode();
     }
@@ -386,7 +461,7 @@ export class McpClient {
     }
 
     /** Maps a non-200 HTTP answer onto the CLI's failure taxonomy. */
-    async #throwHttpFailure(response: Response, hadSession: boolean): Promise<never> {
+    async #throwHttpFailure(response: McpAnswer, hadSession: boolean): Promise<never> {
         const status = response.status;
         const text = await this.#readBoundedText(response).catch(() => '');
         let body: DecodedJsonValue | undefined;
@@ -397,23 +472,27 @@ export class McpClient {
         }
         // 404 for a request that carried a session id means the session is gone (Streamable HTTP, session management).
         if (status === 404 && hadSession) throw new McpSessionExpired();
-        if (status === 401) {
-            const authRequired = createCredentialAuthRequired('signed_out');
-            throw new CliExit('The Modem MCP server did not accept this sign-in; run `modem auth login`', 2, {
-                code: 'CLI_AUTH_REQUIRED',
+        const rpcError = rpcResponseSchema.safeParse(body).data?.error;
+        const safeDetails = rpcError === undefined ? undefined : this.#describeRpcError(rpcError);
+        if (status === 401 || status === 403) {
+            // The session already renewed a person's token and sent it again, so signing in once more changes nothing.
+            const refused =
+                this.#options.credentialKind === 'api_key'
+                    ? 'The Modem MCP server refused the API key in MODEM_API_KEY; replace it, or unset it to use a stored sign-in'
+                    : 'The Modem MCP server refused this sign-in, although the sign-in itself is valid; signing in again will not help';
+            throw new CliExit(refused, 3, {
+                code: 'CLI_MCP_CREDENTIAL_REFUSED',
                 status,
-                safeDetails: { reason: 'rejected' },
-                nextStep: authRequired.nextStep,
+                safeDetails: { ...safeDetails, reason: 'rejected' },
             });
         }
-        const rpcError = rpcResponseSchema.safeParse(body);
-        if (rpcError.success && rpcError.data.error !== undefined) throw this.#createRpcFailure(rpcError.data.error, status);
         if (status === 429) {
             throw new CliExit('The Modem MCP server is rate limiting this caller; try again shortly', 5, {
                 code: 'CLI_RATE_LIMITED',
                 status,
                 retryable: true,
                 retryAfter: response.headers.get('retry-after') ?? undefined,
+                safeDetails,
             });
         }
         if (status >= 500) {
@@ -421,8 +500,10 @@ export class McpClient {
                 code: 'CLI_MCP_UNAVAILABLE',
                 status,
                 retryable: true,
+                safeDetails,
             });
         }
+        if (rpcError !== undefined) throw this.#createRpcFailure(rpcError, status);
         throw new CliExit(`The Modem MCP server refused the request (HTTP ${status})`, status === 404 ? 4 : 3, {
             code: 'CLI_MCP_REQUEST_FAILED',
             status,
@@ -431,29 +512,36 @@ export class McpClient {
 
     /** Maps a JSON-RPC error object onto a CLI failure, keeping the server's code and (redacted, bounded) message. */
     #createRpcFailure(error: { code: number; message: string }, status?: number): CliExit {
-        const message = redactKnownSecretText(error.message, this.#options.secrets).slice(0, MAX_ERROR_TEXT_LENGTH);
+        const safeDetails = this.#describeRpcError(error);
         if (error.code === MCP_UNSUPPORTED_PROTOCOL_VERSION_CODE) {
             return new CliExit('The Modem MCP server no longer accepts the protocol version this CLI speaks; upgrade the CLI', 1, {
                 code: 'CLI_MCP_PROTOCOL_UNSUPPORTED',
                 status,
-                safeDetails: { requested_protocol_version: MCP_REQUESTED_PROTOCOL_VERSION, rpc_code: error.code, rpc_message: message },
+                safeDetails: { requested_protocol_version: MCP_REQUESTED_PROTOCOL_VERSION, ...safeDetails },
             });
         }
         // -32602 invalid params and -32601 method not found are the caller's to fix; anything else is the server's.
         const exitCode: CliExitCode = error.code === -32602 || error.code === -32601 ? 3 : 1;
-        return new CliExit(`The Modem MCP server rejected the request: ${message}`, exitCode, {
+        return new CliExit(`The Modem MCP server rejected the request: ${safeDetails.rpc_message}`, exitCode, {
             code: 'CLI_MCP_REQUEST_FAILED',
             status,
-            safeDetails: { rpc_code: error.code, rpc_message: message },
+            safeDetails,
         });
+    }
+
+    #describeRpcError(error: { code: number; message: string }) {
+        return {
+            rpc_code: error.code,
+            rpc_message: redactKnownSecretText(error.message, this.#options.secrets).slice(0, MAX_ERROR_TEXT_LENGTH),
+        };
     }
 }
 
-/** The request was aborted by the caller's signal; the caller turns this into its own outcome. */
-export class McpRequestAborted extends Error {
+/** The caller's own time ran out during a request, or before it was sent; the caller turns this into its outcome. */
+export class McpDeadlineReached extends Error {
     constructor() {
-        super('MCP request aborted');
-        this.name = 'McpRequestAborted';
+        super('MCP deadline reached');
+        this.name = 'McpDeadlineReached';
     }
 }
 
@@ -464,26 +552,82 @@ function createResponseInvalid(message: string): CliExit {
     return new CliExit(message, 1, { code: 'CLI_MCP_RESPONSE_INVALID' });
 }
 
-/** Errors a stream that delivers nothing for `timeoutMs`, so a stalled connection cannot hang the CLI forever. */
-function createIdleDeadline(timeoutMs: number) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const clear = (): void => {
-        if (timer !== undefined) clearTimeout(timer);
-        timer = undefined;
-    };
-    return {
-        clear,
-        watch: () =>
-            new TransformStream<Uint8Array, Uint8Array>({
-                start(controller) {
-                    timer = setTimeout(() => controller.error(new Error('MCP response stalled')), timeoutMs);
-                },
-                transform(chunk, controller) {
-                    clear();
-                    timer = setTimeout(() => controller.error(new Error('MCP response stalled')), timeoutMs);
-                    controller.enqueue(chunk);
-                },
-                flush: clear,
-            }),
-    };
+function createTimeout(timeoutMs: number): CliExit {
+    return new CliExit(`The Modem MCP server did not answer within ${timeoutMs / 1_000} seconds`, 1, {
+        code: 'CLI_MCP_UNAVAILABLE',
+        retryable: true,
+        safeDetails: { timeout_ms: timeoutMs },
+    });
+}
+
+function createRedirectRefused(status: number): CliExit {
+    return new CliExit(`The Modem MCP server answered with a redirect (HTTP ${status}), which this CLI does not follow`, 3, {
+        code: 'CLI_MCP_REQUEST_FAILED',
+        status,
+    });
+}
+
+/** The same failure for a call that may have changed something: repeating it is no longer the way to recover. */
+function createUnknownOutcome(failure: CliExit): CliExit {
+    const details = jsonObjectSchema.safeParse(failure.safeDetails).data;
+    return new CliExit(`${failure.message}; the tool may have run, so check before calling it again`, failure.exitCode, {
+        code: failure.code,
+        status: failure.status,
+        retryable: false,
+        safeDetails: { ...details, request_outcome: 'unknown' },
+        cause: failure,
+    });
+}
+
+async function discardBody(answer: McpAnswer): Promise<void> {
+    await answer.body?.cancel().catch(() => undefined);
+}
+
+/** The deadlines of one request. When one passes, `signal` aborts with the failure to report and the body errors with it. */
+class RequestLimits {
+    readonly #controller = new AbortController();
+    readonly #totalTimer: ReturnType<typeof setTimeout>;
+    #idleTimer: ReturnType<typeof setTimeout> | undefined;
+    #isCleared = false;
+
+    constructor(totalMs: number, totalFailure: Error) {
+        this.#totalTimer = setTimeout(() => this.#controller.abort(totalFailure), totalMs);
+        this.restartIdle();
+    }
+
+    get signal(): AbortSignal {
+        return this.#controller.signal;
+    }
+
+    restartIdle(): void {
+        clearTimeout(this.#idleTimer);
+        // A chunk still in the pipe when the exchange ends must not start a timer nothing clears.
+        if (this.#isCleared) return;
+        this.#idleTimer = setTimeout(() => this.#controller.abort(createTimeout(MCP_IDLE_TIMEOUT_MS)), MCP_IDLE_TIMEOUT_MS);
+    }
+
+    /** Leaves only the total limit running until {@link restartIdle}. */
+    pauseIdle(): void {
+        clearTimeout(this.#idleTimer);
+    }
+
+    /** Passes a body through, restarting the idle limit at each chunk and ending the stream when a limit passes. */
+    watch(): TransformStream<Uint8Array, Uint8Array> {
+        const { signal } = this;
+        return new TransformStream({
+            start: (controller) => {
+                signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+            },
+            transform: (chunk, controller) => {
+                this.restartIdle();
+                controller.enqueue(chunk);
+            },
+        });
+    }
+
+    clear(): void {
+        this.#isCleared = true;
+        clearTimeout(this.#totalTimer);
+        clearTimeout(this.#idleTimer);
+    }
 }

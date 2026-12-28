@@ -80,13 +80,13 @@ describe('HTTP transport loopback integration', () => {
             response.write('first');
         });
         const controller = new AbortController();
-        const abortTimer = setTimeout(() => controller.abort(), 20);
+        // Aborting from the sink puts the cancellation after the headers and the first chunk, never before.
+        const successfulBodyWriter = async (): Promise<void> => controller.abort();
         try {
-            await expect(sendApiRequest(fetch, url, { signal: controller.signal })).rejects.toMatchObject({
+            await expect(sendApiRequest(fetch, url, { signal: controller.signal }, { successfulBodyWriter })).rejects.toMatchObject({
                 code: 'CLI_NETWORK_RESPONSE_READ_FAILED',
             });
         } finally {
-            clearTimeout(abortTimer);
             await closeLoopbackServer(server);
         }
     });

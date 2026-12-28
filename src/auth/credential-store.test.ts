@@ -156,6 +156,14 @@ describe('credential store', () => {
         await expect(readStoredCredential(io)).rejects.toMatchObject({ code: 'CLI_HOME_REQUIRED' });
     });
 
+    it('uses the account’s own home directory when HOME is unset or blank, as in a native Windows shell', () => {
+        for (const env of [{}, { HOME: ' ' }]) {
+            expect(resolveCredentialFilePath(createTestCliIo({ env, accountHome: '/users/ada' }))).toBe(
+                '/users/ada/.modem/credentials.json',
+            );
+        }
+    });
+
     it('deletes the stored credential and reports whether one was present', async () => {
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME } });
 
@@ -245,7 +253,8 @@ describe('credential store', () => {
 
         await expect(writeStoredCredential(io, { api_key: TEST_CLI_API_KEY })).rejects.toMatchObject({
             code: 'CLI_CREDENTIAL_WRITE_FAILED',
-            safeDetails: { path: TEST_CLI_CREDENTIAL_PATH },
+            message: expect.stringContaining('EROFS'),
+            safeDetails: { path: TEST_CLI_CREDENTIAL_PATH, reason: 'EROFS: read-only file system' },
         });
     });
 });

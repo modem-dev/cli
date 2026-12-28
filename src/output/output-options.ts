@@ -6,6 +6,12 @@ import { applyJsonFormatAlias, parseCliOutputFormat, type CliOutputFormat, type 
 import { writeCommandPayload } from './command-output.ts';
 import { addJqOutputOption } from './jq-output.ts';
 
+/** Help for `--format` on every command that emits one result document. */
+export const FORMAT_OPTION_DESCRIPTION = 'text, json, or pretty (default: text on a terminal, json otherwise)';
+/** Help for `--format` on the lists that can also stream their records. */
+export const LIST_FORMAT_OPTION_DESCRIPTION =
+    'text, json, pretty, or jsonl, which streams all pages (default: text on a terminal, json otherwise)';
+
 /** The output controls every hand-written command shares. */
 export interface CommandOutputOptions {
     readonly format?: CliOutputFormat;
@@ -20,7 +26,7 @@ export interface CommandOutputOptions {
 export function addCommandOutputOptions(command: Command): Command {
     return addJqOutputOption(
         command
-            .option('--format <format>', 'text, json, or pretty (default: text on a terminal, json otherwise)', parseCliOutputFormat)
+            .option('--format <format>', FORMAT_OPTION_DESCRIPTION, parseCliOutputFormat)
             .option('--json', 'alias for --format json')
             .hook('preAction', (actionCommand) => {
                 if (actionCommand.getOptionValue('format') === 'jsonl') {

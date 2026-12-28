@@ -1,21 +1,20 @@
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { BUNDLED_AGENT_CATALOG_SPEC, type AgentCatalogSpec } from './agent-catalog-spec.ts';
-import { precompileAgentCommandValidators } from './command-input-validation.ts';
+import { agentJsonObjectSchema, agentJsonValueSchema, type AgentJsonValue } from './agent-command-invocation.ts';
+import { getEnforcedInputSchema, precompileAgentCommandValidators } from './command-input-validation.ts';
 import {
-    createAgentQueryInputSchema,
     deriveAgentCatalog,
     deriveAgentCommandHelpSummary,
     type AgentCatalog,
     type AgentCatalogExclusion,
-    type AgentOpenApiParameter,
 } from './openapi-command-catalog.ts';
 import { createEditedCatalogSpec, createTestSpecOperation, testSpecOperationSchema, type TestSpecMutation } from './test-catalog.ts';
 
 const bundledOpenApiPath = path.resolve(import.meta.dirname, '../../openapi/openapi.json');
-const publicOperationMethods = new Set(['get', 'post', 'put', 'patch', 'delete']);
+/** Path item fields that hold no operation; anything else is a method the catalog has to account for. */
+const sharedPathItemFields = new Set(['parameters', 'servers', 'summary', 'description']);
 const bundledOpenApiDocumentSchema = z.object({
     paths: z.record(
         z.string(),
@@ -33,7 +32,7 @@ const bundledOpenApiDocumentSchema = z.object({
                         )
                         .optional(),
                 })
-                .passthrough(),
+                .loose(),
         ),
     ),
 });
@@ -57,7 +56,7 @@ function readBundledOperationIds(): readonly string[] {
     const document = readBundledOpenApiDocument();
     return Object.values(document.paths).flatMap((pathItem) =>
         Object.entries(pathItem)
-            .filter(([method]) => publicOperationMethods.has(method))
+            .filter(([field]) => !sharedPathItemFields.has(field))
             .map(([, operation]) => operation.operationId)
             .filter((operationId) => operationId !== undefined),
     );
@@ -68,7 +67,7 @@ describe('committed CLI OpenAPI command catalog', () => {
         const document = readBundledOpenApiDocument();
         const operations = Object.values(document.paths).flatMap((pathItem) =>
             Object.entries(pathItem)
-                .filter(([method]) => publicOperationMethods.has(method))
+                .filter(([field]) => !sharedPathItemFields.has(field))
                 .map(([, operation]) => operation),
         );
 
@@ -86,22 +85,8 @@ describe('committed CLI OpenAPI command catalog', () => {
         );
     });
 
-    it('identifies a spec by its contents, whatever its formatting', () => {
-        // The committed file is indented and the bundled copy is not, yet both are the same spec.
-        const committedText = readFileSync(bundledOpenApiPath, 'utf8');
-        const committed = deriveTestCatalog({ source: 'local_file', text: committedText });
-        const compactDigest = createHash('sha256')
-            .update(JSON.stringify(JSON.parse(committedText)))
-            .digest('hex');
-
-        expect(bundledCatalog.provenance).toEqual({
-            source: 'bundled_openapi',
-            openapiVersion: '3.1.1',
-            apiTitle: 'Modem API',
-            apiVersion: '1.0.0',
-            sha256: compactDigest,
-        });
-        expect(committed.provenance).toEqual({ ...bundledCatalog.provenance, source: 'local_file' });
+    it('reports which spec the commands came from', () => {
+        expect(bundledCatalog.provenance).toEqual({ source: 'bundled_openapi', apiVersion: '1.0.0' });
     });
 
     it('derives one uniquely named command for every public operation', () => {
@@ -124,7 +109,6 @@ describe('committed CLI OpenAPI command catalog', () => {
             // The spec requires a body; the CLI supplies the archiving one, so `--input` stays optional.
             inputRequired: false,
             defaultInput: { archived: true },
-            argv: ['modem', 'topics', 'archive', '<topicId>'],
         });
     });
 
@@ -145,32 +129,6 @@ describe('committed CLI OpenAPI command catalog', () => {
                 { required: ['personId'], not: { required: ['companyId'] } },
             ],
         });
-    });
-
-    it.each([
-        {
-            name: 'companyId disappears',
-            parameters: [{ name: 'personId', in: 'query', schema: { type: 'string' } }] satisfies readonly AgentOpenApiParameter[],
-        },
-        {
-            name: 'companyId is duplicated',
-            parameters: [
-                { name: 'companyId', in: 'query', schema: { type: 'string' } },
-                { name: 'companyId', in: 'query', schema: { type: 'string' } },
-                { name: 'personId', in: 'query', schema: { type: 'string' } },
-            ] satisfies readonly AgentOpenApiParameter[],
-        },
-        {
-            name: 'companyId stops being a query parameter',
-            parameters: [
-                { name: 'companyId', in: 'header', schema: { type: 'string' } },
-                { name: 'personId', in: 'query', schema: { type: 'string' } },
-            ] satisfies readonly AgentOpenApiParameter[],
-        },
-    ])('fails catalog schema construction closed when $name', ({ parameters }) => {
-        expect(() => createAgentQueryInputSchema('groups.list', parameters)).toThrow(
-            expect.objectContaining({ code: 'CLI_CATALOG_INVALID', exitCode: 1 }),
-        );
     });
 
     it('keeps full OpenAPI prose while deriving bounded single-line help summaries', () => {
@@ -198,14 +156,20 @@ describe('committed CLI OpenAPI command catalog', () => {
         expect(() => precompileAgentCommandValidators(bundledCatalog.definitions)).not.toThrow();
     });
 
-    it('carries schema-valid safe create examples', () => {
-        const { definitions } = bundledCatalog;
-        const companyExample = definitions.find(({ operationId }) => operationId === 'companies.createCompanies')?.examples[0]?.argv;
-        const personExample = definitions.find(({ operationId }) => operationId === 'people.createPeople')?.examples[0]?.argv;
-        expect(companyExample).toEqual(expect.arrayContaining(['{"companies":[{"domain":"acme.example","name":"Acme"}]}', '--dry-run']));
-        expect(personExample).toEqual(
-            expect.arrayContaining(['{"people":[{"displayName":"Ada Lovelace","primaryEmail":"ada@example.com"}]}', '--dry-run']),
-        );
+    it('refuses undeclared properties at every level of the bodies it sends', () => {
+        const findOpenObjects = (schema: AgentJsonValue, location: string): string[] => {
+            const list = z.array(agentJsonValueSchema).safeParse(schema).data;
+            if (list !== undefined) return list.flatMap((item, index) => findOpenObjects(item, `${location}/${index}`));
+            const record = agentJsonObjectSchema.safeParse(schema).data;
+            if (record === undefined) return [];
+            const isOpen = record.type === 'object' && record.properties !== undefined && record.additionalProperties === undefined;
+            const nested = Object.entries(record).flatMap(([key, value]) => findOpenObjects(value, `${location}/${key}`));
+            return isOpen ? [location, ...nested] : nested;
+        };
+        const bodies = bundledCatalog.definitions.filter(({ inputDestination }) => inputDestination === 'body');
+
+        expect(bodies.length).toBeGreaterThan(10);
+        expect(bodies.flatMap((definition) => findOpenObjects(getEnforcedInputSchema(definition), definition.command))).toEqual([]);
     });
 });
 
@@ -237,6 +201,50 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
             },
         ],
         [
+            'declares an operation id with more than a resource and an action',
+            (document) => {
+                document.paths['/widgets/{widgetId}/comments'] = {
+                    post: createTestSpecOperation('widgets.comments.create', 'Comment on a widget'),
+                };
+            },
+            {
+                method: 'POST',
+                path: '/widgets/{widgetId}/comments',
+                operationId: 'widgets.comments.create',
+                reason: 'operation_id_unsupported',
+            },
+        ],
+        [
+            'has a path placeholder no parameter declares',
+            (document) => {
+                document.paths['/widgets/{widgetId}'] = { get: createTestSpecOperation('widgets.get', 'Get a widget') };
+            },
+            {
+                method: 'GET',
+                path: '/widgets/{widgetId}',
+                operationId: 'widgets.get',
+                command: 'widgets get',
+                reason: 'path_parameters_unsupported',
+            },
+        ],
+        [
+            'keeps the operations of a path in another document',
+            (document) => {
+                document.paths['/widgets'] = { $ref: './widgets.json' };
+            },
+            { method: '*', path: '/widgets', reason: 'operation_invalid' },
+        ],
+        [
+            'shares path parameters the CLI cannot read',
+            (document) => {
+                document.paths['/widgets/{widgetId}'] = {
+                    parameters: [{ $ref: '#/components/parameters/WidgetId' }],
+                    get: createTestSpecOperation('widgets.get', 'Get a widget'),
+                };
+            },
+            { method: 'GET', path: '/widgets/{widgetId}', operationId: 'widgets.get', reason: 'operation_invalid' },
+        ],
+        [
             'reuses the topic archive operation id for a contract the archive command cannot drive',
             (document) => {
                 // No request body, so there is nothing for `archived` to travel in.
@@ -246,8 +254,7 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
                 method: 'POST',
                 path: '/topics/{topicId}/archive',
                 operationId: 'topics.archive',
-                command: 'topics archive',
-                reason: 'built_in_command',
+                reason: 'input_constraint_mismatch',
             },
         ],
         [
@@ -375,16 +382,91 @@ describe('catalog derivation against a spec the CLI did not anticipate', () => {
         expect(derived.definitions.map(({ operationId }) => operationId)).toEqual(survivingOperationIds);
     });
 
-    it('keeps the hand-written archive shortcut name when the archive operation id carries another contract', () => {
+    it.each(['head', 'query', 'options', 'trace', 'additionalOperations'])('lists an operation the CLI has no method for: %s', (field) => {
+        const operation = createTestSpecOperation('widgets.check', 'Check widgets');
         const derived = deriveTestCatalog(
             createEditedCatalogSpec((document) => {
-                document.paths['/topics/{topicId}/archive'] = { post: createTestSpecOperation('topics.archive', 'Archive a topic') };
+                document.paths['/widgets'] = {
+                    [field]: field === 'additionalOperations' ? { COPY: operation } : operation,
+                    'x-owner': 'w',
+                };
             }),
         );
 
-        // The name is free for the shortcut the CLI registers over `topics update` instead.
-        expect(derived.definitions.some(({ command }) => command === 'topics archive')).toBe(false);
-        expect(derived.definitions.some(({ operationId }) => operationId === 'topics.update')).toBe(true);
+        expect(derived.exclusions).toEqual([
+            {
+                method: field === 'additionalOperations' ? 'COPY' : field.toUpperCase(),
+                path: '/widgets',
+                operationId: 'widgets.check',
+                reason: 'method_unsupported',
+            },
+        ]);
+    });
+
+    const jsonBody = (schema: AgentJsonValue) => ({ required: true, content: { 'application/json': { schema } } });
+    const objectBody = jsonBody({ type: 'object', properties: { name: { type: 'string' } } });
+    const stringSchema = { type: 'string' };
+
+    it.each([
+        [
+            'a required query parameter beside a body',
+            'post',
+            { requestBody: objectBody, parameters: [{ in: 'query', name: 'tenant', required: true, schema: stringSchema }] },
+        ],
+        [
+            'a required header',
+            'post',
+            { requestBody: objectBody, parameters: [{ in: 'header', name: 'X-Tenant', required: true, schema: stringSchema }] },
+        ],
+        ['a required cookie', 'get', { parameters: [{ in: 'cookie', name: 'session', required: true, schema: stringSchema }] }],
+        [
+            'an idempotency key on a read, which carries none',
+            'get',
+            { parameters: [{ in: 'header', name: 'Idempotency-Key', required: true, schema: stringSchema }] },
+        ],
+        ['a multipart body', 'post', { requestBody: { required: true, content: { 'multipart/form-data': {} } } }],
+        ['a JSON body that is an array', 'post', { requestBody: jsonBody({ type: 'array', items: stringSchema }) }],
+        ['a JSON body without a schema', 'post', { requestBody: { required: true, content: { 'application/json': {} } } }],
+        ['a body on a GET', 'get', { requestBody: objectBody }],
+        ['a list in repeated query parameters', 'get', { parameters: [{ in: 'query', name: 'ids', schema: { type: 'array' } }] }],
+        ['a query parameter encoded as a document', 'get', { parameters: [{ in: 'query', name: 'filter', content: {} }] }],
+    ])('excludes an operation that takes %s', (_label, method, input) => {
+        const derived = deriveTestCatalog(
+            createEditedCatalogSpec((document) => {
+                document.paths['/widgets'] = { [method]: { ...createTestSpecOperation('widgets.run', 'Run widgets'), ...input } };
+            }),
+        );
+
+        expect(derived.exclusions).toEqual([
+            {
+                method: method.toUpperCase(),
+                path: '/widgets',
+                operationId: 'widgets.run',
+                command: 'widgets run',
+                reason: 'input_unsupported',
+            },
+        ]);
+    });
+
+    it('keeps an operation whose headers the CLI sends itself or may leave out', () => {
+        const derived = deriveTestCatalog(
+            createEditedCatalogSpec((document) => {
+                document.paths['/widgets'] = {
+                    post: {
+                        ...createTestSpecOperation('widgets.create', 'Create a widget'),
+                        requestBody: objectBody,
+                        parameters: [
+                            { in: 'header', name: 'Idempotency-Key', required: true, schema: stringSchema },
+                            { in: 'header', name: 'Accept', required: true, schema: stringSchema },
+                            { in: 'header', name: 'X-Trace', schema: stringSchema },
+                        ],
+                    },
+                };
+            }),
+        );
+
+        expect(derived.exclusions).toEqual([]);
+        expect(derived.definitions.some(({ command }) => command === 'widgets create')).toBe(true);
     });
 
     it('gives a contested command name to neither operation when no claimant is curated', () => {

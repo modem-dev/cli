@@ -1,8 +1,12 @@
+import { randomUUID } from 'node:crypto';
+import { runModemCli } from '../cli.ts';
 import { CliExit } from '../core/cli-errors.ts';
-import { createTestCliIo, TEST_CLI_CREDENTIAL_PATH, TEST_CLI_HOME, type TestCliIo } from '../core/test-cli-io.ts';
+import { CliInterrupted, makeInterruptible } from '../core/interruption.ts';
+import { createTestCliIo, TEST_CLI_CREDENTIAL_PATH, TEST_CLI_HOME, TEST_CLI_HOSTNAME, type TestCliIo } from '../core/test-cli-io.ts';
 import type { CliFetch } from '../http/http-contracts.ts';
 import { createCliHarness, type CliHarness } from '../testing/cli-harness.ts';
 import { resolveCliSession, type CliSession } from './cli-session.ts';
+import { acquireCredentialLock } from './credential-store.ts';
 import {
     createSignedInTestState,
     createTestAccessToken,
@@ -19,6 +23,11 @@ import {
 const WHOAMI_URL = 'https://api.modem.dev/v1/whoami';
 const MCP_URL = 'https://mcp.modem.dev/mcp';
 const LOCK_PATH = `${TEST_CLI_HOME}/.modem/credentials.lock`;
+
+/** A lock another process holds, as that process writes it. */
+function lockFile(holder: { readonly acquired_at: number; readonly pid?: number; readonly host?: string }): string {
+    return `${JSON.stringify({ id: randomUUID(), pid: 99_999, host: TEST_CLI_HOSTNAME, ...holder })}\n`;
+}
 
 /** Sends one GET through a session, as every command does. */
 async function sendWhoami(session: CliSession): Promise<Response> {
@@ -433,7 +442,7 @@ describe('agent identity refresh', () => {
 describe('cross-process refresh lock', () => {
     it('takes over a lock whose holder recorded its start long ago, without waiting out the timeout again', async () => {
         const harness = createCliHarness();
-        harness.io.files.set(LOCK_PATH, `${JSON.stringify({ pid: 99_999, acquired_at: TEST_CLOCK_START_MS - 60_000 })}\n`);
+        harness.io.files.set(LOCK_PATH, lockFile({ acquired_at: TEST_CLOCK_START_MS - 60_000 }));
         const before = storedPerson(harness.io).refresh_token;
         harness.fake.expireAssertions();
 
@@ -446,7 +455,7 @@ describe('cross-process refresh lock', () => {
 
     it('waits for a live holder and then adopts the identity it stored', async () => {
         const harness = createCliHarness();
-        harness.io.files.set(LOCK_PATH, `${JSON.stringify({ pid: 99_999, acquired_at: TEST_CLOCK_START_MS })}\n`);
+        harness.io.files.set(LOCK_PATH, lockFile({ acquired_at: TEST_CLOCK_START_MS }));
         harness.fake.expireAssertions();
         const winner = harness.fake.issueIdentity('org_01ACME');
         let polls = 0;
@@ -477,7 +486,452 @@ describe('cross-process refresh lock', () => {
     });
 });
 
+/** Stores `slug`'s sign-in the way another `modem` process finishing `org switch` does, and returns it. */
+function switchOrganizationElsewhere(harness: CliHarness, slug: string) {
+    const identity = harness.fake.issueIdentity(harness.fake.workosOrganizationIdOf(slug));
+    const switched = {
+        ...storedPerson(harness.io),
+        assertion: identity.assertion,
+        refresh_token: identity.refreshToken,
+        workos_organization_id: harness.fake.workosOrganizationIdOf(slug),
+    };
+    harness.io.files.set(TEST_CLI_CREDENTIAL_PATH, JSON.stringify({ person: switched }));
+    return switched;
+}
+
+describe('a sign-in another process replaced meanwhile', () => {
+    function createTwoOrganizationHarness(): CliHarness {
+        const harness = createCliHarness();
+        harness.fake.memberships.push({
+            id: 'org_2',
+            workosOrganizationId: 'org_01GLOBEX',
+            slug: 'globex',
+            name: 'Globex',
+            role: 'member',
+        });
+        return harness;
+    }
+
+    it('is never written over with what this process learned about the one it started with', async () => {
+        const harness = createTwoOrganizationHarness();
+        const stored = storedPerson(harness.io);
+        harness.io.files.set(TEST_CLI_CREDENTIAL_PATH, JSON.stringify({ person: { ...stored, workos_organization_id: undefined } }));
+        const session = await sessionOf(harness);
+        const switched = switchOrganizationElsewhere(harness, 'globex');
+
+        // The first token names the organization this process's own sign-in is for, which is then stored.
+        expect((await sendWhoami(session)).status).toBe(200);
+
+        expect(storedPerson(harness.io)).toEqual(switched);
+        expect(harness.io.files.has(LOCK_PATH)).toBe(false);
+    });
+
+    it('does not move a running command into another organization', async () => {
+        const harness = createTwoOrganizationHarness();
+        const session = await sessionOf(harness);
+        await sendWhoami(session);
+        const switched = switchOrganizationElsewhere(harness, 'globex');
+        // The switch revokes the registration it replaced, which ends this process's tokens.
+        harness.fake.expireAccessTokens();
+        harness.fake.failNext('/oauth2/token', () => jsonResponse({ error: 'invalid_grant' }, 400));
+
+        const failure = await failureOf(() => sendWhoami(session));
+
+        expect(failure).toMatchObject({ code: 'CLI_ORGANIZATION_CHANGED', exitCode: 2, nextStep: { argv: ['modem', 'auth', 'status'] } });
+        expect(failure?.retryable).not.toBe(true);
+        expect(storedPerson(harness.io)).toEqual(switched);
+        // Refused where it was found: nothing was sent in the other organization.
+        expect(harness.fake.requestsTo('/v1/whoami')).toHaveLength(2);
+        // The sign-in is good; a command started now acts in the organization chosen last.
+        expect(parseJson(await (await sendWhoami(await sessionOf(harness))).text()).organization.slug).toBe('globex');
+    });
+
+    it('is refused, and left alone, when only its first token shows that it is for another organization', async () => {
+        const harness = createTwoOrganizationHarness();
+        const session = await sessionOf(harness);
+        await sendWhoami(session);
+        const { workos_organization_id: _unnamed, ...justSignedIn } = switchOrganizationElsewhere(harness, 'globex');
+        harness.io.files.set(TEST_CLI_CREDENTIAL_PATH, JSON.stringify({ person: justSignedIn }));
+        harness.fake.expireAccessTokens();
+        harness.fake.failNext('/oauth2/token', () => jsonResponse({ error: 'invalid_grant' }, 400));
+
+        const failure = await failureOf(() => sendWhoami(session));
+
+        expect(failure).toMatchObject({ code: 'CLI_ORGANIZATION_CHANGED' });
+        expect(storedPerson(harness.io)).toEqual(justSignedIn);
+    });
+
+    it('is kept when a token for the replaced one names another organization', async () => {
+        const harness = createTwoOrganizationHarness();
+        const session = await sessionOf(harness);
+        const switched = switchOrganizationElsewhere(harness, 'globex');
+        harness.fake.tokenAnswersOrganization = 'org_01GLOBEX';
+
+        expect(await failureOf(() => sendWhoami(session))).toMatchObject({ code: 'CLI_ORGANIZATION_CHANGED' });
+
+        expect(storedPerson(harness.io)).toEqual(switched);
+    });
+
+    it('is kept when this process’s own registration turns out to be over', async () => {
+        const harness = createTwoOrganizationHarness();
+        const session = await sessionOf(harness);
+        harness.fake.expireAssertions();
+        let exchanges = 0;
+        harness.fake.onRequest = (request) => {
+            // The replacement lands after the refresh and before the last exchange is refused.
+            if (request.path === '/oauth2/token' && ++exchanges === 2) switchOrganizationElsewhere(harness, 'globex');
+        };
+        harness.fake.failNext('/oauth2/token', () => jsonResponse({ error: 'invalid_grant' }, 400), 2);
+
+        const failure = await failureOf(() => sendWhoami(session));
+
+        expect(failure).toMatchObject({ code: 'CLI_AUTH_REQUIRED', safeDetails: { reason: 'signed_out' } });
+        expect(storedPerson(harness.io)).toMatchObject({ workos_organization_id: 'org_01GLOBEX' });
+    });
+
+    it('is not brought back when it was signed out', async () => {
+        const harness = createCliHarness();
+        const session = await sessionOf(harness);
+        harness.io.files.delete(TEST_CLI_CREDENTIAL_PATH);
+        harness.fake.expireAssertions();
+
+        const failure = await failureOf(() => sendWhoami(session));
+
+        expect(failure).toMatchObject({ code: 'CLI_AUTH_REQUIRED', safeDetails: { reason: 'signed_out' } });
+        expect(harness.fake.requestsTo('/agent/identity')).toHaveLength(0);
+        expect(harness.io.files.has(TEST_CLI_CREDENTIAL_PATH)).toBe(false);
+    });
+});
+
+describe('credential lock ownership', () => {
+    it('ages a lock with no readable start from when it was first seen, then takes it over', async () => {
+        const harness = createCliHarness();
+        harness.io.files.set(LOCK_PATH, '');
+
+        const release = await acquireCredentialLock(harness.io, harness.clock);
+
+        const waited = harness.clock.sleeps.reduce((total, sleep) => total + sleep, 0);
+        expect(waited).toBe(25_000);
+        expect(parseJson(harness.io.files.get(LOCK_PATH) ?? '')).toMatchObject({ pid: process.pid });
+        await release();
+        expect(harness.io.files.has(LOCK_PATH)).toBe(false);
+    });
+
+    it('never deletes the lock of the process that took over from a slow holder', async () => {
+        const harness = createCliHarness();
+        const release = await acquireCredentialLock(harness.io, harness.clock);
+        const successor = lockFile({ acquired_at: harness.clock.now() });
+        harness.io.files.set(LOCK_PATH, successor);
+
+        await release();
+
+        expect(harness.io.files.get(LOCK_PATH)).toBe(successor);
+    });
+
+    it('is released when the refresh it was taken for fails', async () => {
+        const harness = createCliHarness();
+        harness.fake.expireAssertions();
+        harness.fake.failNext('/agent/identity', () => new Response('down', { status: 503 }));
+
+        await failureOf(async () => sendWhoami(await sessionOf(harness)));
+
+        expect(harness.io.files.has(LOCK_PATH)).toBe(false);
+        expect((await sendWhoami(await sessionOf(harness))).status).toBe(200);
+    });
+});
+
+describe('a refresh that cannot finish', () => {
+    /** Runs `act` when the fake receives a refresh, before it answers. */
+    function duringRefresh(harness: CliHarness, act: () => void): void {
+        harness.fake.onRequest = (request) => {
+            if (request.path === '/agent/identity') act();
+        };
+    }
+
+    /** The refresh tokens the fake was asked to revoke. */
+    function revokedTokens(harness: CliHarness): (string | null)[] {
+        return harness.fake.requestsTo('/oauth2/revoke').map((request) => new URLSearchParams(request.body).get('token'));
+    }
+
+    it('keeps a sign-in another process stored while this one’s refresh token was being refused', async () => {
+        const harness = createCliHarness();
+        const session = await sessionOf(harness);
+        harness.fake.revokeAllSessions();
+        const winner = harness.fake.issueIdentity('org_01ACME');
+        const stored = { ...storedPerson(harness.io), assertion: winner.assertion, refresh_token: winner.refreshToken };
+        duringRefresh(harness, () => harness.io.files.set(TEST_CLI_CREDENTIAL_PATH, JSON.stringify({ person: stored })));
+
+        expect((await sendWhoami(session)).status).toBe(200);
+
+        expect(storedPerson(harness.io)).toEqual(stored);
+    });
+
+    it('refreshes an identity adopted from another process once that has expired too', async () => {
+        const harness = createCliHarness();
+        const session = await sessionOf(harness);
+        const rotated = harness.fake.issueIdentity('org_01ACME');
+        const stored = { ...storedPerson(harness.io), assertion: rotated.assertion, refresh_token: rotated.refreshToken };
+        harness.io.files.set(TEST_CLI_CREDENTIAL_PATH, JSON.stringify({ person: stored }));
+        harness.clock.advance(3 * 60 * 60_000);
+
+        expect((await sendWhoami(session)).status).toBe(200);
+
+        expect(harness.fake.requestsTo('/agent/identity').map((request) => parseJson(request.body).refresh_token)).toEqual([
+            rotated.refreshToken,
+        ]);
+        expect(harness.io.files.has(TEST_CLI_CREDENTIAL_PATH)).toBe(true);
+    });
+
+    it('does not bring back a sign-in ended meanwhile, and revokes the identity it was given', async () => {
+        const harness = createCliHarness();
+        harness.fake.expireAssertions();
+        duringRefresh(harness, () => harness.io.files.delete(TEST_CLI_CREDENTIAL_PATH));
+
+        const failure = await failureOf(async () => sendWhoami(await sessionOf(harness)));
+
+        expect(failure).toMatchObject({ code: 'CLI_AUTH_REQUIRED', safeDetails: { reason: 'signed_out' } });
+        expect(harness.io.files.has(TEST_CLI_CREDENTIAL_PATH)).toBe(false);
+        expect(revokedTokens(harness)).toHaveLength(1);
+        expect(harness.fake.revokedSessions).toEqual(['agent_reg_1']);
+    });
+
+    it('spends no refresh token when what it returns could not be stored', async () => {
+        const harness = createCliHarness();
+        harness.fake.expireAssertions();
+        const fullDisk = {
+            ...harness.io,
+            renameFile: async () => {
+                throw new Error('ENOSPC: no space left on device, rename');
+            },
+        };
+        const session = await resolveCliSession({ io: fullDisk, fetchImplementation: harness.fake.fetch, clock: harness.clock });
+
+        const failure = await failureOf(() => sendWhoami(session));
+
+        expect(failure).toMatchObject({ code: 'CLI_CREDENTIAL_WRITE_FAILED' });
+        expect(failure?.message).toContain('ENOSPC');
+        expect(harness.fake.requestsTo('/agent/identity')).toHaveLength(0);
+        expect((await sendWhoami(await sessionOf(harness))).status).toBe(200);
+    });
+
+    it('stores the rotated identity before Ctrl-C ends the command', async () => {
+        const harness = createCliHarness();
+        const before = storedPerson(harness.io);
+        harness.fake.expireAssertions();
+        duringRefresh(harness, () => harness.io.interrupt());
+
+        const interruption = new AbortController();
+        harness.io.onInterrupt((signal) => interruption.abort(new CliInterrupted(signal)));
+        const dependencies = makeInterruptible(
+            { io: harness.io, fetchImplementation: harness.fake.fetch, clock: harness.clock },
+            interruption.signal,
+        );
+
+        const failure = await failureOf(async () => sendWhoami(await resolveCliSession(dependencies)));
+
+        expect(failure).toMatchObject({ code: 'CLI_INTERRUPTED', exitCode: 1 });
+        expect(harness.fake.requestsTo('/v1/whoami')).toHaveLength(0);
+        expect(storedPerson(harness.io).refresh_token).not.toBe(before.refresh_token);
+        expect(harness.io.files.has(LOCK_PATH)).toBe(false);
+        harness.fake.onRequest = undefined;
+        expect((await sendWhoami(await sessionOf(harness))).status).toBe(200);
+    });
+
+    it.each([
+        ['the lock cannot be created', 'createExclusiveFile'],
+        ['the directory cannot be made', 'mkdir'],
+    ])('names the file, and does not call it a network failure, when %s', async (_name, operation) => {
+        const harness = createCliHarness();
+        harness.fake.expireAssertions();
+        Object.assign(harness.io, {
+            [operation]: async () => {
+                throw new Error('EROFS: read-only file system');
+            },
+        });
+
+        const result = await harness.run('auth', 'status');
+
+        expect(result.exitCode).toBe(1);
+        expect(result.envelope().error).toMatchObject({
+            code: 'CLI_CREDENTIAL_WRITE_FAILED',
+            retryable: false,
+            message: expect.stringContaining('EROFS'),
+            details: { path: LOCK_PATH },
+        });
+        expect(harness.fake.requestsTo('/agent/identity')).toHaveLength(0);
+    });
+
+    it('gives up on a sign-in server that never answers before its lock can be taken for abandoned', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        onTestFinished(() => {
+            vi.useRealTimers();
+        });
+        const harness = createCliHarness();
+        harness.fake.expireAssertions();
+        harness.fake.failNext('/agent/identity', () => new Promise<Response>(() => undefined));
+        const refreshing = new Promise<void>((resolve) => duringRefresh(harness, resolve));
+
+        const failure = failureOf(async () => sendWhoami(await sessionOf(harness)));
+        await refreshing;
+        await vi.advanceTimersByTimeAsync(24_999);
+
+        expect(await failure).toMatchObject({ code: 'CLI_SIGN_IN_SERVICE_UNAVAILABLE', retryable: true });
+        expect(harness.io.files.has(LOCK_PATH)).toBe(false);
+        expect(harness.io.files.has(TEST_CLI_CREDENTIAL_PATH)).toBe(true);
+    });
+});
+
+describe('an abandoned credential lock', () => {
+    it.each([
+        ['its holder has ended', { acquired_at: TEST_CLOCK_START_MS, pid: 4242 }],
+        ['it is stamped in the future', { acquired_at: TEST_CLOCK_START_MS + 60 * 60_000 }],
+    ])('is taken over at once when %s', async (_name, holder) => {
+        const harness = createCliHarness({ io: { endedProcesses: [4242] } });
+        harness.io.files.set(LOCK_PATH, lockFile(holder));
+
+        const release = await acquireCredentialLock(harness.io, harness.clock);
+
+        expect(harness.clock.sleeps).toEqual([]);
+        await release();
+        // Neither the lock nor the file that settles who removes it stays behind.
+        expect([...harness.io.files.keys()]).toEqual([TEST_CLI_CREDENTIAL_PATH]);
+    });
+
+    it('is not presumed from a process id of another machine', async () => {
+        const harness = createCliHarness({ io: { endedProcesses: [4242] } });
+        harness.io.files.set(LOCK_PATH, lockFile({ acquired_at: TEST_CLOCK_START_MS, pid: 4242, host: 'other-host' }));
+
+        await (
+            await acquireCredentialLock(harness.io, harness.clock)
+        )();
+
+        expect(harness.clock.sleeps.reduce((total, sleep) => total + sleep, 0)).toBe(25_000);
+    });
+
+    it('is taken over by one of two waiters that both found it, never twice', async () => {
+        const harness = createCliHarness();
+        harness.io.files.set(LOCK_PATH, lockFile({ acquired_at: TEST_CLOCK_START_MS - 60_000 }));
+        // The slow waiter has read the abandoned lock when the quick one takes it over; it carries on after that.
+        let resumeSlowWaiter = (): void => undefined;
+        const quickWaiterDone = new Promise<void>((resolve) => {
+            resumeSlowWaiter = resolve;
+        });
+        let slowWaiterHasRead = (): void => undefined;
+        const slowWaiterRead = new Promise<void>((resolve) => {
+            slowWaiterHasRead = resolve;
+        });
+        let held = false;
+        const slowIo: TestCliIo = {
+            ...harness.io,
+            readFile: async (filePath, options) => {
+                const contents = await harness.io.readFile(filePath, options);
+                if (filePath === LOCK_PATH && !held) {
+                    held = true;
+                    slowWaiterHasRead();
+                    await quickWaiterDone;
+                }
+                return contents;
+            },
+        };
+
+        let slowHasLock = false;
+        const slow = acquireCredentialLock(slowIo, harness.clock).then((release) => {
+            slowHasLock = true;
+            return release;
+        });
+        await slowWaiterRead;
+        const releaseQuick = await acquireCredentialLock(harness.io, harness.clock);
+        const quickLock = harness.io.files.get(LOCK_PATH);
+        const slowIsWaiting = new Promise<void>((resolve) => {
+            const { sleep } = harness.clock;
+            Object.assign(harness.clock, {
+                sleep: async (milliseconds: number) => {
+                    resolve();
+                    await sleep(milliseconds);
+                },
+            });
+        });
+        resumeSlowWaiter();
+        await slowIsWaiting;
+
+        expect(slowHasLock).toBe(false);
+        expect(harness.io.files.get(LOCK_PATH)).toBe(quickLock);
+        await releaseQuick();
+        await (
+            await slow
+        )();
+        expect(harness.io.files.has(LOCK_PATH)).toBe(false);
+    });
+
+    it('that cannot be removed ends the wait with the file to delete', async () => {
+        const harness = createCliHarness();
+        const holder = lockFile({ acquired_at: TEST_CLOCK_START_MS - 60_000 });
+        harness.io.files.set(LOCK_PATH, holder);
+        // Another process was stopped halfway through taking it over.
+        harness.io.files.set(`${LOCK_PATH}.${parseJson(holder).id}`, '');
+
+        const failure = await failureOf(() => acquireCredentialLock(harness.io, harness.clock));
+
+        expect(failure).toMatchObject({ code: 'CLI_CREDENTIAL_LOCKED', exitCode: 1, safeDetails: { path: LOCK_PATH } });
+        expect(failure?.retryable).not.toBe(true);
+        expect(harness.clock.sleeps.reduce((total, sleep) => total + sleep, 0)).toBeLessThan(30_000);
+    });
+});
+
 /** Parses JSON a command wrote or stored, for assertions that read its fields. */
 function parseJson(text: string): any {
     return JSON.parse(text);
 }
+
+describe('requests a session sends', () => {
+    it.each(['api_key', 'person'] as const)('never follow a redirect with the %s credential', async (kind) => {
+        const harness = createCliHarness({ io: { env: kind === 'api_key' ? { MODEM_API_KEY: 'modem_fake_ci_key' } : {} } });
+        const redirects: (RequestRedirect | undefined)[] = [];
+        const session = await resolveCliSession({
+            io: harness.io,
+            clock: harness.clock,
+            fetchImplementation: (input, init) => {
+                if (new Headers(init?.headers).has('authorization')) redirects.push(init?.redirect);
+                return harness.fake.fetch(input, init);
+            },
+        });
+
+        await session.fetch('https://api.modem.dev/v1/whoami');
+        await session.fetch('https://api.modem.dev/v1/whoami', { redirect: 'follow' });
+
+        expect(session.kind).toBe(kind);
+        expect(redirects).toEqual(['manual', 'manual']);
+    });
+
+    it.each([
+        ['an API request', ['auth', 'status']],
+        ['an MCP request', ['mcp', 'tools']],
+    ])('wait for the credential lock and a slow refresh before %s, past every request deadline', async (_name, argv) => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: TEST_CLOCK_START_MS });
+        onTestFinished(() => {
+            vi.useRealTimers();
+        });
+        const harness = createCliHarness();
+        const answerAfter = async (delayMs: number, answer: () => Promise<Response>): Promise<Response> => {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            return answer();
+        };
+        harness.fake.expireAssertions();
+        harness.io.files.set(LOCK_PATH, lockFile({ acquired_at: TEST_CLOCK_START_MS + 900 }));
+
+        const running = runModemCli(argv, {
+            io: harness.io,
+            clock: { now: () => Date.now(), sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)) },
+            fetchImplementation: (input, init) =>
+                new Request(input, init).url.endsWith('/agent/identity')
+                    ? answerAfter(14_000, () => harness.fake.fetch(input, init))
+                    : harness.fake.fetch(input, init),
+        });
+        await vi.advanceTimersByTimeAsync(24_000);
+        expect(harness.fake.requestsTo('/agent/identity')).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(20_000);
+
+        expect(await running).toBe(0);
+        expect(harness.fake.requestsTo('/agent/identity')).toHaveLength(1);
+    });
+});

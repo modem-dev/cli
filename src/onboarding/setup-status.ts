@@ -1,41 +1,64 @@
 import { resolveModemOrigins } from '../auth/cli-config.ts';
-import { PersonCliSession, resolveCliSession, type CliSession } from '../auth/cli-session.ts';
+import { MODEM_API_KEY_ENVIRONMENT_VARIABLE, PersonCliSession, resolveCliSession, type CliSession } from '../auth/cli-session.ts';
 import { readSignedInIdentity, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import { pinProfileInProse, type ArgvPinner } from '../auth/profile-argv.ts';
 import { DEFAULT_PROFILE_NAME, getActiveProfile } from '../auth/profile-context.ts';
 import { inspectSkillInstallation, type SkillHost, type SkillInstallScope } from '../commands/skill-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
+import type { CliIo } from '../core/cli-io.ts';
 import { listIntegrations } from '../integrations/integration-list.ts';
 import { inspectMcpHost, listMcpHostScopes, mcpHosts, type McpHost, type McpInstallScope } from '../mcp/host-config.ts';
-import { connectToModemMcp } from '../mcp/mcp-session.ts';
+import { withModemMcp } from '../mcp/mcp-session.ts';
 import { renderArgv } from '../output/text-render.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
+import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 
 const SKILL_HOSTS: readonly SkillHost[] = ['agents', 'claude', 'codex', 'cursor', 'gemini'];
 const SCOPES: readonly ['project', 'user'] = ['project', 'user'];
 
+/** What `ask` and `mcp` fail with when the credential the API accepts is not good enough for the MCP server. */
+const CREDENTIAL_REFUSAL_CODES: ReadonlySet<string> = new Set([
+    'CLI_MCP_CREDENTIAL_REFUSED',
+    'CLI_AUTH_REQUIRED',
+    'CLI_SIGN_IN_REFUSED',
+    'CLI_ORGANIZATION_REQUIRED',
+    'CLI_ORGANIZATION_CHANGED',
+]);
+
 /** One thing still to do, in the order it should be done. */
 export interface SetupNextStep {
-    readonly step: 'sign_in' | 'connect_integration' | 'install_skill' | 'update_skill' | 'check_again';
+    readonly step:
+        | 'sign_in'
+        | 'replace_api_key'
+        | 'connect_integration'
+        | 'install_skill'
+        | 'update_skill'
+        | 'resolve_skill_conflict'
+        | 'check_again';
+    /** What to do, including anything a person has to do by hand before running the command. */
     readonly detail: string;
-    /** The command that does it. */
+    /** The command that does it, or that continues once the manual part of `detail` is done. */
     readonly argv: readonly string[];
 }
 
-/** One place the bundled skill is installed. */
+/** One skill path that holds something: the bundled skill, or what stands in its place. */
 export interface SetupSkillInstallation {
     readonly host: SkillHost;
     readonly scope: SkillInstallScope;
     readonly path: string;
-    readonly state: 'linked' | 'copied' | 'outdated';
+    /** `stale_link` leads somewhere other than the bundled skill; `conflict` is a file or directory this CLI did not write. */
+    readonly state: 'linked' | 'copied' | 'outdated' | 'stale_link' | 'conflict';
     /** The CLI version that wrote a copy. */
     readonly version?: string;
 }
 
 /** Where setup stands. Every section reports a state rather than failing, so one broken part does not hide the rest. */
 export interface SetupStatus {
-    /** True when a credential works and at least one integration is connected in its organization. */
+    /**
+     * True when a credential works, at least one integration is connected in its organization, and the MCP server
+     * did not refuse the credential.
+     */
     readonly ready: boolean;
     readonly cli_version: string;
     /** The active profile, present only when it is not `default`. */
@@ -62,13 +85,16 @@ export interface SetupStatus {
     };
     readonly mcp: {
         readonly url: string;
-        readonly state: 'reachable' | 'unreachable' | 'unknown';
+        /** `refused` when the server answered but does not accept this credential. */
+        readonly state: 'reachable' | 'unreachable' | 'refused' | 'unknown';
         readonly tool_count?: number;
         readonly code?: string;
+        /** Why the server refused the credential. */
+        readonly message?: string;
         /** Hosts whose configuration registers the server. */
         readonly hosts: readonly { readonly host: McpHost; readonly scope: McpInstallScope; readonly path?: string }[];
     };
-    /** Places the skill is installed: this CLI's link, its current copy, or a copy an older CLI wrote (`outdated`, with that `version`). */
+    /** Every skill path that is not empty: this CLI's link or copy (`outdated` with the `version` that wrote it), or something else. */
     readonly skill: readonly SetupSkillInstallation[];
     readonly next_steps: readonly SetupNextStep[];
 }
@@ -103,7 +129,7 @@ export async function collectSetupStatus(dependencies: CliCommandDependencies): 
         const message = pinProfileInProse(cause.message, getActiveProfile(io));
         if (cause.exitCode === 2) {
             auth = { state: 'signed_out', code: cause.code, message };
-            nextSteps.push({ step: 'sign_in', detail: 'Sign in to Modem', argv: ['modem', 'auth', 'login'] });
+            nextSteps.push(createCredentialStep(io));
         } else {
             auth = { state: 'error', code: cause.code, message };
             nextSteps.push({ step: 'check_again', detail: 'Modem could not be reached; try again', argv: ['modem', 'status'] });
@@ -111,60 +137,51 @@ export async function collectSetupStatus(dependencies: CliCommandDependencies): 
     }
 
     let integrations: SetupStatus['integrations'] = { state: 'unknown', connected: [], connectable: [] };
-    let mcpState: Pick<SetupStatus['mcp'], 'state' | 'tool_count' | 'code'> = { state: 'unknown' };
+    let mcpState: Pick<SetupStatus['mcp'], 'state' | 'tool_count' | 'code' | 'message'> = { state: 'unknown' };
     if (session !== undefined) {
         try {
             const rows = await listIntegrations(session);
             const connected = rows.filter((row) => row.state === 'connected').map((row) => row.slug);
             const connectable = rows.filter((row) => row.state !== 'connected' && row.connectUrl !== undefined).map((row) => row.slug);
             integrations = { state: connected.length > 0 ? 'connected' : 'none_connected', connected, connectable };
-            if (connected.length === 0) {
+            const connectNext = connectable[0];
+            if (connected.length === 0 && connectNext !== undefined) {
                 nextSteps.push({
                     step: 'connect_integration',
                     detail: 'Connect a source of customer conversations',
-                    argv: ['modem', 'integrations', 'connect', connectable[0] ?? '<slug>'],
+                    argv: ['modem', 'integrations', 'connect', connectNext],
                 });
             }
         } catch (cause) {
             if (!(cause instanceof CliExit)) throw cause;
             integrations = { ...integrations, code: cause.code };
+            nextSteps.push({ step: 'check_again', detail: 'The integrations could not be read; try again', argv: ['modem', 'status'] });
         }
         try {
-            const { client } = await connectToModemMcp(dependencies);
-            const tools = await client.listTools();
-            await client.close();
+            const tools = await withModemMcp(dependencies, {}, (client) => client.listTools());
             mcpState = { state: 'reachable', tool_count: tools.length };
         } catch (cause) {
             if (!(cause instanceof CliExit)) throw cause;
-            mcpState = { state: 'unreachable', code: cause.code };
+            if (isCredentialRefusal(cause)) {
+                mcpState = { state: 'refused', code: cause.code, message: pinProfileInProse(cause.message, getActiveProfile(io)) };
+                const isApiKey = session.kind === 'api_key';
+                nextSteps.push(
+                    isApiKey
+                        ? createCredentialStep(io)
+                        : {
+                              step: 'check_again',
+                              detail: `The MCP server refused this credential (${cause.code}), so \`ask\` and \`mcp\` cannot work yet; check again later`,
+                              argv: ['modem', 'status'],
+                          },
+                );
+            } else mcpState = { state: 'unreachable', code: cause.code };
         }
     }
 
-    const skill: SetupSkillInstallation[] = [];
-    for (const host of SKILL_HOSTS) {
-        for (const scope of SCOPES) {
-            const installation = await inspectSkillInstallation(scope, host, dependencies);
-            if (installation.path === null) continue;
-            const { path, version } = installation;
-            if (installation.status === 'linked') skill.push({ host, scope, path, state: 'linked' });
-            if (installation.status === 'copied') skill.push({ host, scope, path, state: 'copied', version });
-            if (installation.status !== 'outdated_copy') continue;
-            skill.push({ host, scope, path, state: 'outdated', version });
-            // Reported, never rewritten here: only `skill install` changes an installed skill.
-            nextSteps.push({
-                step: 'update_skill',
-                detail: `Update the Modem skill copy for ${host} (${scope}), written by CLI ${version ?? 'unknown'}`,
-                argv: ['modem', 'skill', 'install', '--scope', scope, '--host', host],
-            });
-        }
-    }
-    if (skill.length === 0) {
-        nextSteps.push({
-            step: 'install_skill',
-            detail: 'Optional: install the Modem skill so your coding agent knows these commands',
-            argv: ['modem', 'skill', 'install', '--scope', 'user', '--host', 'agents'],
-        });
-    }
+    // Each check above turns a failure into a state; being stopped is not a state of the setup.
+    dependencies.signal?.throwIfAborted();
+    const { skill, steps: skillSteps } = await collectSkillStatus(dependencies);
+    nextSteps.push(...skillSteps);
 
     const hosts: { host: McpHost; scope: McpInstallScope; path?: string }[] = [];
     for (const host of mcpHosts) {
@@ -173,14 +190,14 @@ export async function collectSetupStatus(dependencies: CliCommandDependencies): 
                 const report = await inspectMcpHost(io, host, scope, mcpUrl);
                 if (report.state === 'installed') hosts.push({ host, scope, path: report.path });
             } catch (cause) {
-                // A configuration that cannot be located (no HOME for a user scope) is simply not registered.
+                // A configuration that cannot be located (no home directory for a user scope) is simply not registered.
                 if (!(cause instanceof CliExit)) throw cause;
             }
         }
     }
 
     const status: SetupStatus = {
-        ready: session !== undefined && integrations.state === 'connected',
+        ready: session !== undefined && integrations.state === 'connected' && mcpState.state !== 'refused',
         cli_version: MODEM_CLI_VERSION,
         auth,
         organization,
@@ -193,6 +210,66 @@ export async function collectSetupStatus(dependencies: CliCommandDependencies): 
     return profile === DEFAULT_PROFILE_NAME ? status : { ...status, profile };
 }
 
+/** The step that repairs a refused credential. An API key takes precedence over a sign-in, so signing in would not help. */
+function createCredentialStep(io: CliIo): SetupNextStep {
+    if (!io.env[MODEM_API_KEY_ENVIRONMENT_VARIABLE]?.trim()) {
+        return { step: 'sign_in', detail: 'Sign in to Modem', argv: ['modem', 'auth', 'login'] };
+    }
+    return {
+        step: 'replace_api_key',
+        detail: `Modem did not accept ${MODEM_API_KEY_ENVIRONMENT_VARIABLE}, which is used instead of any sign-in; unset or replace it, then check again`,
+        argv: ['modem', 'status'],
+    };
+}
+
+/** True when the MCP server, or the sign-in server asked for a token for it, turned the credential down. */
+function isCredentialRefusal(failure: CliExit): boolean {
+    return CREDENTIAL_REFUSAL_CODES.has(failure.code);
+}
+
+/** Reads every skill path, and says what to do about an outdated copy, a broken link, or no usable skill at all. */
+async function collectSkillStatus(
+    dependencies: CliCommandDependencies,
+): Promise<{ readonly skill: readonly SetupSkillInstallation[]; readonly steps: readonly SetupNextStep[] }> {
+    const skill: SetupSkillInstallation[] = [];
+    const steps: SetupNextStep[] = [];
+    const obstacles: SetupNextStep[] = [];
+    for (const host of SKILL_HOSTS) {
+        for (const scope of SCOPES) {
+            const installation = await inspectSkillInstallation(scope, host, dependencies);
+            if (installation.path === null || installation.status === 'missing') continue;
+            const { path, version, status } = installation;
+            const state = status === 'outdated_copy' ? 'outdated' : status;
+            skill.push(version === undefined ? { host, scope, path, state } : { host, scope, path, state, version });
+            // Reported, never rewritten here: only `skill install` changes an installed skill.
+            const argv = ['modem', 'skill', 'install', '--scope', scope, '--host', host];
+            if (state === 'outdated') {
+                const detail = `Update the Modem skill copy for ${host} (${scope}), written by CLI ${version ?? 'unknown'}`;
+                steps.push({ step: 'update_skill', detail, argv });
+            } else if (installation.target_missing === true) {
+                const detail = `Replace the Modem skill link for ${host} (${scope}), which points at nothing`;
+                steps.push({ step: 'install_skill', detail, argv });
+            } else if (state === 'stale_link' || state === 'conflict') {
+                const what = state === 'stale_link' ? 'is a link to something else' : 'was not written by this CLI';
+                const detail = `Optional: ${path} ${what}; move or delete it by hand, then install the Modem skill there`;
+                obstacles.push({ step: 'resolve_skill_conflict', detail, argv });
+            }
+        }
+    }
+    if (skill.some(isUsableSkill)) return { skill, steps };
+    if (steps.length > 0 || obstacles.length > 0) return { skill, steps: [...steps, ...obstacles] };
+    const detail = 'Optional: install the Modem skill so your coding agent knows these commands';
+    return {
+        skill,
+        steps: [{ step: 'install_skill', detail, argv: ['modem', 'skill', 'install', '--scope', 'user', '--host', 'agents'] }],
+    };
+}
+
+/** True for a path that holds the bundled skill, whatever version wrote it. */
+function isUsableSkill(installation: SetupSkillInstallation): boolean {
+    return installation.state === 'linked' || installation.state === 'copied' || installation.state === 'outdated';
+}
+
 /** Renders the setup summary for a terminal: one line per part, then what is left to do. */
 export function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner = (argv) => argv): string {
     const mark = (done: boolean): string => (done ? '[x]' : '[ ]');
@@ -200,21 +277,23 @@ export function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner = (ar
     if (status.profile !== undefined) lines.push(`Profile: ${status.profile}`, '');
     const who =
         status.auth.state === 'signed_in'
-            ? `signed in as ${status.auth.person?.email ?? ''}`
+            ? `signed in as ${renderTerminalSafeText(status.auth.person?.email ?? '')}`
             : status.auth.state === 'api_key'
               ? 'authenticated with MODEM_API_KEY'
               : status.auth.state === 'error'
                 ? `could not be checked (${status.auth.code ?? 'error'})`
-                : 'not signed in';
+                : status.next_steps.some((step) => step.step === 'replace_api_key')
+                  ? 'MODEM_API_KEY was not accepted'
+                  : 'not signed in';
     lines.push(`${mark(status.auth.state === 'signed_in' || status.auth.state === 'api_key')} Sign-in: ${who}`);
     const organization =
         status.organization.state === 'selected'
-            ? `${status.organization.name ?? ''} (${status.organization.slug ?? ''})`
+            ? renderTerminalSafeText(`${status.organization.name ?? ''} (${status.organization.slug ?? ''})`)
             : status.organization.state.replace('_', ' ');
     lines.push(`${mark(status.organization.state === 'selected')} Organization: ${organization}`);
     const integrations =
         status.integrations.state === 'connected'
-            ? status.integrations.connected.join(', ')
+            ? renderTerminalSafeText(status.integrations.connected.join(', '))
             : status.integrations.state === 'none_connected'
               ? 'none connected yet'
               : 'unknown';
@@ -224,14 +303,19 @@ export function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner = (ar
             ? `reachable, ${status.mcp.tool_count ?? 0} tools`
             : status.mcp.state === 'unreachable'
               ? `unreachable (${status.mcp.code ?? 'error'})`
-              : 'not checked';
+              : status.mcp.state === 'refused'
+                ? `refused this credential (${status.mcp.code ?? 'error'})`
+                : 'not checked';
     lines.push(`${mark(status.mcp.state === 'reachable')} MCP server: ${mcp}`);
     lines.push(
         `${mark(status.mcp.hosts.length > 0)} MCP registered in: ${status.mcp.hosts.map((entry) => `${entry.host} (${entry.scope})`).join(', ') || 'no coding agent (optional)'}`,
     );
     lines.push(
-        `${mark(status.skill.length > 0)} Skill installed for: ${status.skill.map((entry) => `${entry.host} (${entry.scope}${entry.state === 'outdated' ? ', outdated' : ''})`).join(', ') || 'no coding agent (optional)'}`,
+        `${mark(status.skill.some(isUsableSkill))} Skill installed for: ${status.skill.filter(isUsableSkill).map(describeSkill).join(', ') || 'no coding agent (optional)'}`,
     );
+    for (const installation of status.skill.filter((entry) => !isUsableSkill(entry))) {
+        lines.push(`[ ] Skill not usable for: ${describeSkill(installation)}`);
+    }
     if (status.next_steps.length > 0) {
         lines.push('', 'Next:');
         for (const step of status.next_steps) {
@@ -241,4 +325,10 @@ export function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner = (ar
         lines.push('', `Try: ${renderArgv(pin(['modem', 'ask', 'What are customers asking about this week?']))}`);
     }
     return lines.join('\n');
+}
+
+/** Names one skill path in the summary: its host and scope, and its state when that is not simply installed. */
+function describeSkill({ host, scope, state }: SetupSkillInstallation): string {
+    const note = state === 'linked' || state === 'copied' ? '' : `, ${state.replace('_', ' ')}`;
+    return `${host} (${scope}${note})`;
 }

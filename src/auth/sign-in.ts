@@ -1,9 +1,10 @@
-import { canOpenBrowserForCaller } from '../core/browser-open.ts';
+import { canOpenBrowserForCaller, openInBrowser } from '../core/browser-open.ts';
 import { SYSTEM_CLI_CLOCK } from '../core/cli-clock.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, createAppliedLocalStateOutputFailure, createAuthenticationNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import { renderArgv } from '../output/text-render.ts';
+import { renderArgv, renderNextCommand } from '../output/text-render.ts';
+import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { recordOnboardingEvent } from '../telemetry/onboarding-telemetry.ts';
 import {
     announcePendingSignIn,
@@ -11,7 +12,6 @@ import {
     describePendingSignIn,
     isClaimAttemptExpired,
     LOGIN_RESUME_ARGV,
-    openVerificationPage,
     parseLoginEmail,
     readResumableLogin,
     renewAgentClaim,
@@ -41,7 +41,7 @@ export interface SignInRequest {
     readonly force: boolean;
     /** The email to register for; asked for at a terminal when absent. */
     readonly email?: string | undefined;
-    /** The code the claim page showed; asked for at a terminal when absent. */
+    /** The code the claim page showed, which finishes the pending sign-in; asked for at a terminal when absent. */
     readonly code?: string | undefined;
     /** Ask for the email and code on stdin even when it is not a terminal, as the interactive setup does. */
     readonly prompt?: boolean;
@@ -77,7 +77,8 @@ export async function signInWithAgentRegistration(dependencies: CliCommandDepend
     const origins = resolveModemOrigins(io);
 
     let pendingLogin: PendingLogin;
-    if (request.resume) {
+    // A code belongs to the link already shown. A new registration would replace the sign-in that link is for.
+    if (request.resume || request.code !== undefined) {
         pendingLogin = await readResumableLogin(io, origins);
         // A passed code is tried first: AuthKit says whether it lapsed. Without one, a lapsed link is replaced.
         if (request.code === undefined && isClaimAttemptExpired(dependencies, pendingLogin)) {
@@ -101,12 +102,12 @@ export async function signInWithAgentRegistration(dependencies: CliCommandDepend
     return reportingLoginFailure(dependencies, () => finishWithCode(dependencies, origins, request, pendingLogin));
 }
 
-/** Opens the claim page for a person at the terminal, and always writes the link to stderr. */
+/** Writes the link to stderr, then opens the claim page for a person at the terminal: an opener can hang. */
 async function presentLink(dependencies: CliCommandDependencies, request: SignInRequest, pendingLogin: PendingLogin): Promise<boolean> {
-    const browserOpened =
-        request.open && canOpenBrowserForCaller(dependencies.io) && (await openVerificationPage(dependencies.io, pendingLogin));
     announcePendingSignIn(dependencies.io, describePendingSignIn(pendingLogin));
-    return browserOpened;
+    return (
+        request.open && canOpenBrowserForCaller(dependencies.io) && (await openInBrowser(dependencies.io, pendingLogin.verification_url))
+    );
 }
 
 /**
@@ -136,7 +137,7 @@ async function finishWithCode(
         const completion = await completeAgentClaim(dependencies, pendingLogin, code);
         if (completion.status === 'claimed') {
             const identity = await storeAndIdentify(dependencies, origins, completion);
-            recordOnboardingEvent(dependencies, 'login_completed', { resumed: request.resume });
+            recordOnboardingEvent(dependencies, 'login_completed', { resumed: request.resume || request.code !== undefined });
             return { status: 'signed_in', already_signed_in: false, ...identity };
         }
         if (completion.status === 'pending') {
@@ -180,16 +181,15 @@ async function storeAndIdentify(
     origins: ModemOrigins,
     claimed: Extract<ClaimCompletion, { status: 'claimed' }>,
 ): Promise<SignedInIdentity> {
-    const previous = await readStoredCredential(dependencies.io);
-    const session = await storePersonSignIn(dependencies, origins, claimed);
+    const { session, replaced } = await storePersonSignIn(dependencies, origins, claimed);
     await deletePendingLogin(dependencies.io);
-    if (previous.status === 'ok' && 'person' in previous.credential) await revokeReplacedSignIn(dependencies, previous.credential.person);
+    if (replaced !== undefined) await revokeReplacedSignIn(dependencies, replaced);
     try {
         const identity = await readSignedInIdentity(session);
         await session.rememberOrganization(identity.organization);
         return identity;
     } catch (cause) {
-        // The sign-in itself succeeded and is stored; only reading who it is for failed.
+        // The sign-in itself succeeded and is stored; only reading or recording who it is for failed.
         throw createAppliedLocalStateOutputFailure(cause, { local_state_outcome: 'applied', credential_state: 'stored' });
     }
 }
@@ -258,9 +258,10 @@ async function readUsableSignIn(dependencies: CliCommandDependencies): Promise<S
 
 /** Renders who is signed in, the organization requests act in, and how to change it. */
 export function renderIdentityText(identity: SignedInIdentity, pin: ArgvPinner = (argv) => argv): string {
+    // Names come from the server; each stays on the line this CLI composes for it.
     return [
-        `Signed in as ${identity.person.name} <${identity.person.email}>`,
-        `Organization: ${identity.organization.name} (${identity.organization.slug}), role ${identity.role}`,
+        renderTerminalSafeText(`Signed in as ${identity.person.name} <${identity.person.email}>`),
+        renderTerminalSafeText(`Organization: ${identity.organization.name} (${identity.organization.slug}), role ${identity.role}`),
         `To work in another organization, run: ${renderArgv(pin(ORGANIZATION_SWITCH_ARGV))}`,
     ].join('\n');
 }
@@ -275,8 +276,8 @@ export function renderPendingSignInText(pending: PendingSignIn): string {
               : 'Sign-in is waiting for the code.';
     return [
         step,
-        `Open: ${pending.verification_url}`,
+        `Open: ${renderTerminalSafeText(pending.verification_url)}`,
         `Expires: ${pending.expires_at}`,
-        `Then run: ${renderArgv(pending.resume_argv)}`,
+        renderNextCommand(pending.resume_argv),
     ].join('\n');
 }

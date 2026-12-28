@@ -1,7 +1,13 @@
 import { z } from 'zod';
-import { CliExit } from '../core/cli-errors.ts';
-import type { CliFetch, CliHttpResponse, CliSessionFetch } from './http-contracts.ts';
-import { classifyApiResponse, sendApiRequest } from './http-transport.ts';
+import { CliExit, mapHttpStatusToExitCode } from '../core/cli-errors.ts';
+import type { CliHttpResponse, CliSessionFetch } from './http-contracts.ts';
+import {
+    classifyApiResponse,
+    sanitizeResponseHeaders,
+    sendApiRequest,
+    type ClassifyApiResponseOptions,
+    type SendApiRequestOptions,
+} from './http-transport.ts';
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
 
@@ -18,31 +24,55 @@ interface IdempotentMutationRequest {
     readonly init: RequestInit;
     readonly secrets: readonly string[];
     readonly idempotencyKey?: string;
+    readonly credentialKind?: ClassifyApiResponseOptions['credentialKind'];
+    /** Where a successful response body goes when it is not kept in memory. */
+    readonly successfulBody?: Pick<SendApiRequestOptions, 'successfulBodyWriter' | 'maximumSuccessfulBodyBytes'>;
 }
 
 /** Sends and classifies a mutation, reporting its idempotency key when its outcome is unknown or it can be retried. */
 export async function executeIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
     const response = await sendIdempotentMutation(request);
-    return classifyApiResponse(response, { secrets: request.secrets, idempotencyKey: request.idempotencyKey });
+    return classifyApiResponse(response, {
+        secrets: request.secrets,
+        credentialKind: request.credentialKind,
+        idempotencyKey: request.idempotencyKey,
+        allowRetry: request.idempotencyKey !== undefined,
+    });
 }
 
 /**
  * Sends a mutation without classifying its HTTP status.
  *
- * A keyed mutation that was sent and got no complete response fails as `request_outcome: "unknown"` with its
- * key. A failure to authenticate it, before it is sent or after a 401 refused it, passes through unchanged.
+ * One that was answered with a 2xx and then lost its response body fails as `request_outcome: "applied"`. A
+ * keyed one that was sent and got no complete response otherwise fails as `request_outcome: "unknown"` with
+ * its key. A failure to authenticate it, before it is sent or after a 401 refused it, passes through unchanged.
  */
 export async function sendIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
     const { idempotencyKey } = request;
-    let isAuthenticating = false;
-    const fetchMutation: CliFetch = (input, init) =>
-        request.fetchImplementation(input, init, (authenticating) => {
-            isAuthenticating = authenticating;
+    const progress: { isAuthenticating: boolean; response?: Response } = { isAuthenticating: false };
+    const fetchMutation: CliSessionFetch = async (input, init, onAuthenticating) => {
+        const response = await request.fetchImplementation(input, init, (authenticating) => {
+            progress.isAuthenticating = authenticating;
+            onAuthenticating?.(authenticating);
         });
+        progress.response = response;
+        return response;
+    };
     try {
-        return await sendApiRequest(fetchMutation, request.url, request.init, { retryableTransportFailure: idempotencyKey !== undefined });
+        return await sendApiRequest(fetchMutation, request.url, request.init, {
+            ...request.successfulBody,
+            retryableTransportFailure: idempotencyKey !== undefined,
+        });
     } catch (cause) {
-        if (!(cause instanceof CliExit) || isAuthenticating || idempotencyKey === undefined) throw cause;
+        if (!(cause instanceof CliExit) || progress.isAuthenticating) throw cause;
+        const { response } = progress;
+        if (response !== undefined && mapHttpStatusToExitCode(response.status) === 0) {
+            const safeResponse = { status: response.status, headers: sanitizeResponseHeaders(response.headers, request.secrets) };
+            // The same key would bring back the same oversized response.
+            const canRepeat = cause.code !== 'CLI_HTTP_RESPONSE_TOO_LARGE';
+            throw createAppliedMutationOutputFailure(cause, safeResponse, idempotencyKey, canRepeat);
+        }
+        if (idempotencyKey === undefined) throw cause;
         throw new CliExit(cause.message, cause.exitCode, {
             code: cause.code,
             retryable: true,
@@ -61,7 +91,7 @@ export async function sendIdempotentMutation(request: IdempotentMutationRequest)
  */
 export function createAppliedMutationOutputFailure<Cause>(
     cause: Cause,
-    response: CliHttpResponse,
+    response: Pick<CliHttpResponse, 'status' | 'headers'>,
     idempotencyKey: string | undefined,
     canRepeat = true,
 ): Cause | CliExit {

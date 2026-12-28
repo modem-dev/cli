@@ -14,9 +14,11 @@ a browser; you relay links and wait.
 ## Rules
 
 - Run every command with \`--json\`. The result is one JSON envelope on stdout: \`ok\`, \`data\`, and on
-  failure \`error.code\`, \`error.message\` and \`next_steps[].argv\` (the exact command to run next).
+  failure \`error.code\`, \`error.message\` and often \`next_steps[0].argv\`, the command to run next.
+- Run an \`argv\` as an array of arguments. One that contains \`<...>\`, such as \`<code>\`, is a template:
+  replace the placeholder first. Any other runs as it is.
 - Exit codes: 0 success, 1 runtime failure, 2 sign-in needed, 3 usage or refused, 4 not found,
-  5 rate limited, 6 still waiting on a person or a long run (re-run \`next_steps[0].argv\`).
+  5 rate limited, 6 still waiting on a person or a long run (resume with \`next_steps[0].argv\`).
 - Never ask the person for a password, token or API key, and never read or print anything under
   \`~/.modem/\` (the sign-in; a named profile's is in \`~/.modem/profiles/<name>/\`). Sign-in happens
   in their browser.
@@ -28,7 +30,8 @@ a browser; you relay links and wait.
 
     modem status --json
 
-\`data.ready\` is true when sign-in, organization and at least one integration are in place.
+\`data.ready\` is true when the sign-in works, at least one integration is connected and the MCP server
+does not refuse the sign-in.
 \`data.next_steps\` lists what is left, in order. Skip any step below that is already done.
 
 ## 2. Sign in and pick the organization
@@ -90,7 +93,7 @@ upgrade and cannot be connected from here.
 The skill is a copy of documentation bundled with the CLI; after the CLI is upgraded, \`modem status\` says
 when the copy is outdated, and the same command updates it. \`mcp install\` writes only the server URL
 into the host's configuration, never a credential; the host signs in on first use. For Claude Code
-at user scope it runs \`claude mcp add\` for you and reports the command in \`data.ran_argv\`. If it
+at user scope it runs \`claude\` for you and lists the commands it ran in \`data.ran_argv\`. If it
 answers \`state: "manual"\`, nothing was run: run \`data.manual_argv\` instead. If it answers
 \`state: "unconfirmed"\`, run \`data.manual_argv\` to check before saying it is registered. Undo with
 \`modem skill uninstall --scope <scope> --host <host>\` and
@@ -105,6 +108,12 @@ scope only. Ask before changing a repository the person shares with others.
 \`modem ask\` sends one question to the Modem agent and waits for the answer (it spends agent
 credits). \`modem commands list\` and \`modem mcp tools\` list everything else you can do.
 
+<!-- mcp-sign-in-caveat:start -->
+
+**Known limitation:** the Modem MCP server may refuse the CLI's sign-in and API keys. \`modem ask\`, \`modem mcp tools\`, \`modem mcp describe\` and \`modem mcp call\` then fail with \`CLI_MCP_CREDENTIAL_REFUSED\` (exit 3), and \`modem status\` shows the MCP server as \`refused\` and setup as not ready. Signing in again does not help. Resource commands and \`modem api\` work meanwhile.
+
+<!-- mcp-sign-in-caveat:end -->
+
 ## Non-interactive environments (CI)
 
 Set \`MODEM_API_KEY\` to an organization API key. No sign-in or organization step applies; an API
@@ -112,7 +121,7 @@ key is bound to one organization. The CLI never stores an API key on disk.
 
 ## What the CLI reports about setup
 
-The setup commands above each send Modem one small event (which step ran, the CLI version, the OS,
+The setup commands above send Modem small events (which step ran, the CLI version, the OS,
 which coding agent, an integration slug) so Modem can see where setup stalls. No command input or
 output, names or paths are sent. The CLI says so once on stderr. \`MODEM_TELEMETRY=0\` or
 \`DO_NOT_TRACK=1\` turns it off; with \`MODEM_API_KEY\` it is always off.
