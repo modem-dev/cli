@@ -102,12 +102,6 @@ scope only. Ask before changing a repository the person shares with others.
 `modem ask` sends one question to the Modem agent and waits for the answer (it spends agent
 credits). `modem commands list` and `modem mcp tools` list everything else you can do.
 
-<!-- mcp-sign-in-caveat:start -->
-
-**Known limitation:** the Modem MCP server may refuse the CLI's sign-in and API keys. `modem ask`, `modem mcp tools`, `modem mcp describe` and `modem mcp call` then fail with `CLI_MCP_CREDENTIAL_REFUSED` (exit 3), and `modem status` shows the MCP server as `refused` and setup as not ready. Signing in again does not help. Resource commands and `modem api` work meanwhile.
-
-<!-- mcp-sign-in-caveat:end -->
-
 ## Non-interactive environments (CI)
 
 Set `MODEM_API_KEY` to an organization API key. No sign-in or organization step applies; an API

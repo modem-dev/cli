@@ -133,14 +133,6 @@ This will be 0.3.0. Changes are relative to 0.2.0, the last published version.
 - Text from a server cannot send control sequences to a terminal, whichever command prints it.
 - `zod` is updated to 4.6.7, which fixes GHSA-mrhx-c7xc-m3w5.
 
-### Known limitations
-
-<!-- mcp-sign-in-caveat:start -->
-
-**Known limitation:** the Modem MCP server may refuse the CLI's sign-in and API keys. `modem ask`, `modem mcp tools`, `modem mcp describe` and `modem mcp call` then fail with `CLI_MCP_CREDENTIAL_REFUSED` (exit 3), and `modem status` shows the MCP server as `refused` and setup as not ready. Signing in again does not help. Resource commands and `modem api` work meanwhile.
-
-<!-- mcp-sign-in-caveat:end -->
-
 ## 0.2.0 - 2026-08-28
 
 - Every command writes one JSON envelope, for success and failure, with at most one recovery command.

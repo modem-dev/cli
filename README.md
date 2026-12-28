@@ -81,12 +81,6 @@ integration connected; `--no-wait` returns the link at once.
 
 ## Ask the Modem agent and use MCP tools
 
-<!-- mcp-sign-in-caveat:start -->
-
-**Known limitation:** the Modem MCP server may refuse the CLI's sign-in and API keys. `modem ask`, `modem mcp tools`, `modem mcp describe` and `modem mcp call` then fail with `CLI_MCP_CREDENTIAL_REFUSED` (exit 3), and `modem status` shows the MCP server as `refused` and setup as not ready. Signing in again does not help. Resource commands and `modem api` work meanwhile.
-
-<!-- mcp-sign-in-caveat:end -->
-
 ```bash
 modem ask "Which customers asked about SSO this month?"
 modem ask "Which of those are on the enterprise plan?" --conversation <id>

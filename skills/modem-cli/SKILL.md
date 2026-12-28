@@ -17,12 +17,6 @@ Modem gathers a software team's customer conversations into topics, companies an
 | An API endpoint with no command                   | `modem api <METHOD> <path>`                                             |
 | First use                                         | `modem status --json`, then [agent-setup.md](references/agent-setup.md) |
 
-<!-- mcp-sign-in-caveat:start -->
-
-**Known limitation:** the Modem MCP server may refuse the CLI's sign-in and API keys. `modem ask`, `modem mcp tools`, `modem mcp describe` and `modem mcp call` then fail with `CLI_MCP_CREDENTIAL_REFUSED` (exit 3), and `modem status` shows the MCP server as `refused` and setup as not ready. Signing in again does not help. Resource commands and `modem api` work meanwhile.
-
-<!-- mcp-sign-in-caveat:end -->
-
 ## Rules
 
 1. Pass `--json`. stdout is one envelope: `ok`, `data`, `meta`, and on failure `error.code`, `error.message`, `error.retryable`, `error.details` and sometimes `next_steps`.
