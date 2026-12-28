@@ -11,6 +11,19 @@
 /** Fetch-compatible function injected into the pure HTTP transport. */
 export type CliFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/**
+ * A session's `fetch`, which authenticates each request it sends.
+ *
+ * `onAuthenticating` is called with true when the session starts obtaining a credential, before the request is
+ * sent and again once a 401 refuses it, and with false as the request is sent. While it is true the server has
+ * applied nothing: the request is unsent, or was rejected.
+ */
+export type CliSessionFetch = (
+    input: string | URL | Request,
+    init?: RequestInit,
+    onAuthenticating?: (authenticating: boolean) => void,
+) => Promise<Response>;
+
 /** Raw and safely parsed HTTP response returned without throwing for status codes. */
 export interface CliHttpResponse {
     readonly status: number;

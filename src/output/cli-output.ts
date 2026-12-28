@@ -11,7 +11,7 @@ import { readCliWarnings, type CliWarning } from '../core/cli-warnings.ts';
 import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { readBoundedUtf8Chunks, readUtf8FileWithLimit } from '../safety/bounded-text-input.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
-import { renderFailureText, renderGenericText } from './text-render.ts';
+import { renderArgv, renderFailureText, renderGenericText } from './text-render.ts';
 
 const cliOutputFormatSchema = z.enum(['json', 'pretty', 'jsonl', 'text']);
 /** Any JSON value; the boundary schema for payloads that are rendered or carried without a narrower contract. */
@@ -118,13 +118,22 @@ export function createCliFailureEnvelope(error: CliExit, warnings: readonly CliW
         data: null,
         error: {
             code: error.code,
-            message: error.message,
+            message: error.idempotencyKey === undefined ? error.message : addRepeatInstruction(error.message, error.idempotencyKey),
             retryable: error.retryable ?? false,
             details,
         },
         meta,
     };
     return error.nextStep === undefined ? envelope : { ...envelope, next_steps: [error.nextStep] };
+}
+
+/**
+ * Adds how to repeat a failed write safely to its message. The command itself is never quoted: its arguments
+ * may hold secrets the CLI cannot recognise, and the caller already has it.
+ */
+function addRepeatInstruction(message: string, idempotencyKey: string): string {
+    const keyOption = renderArgv(['--idempotency-key', idempotencyKey]);
+    return `${message.replace(/\.$/u, '')}; run the same command again with ${keyOption} so the change is not applied twice`;
 }
 
 /** Collects transport facts for a normal command's envelope metadata. */

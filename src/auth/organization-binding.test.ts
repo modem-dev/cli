@@ -1,9 +1,9 @@
 import { createTestCliIo, TEST_CLI_HOME } from '../core/test-cli-io.ts';
 import { resolveCliSession } from './cli-session.ts';
-import { assertExpectedOrganizationId, readSignedInIdentity, resolveCredentialOrganization } from './organization-binding.ts';
+import { readSignedInIdentity, resolveCredentialOrganization } from './organization-binding.ts';
 import { createSignedInTestState, createTestClock, jsonResponse, withTestTokenEndpoint } from './test-person-session.ts';
 
-describe('organization binding', () => {
+describe('credential identity', () => {
     it('resolves immutable organization identity with the active credential', async () => {
         let authorization: string | null = null;
         const io = createTestCliIo({ env: { HOME: TEST_CLI_HOME, MODEM_API_KEY: 'modem_secret' } });
@@ -52,14 +52,5 @@ describe('organization binding', () => {
         });
 
         await expect(readSignedInIdentity(session)).rejects.toMatchObject({ code: 'CLI_ORGANIZATION_IDENTITY_INVALID' });
-    });
-
-    it('refuses a recovery step under another organization', () => {
-        expect(() => assertExpectedOrganizationId('org-reviewed', 'org-active')).toThrow(
-            expect.objectContaining({
-                code: 'CLI_ORGANIZATION_MISMATCH',
-                safeDetails: { expected_organization_id: 'org-reviewed', actual_organization_id: 'org-active' },
-            }),
-        );
     });
 });

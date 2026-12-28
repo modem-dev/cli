@@ -81,7 +81,7 @@ An API operation the CLI cannot expose as a command is left out of the catalog i
 ## Safety
 
 - The stored sign-in lives in `~/.modem/credentials.json`, or `~/.modem/profiles/<name>/credentials.json` for a named profile (mode `0600`). It is written only by `modem auth login`, renewed automatically, and sent only to the Modem deployment it was made against. Never place a token or key in `--header`, command output, logs, or committed files.
-- Mutations verify `GET /v1/whoami` automatically and receive automatic idempotency keys. After an ambiguous result, execute the returned recovery argv, which preserves the exact key; an `applied` outcome means the request landed, so do not mint a fresh key.
+- Mutations receive automatic idempotency keys. When `error.details.request_outcome` is `unknown` or `applied`, run the same command with the same input and `--idempotency-key <error.details.idempotency_key>`; `error.message` says so too. The CLI does not repeat your command back, so keep it. An `applied` outcome means the request landed, so never retry it with a fresh key.
 - Use `modem api METHOD path` only for a public endpoint that has no generated command, and dry-run it before raw mutations. Its `-d, --data` body is byte-oriented and unvalidated: a distinct escape hatch, not a substitute for `--input`.
 
 ## Topic links and archival

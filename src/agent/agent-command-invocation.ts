@@ -1,7 +1,6 @@
 import { z } from 'zod';
 import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
 import type { CliOutputFormat } from '../output/cli-output.ts';
-import type { RecoveryInputReference } from '../request/recovery-input.ts';
 import type { AgentCommandDefinition } from './openapi-command-catalog.ts';
 
 /** Scalar values accepted in generated command JSON input and returned by JSON API responses. */
@@ -98,9 +97,7 @@ function isAgentJsonArray(value: readonly AgentJsonValue[] | AgentJsonObject): v
 /** Every option a generated resource command can accept, across read, mutation, and pagination variants. */
 export interface AgentCommandOptions {
     readonly input?: string;
-    readonly inputSha256?: string;
     readonly idempotencyKey?: string;
-    readonly expectedOrgId?: string;
     readonly idempotency?: boolean;
     readonly format?: CliOutputFormat;
     readonly dryRun?: boolean;
@@ -111,38 +108,6 @@ export interface AgentCommandOptions {
     readonly includeUrl?: boolean;
     readonly org?: string;
     readonly outputFile?: string;
-}
-
-/** Builds deterministic replay argv, using a digest-bound input reference when one is available. */
-export function createAgentExecutionArgv(
-    definition: AgentCommandDefinition,
-    pathId: string | undefined,
-    input: AgentJsonObject | undefined,
-    options: AgentCommandOptions,
-    idempotencyKey: string | undefined,
-    recoveryInput?: RecoveryInputReference,
-): readonly string[] {
-    return [
-        'modem',
-        ...definition.command.split(' '),
-        ...(pathId === undefined ? [] : [pathId]),
-        ...(input === undefined
-            ? []
-            : recoveryInput === undefined
-              ? ['--input', JSON.stringify(input)]
-              : ['--input', recoveryInput.argument, '--input-sha256', recoveryInput.sha256]),
-        ...(options.includeUrl ? ['--include-url'] : []),
-        ...(options.org === undefined ? [] : ['--org', options.org]),
-        ...(options.expectedOrgId === undefined ? [] : ['--expected-org-id', options.expectedOrgId]),
-        ...(options.idempotency === false
-            ? ['--no-idempotency']
-            : idempotencyKey === undefined
-              ? []
-              : ['--idempotency-key', idempotencyKey]),
-        ...(options.outputFile === undefined ? [] : ['--output-file', options.outputFile]),
-        '--format',
-        options.format ?? 'json',
-    ];
 }
 
 /** Creates the canonical recovery step for generated command schema inspection. */

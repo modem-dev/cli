@@ -45,14 +45,6 @@ export async function readBoundedUtf8Chunks(chunks: AsyncIterable<Uint8Array | s
     return contents + decoder.end();
 }
 
-/** Applies a bounded-read option to already materialized fake-IO text without changing the production reader contract. */
-export function assertTextWithinReadLimit(contents: string, options?: CliReadTextOptions): string {
-    if (options?.maxBytes === undefined) return contents;
-    const byteCount = Buffer.byteLength(contents);
-    if (byteCount > options.maxBytes) throw createRequestInputTooLargeError(options.maxBytes, byteCount);
-    return contents;
-}
-
 /** Creates the stable refusal used when cumulative request input crosses its byte bound. */
 function createRequestInputTooLargeError(maximumBytes: number, receivedBytes: number): CliExit {
     return new CliExit(`Request input exceeded the ${maximumBytes}-byte limit`, 3, {

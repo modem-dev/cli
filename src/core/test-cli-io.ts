@@ -1,6 +1,7 @@
 import path from 'node:path';
-import { assertTextWithinReadLimit } from '../safety/bounded-text-input.ts';
-import type { CliCommandResult, CliIo } from './cli-io.ts';
+import { Readable } from 'node:stream';
+import { readBoundedUtf8Chunks } from '../safety/bounded-text-input.ts';
+import type { CliCommandResult, CliIo, CliReadTextOptions } from './cli-io.ts';
 
 /** `HOME` shared by tests that need a stored credential to already exist on disk. */
 export const TEST_CLI_HOME = '/home/test';
@@ -123,11 +124,11 @@ export function createTestCliIo(
         readFile: async (filePath, readOptions) => {
             const contents = files.get(normalizeTestPath(filePath, currentDirectory));
             if (contents === undefined) throw new Error(`Test file missing: ${filePath}`);
-            return assertTextWithinReadLimit(contents, readOptions);
+            return readTestText(contents, readOptions);
         },
         readStdin: async (readOptions) => {
             stdinReads.count += 1;
-            return assertTextWithinReadLimit(options.stdin ?? '', readOptions);
+            return readTestText(options.stdin ?? '', readOptions);
         },
         removeFile: async (filePath) => {
             files.delete(normalizeTestPath(filePath, currentDirectory));
@@ -197,4 +198,10 @@ export function createAuthenticatedTestCliIo(options: Parameters<typeof createTe
 /** Makes fake file paths behave like process-relative Node filesystem paths. */
 function normalizeTestPath(filePath: string, currentDirectory: string): string {
     return path.isAbsolute(filePath) ? path.normalize(filePath) : path.resolve(currentDirectory, filePath);
+}
+
+/** Serves in-memory text through the production byte limit when the caller asks for one. */
+async function readTestText(contents: string, options?: CliReadTextOptions): Promise<string> {
+    if (options?.maxBytes === undefined) return contents;
+    return readBoundedUtf8Chunks(Readable.from([contents]), options.maxBytes);
 }

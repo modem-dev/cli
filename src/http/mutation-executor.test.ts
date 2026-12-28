@@ -2,13 +2,8 @@ import { CliExit } from '../core/cli-errors.ts';
 import { createCliFailureEnvelope } from '../output/cli-output.ts';
 import { createAppliedMutationOutputFailure, executeIdempotentMutation } from './mutation-executor.ts';
 
-const retryStep = {
-    action: 'retry_request',
-    argv: ['modem', 'api', 'POST', '/', '--idempotency-key', 'same-key'],
-} as const;
-
 describe('idempotent mutation executor', () => {
-    it('preserves the same key and executable step after an ambiguous transport failure', async () => {
+    it('preserves the same key after an ambiguous transport failure', async () => {
         const error = await executeIdempotentMutation({
             fetchImplementation: async () => {
                 throw new Error('socket closed');
@@ -17,7 +12,6 @@ describe('idempotent mutation executor', () => {
             init: { method: 'POST' },
             secrets: [],
             idempotencyKey: 'same-key',
-            retryStep,
         }).then(
             () => undefined,
             (cause: unknown) => cause,
@@ -27,7 +21,7 @@ describe('idempotent mutation executor', () => {
             code: 'CLI_NETWORK_REQUEST_FAILED',
             idempotencyKey: 'same-key',
             safeDetails: { request_outcome: 'unknown', idempotency_key: 'same-key' },
-            nextStep: retryStep,
+            nextStep: undefined,
         });
     });
 
@@ -49,7 +43,6 @@ describe('idempotent mutation executor', () => {
             init: { method: 'POST' },
             secrets: [secret],
             idempotencyKey: 'same-key',
-            retryStep,
         });
 
         expect(response.parsedBody).toEqual({ echoed: '[REDACTED]' });
@@ -69,7 +62,6 @@ describe('idempotent mutation executor', () => {
                 parsedBody: {},
             },
             'same-key',
-            retryStep,
         );
 
         expect(wrapped).toMatchObject({
@@ -78,7 +70,7 @@ describe('idempotent mutation executor', () => {
             retryAfter: '5',
             idempotencyKey: 'same-key',
             safeDetails: { request_outcome: 'applied', request_status: 201, idempotency_key: 'same-key' },
-            nextStep: retryStep,
+            nextStep: undefined,
         });
         expect(wrapped).toBeInstanceOf(CliExit);
         if (!(wrapped instanceof CliExit)) throw new Error('Expected applied mutation output failure to be a CliExit');

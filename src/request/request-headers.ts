@@ -2,13 +2,13 @@ import { CliExit } from '../core/cli-errors.ts';
 import { isValidHttpHeaderValue } from '../http/http-header-value.ts';
 
 /** Maximum number of user-supplied HTTP header entries accepted for one API request. */
-export const MAX_API_REQUEST_HEADER_ENTRIES = 64;
+const MAX_API_REQUEST_HEADER_ENTRIES = 64;
 
 /** Maximum UTF-8 bytes accepted in one user-supplied HTTP header entry. */
-export const MAX_API_REQUEST_HEADER_ENTRY_BYTES = 16 * 1024;
+const MAX_API_REQUEST_HEADER_ENTRY_BYTES = 16 * 1024;
 
 /** Maximum cumulative UTF-8 bytes accepted across user-supplied HTTP header entries. */
-export const MAX_API_REQUEST_HEADER_TOTAL_BYTES = 64 * 1024;
+const MAX_API_REQUEST_HEADER_TOTAL_BYTES = 64 * 1024;
 
 const FORBIDDEN_HEADERS = new Set([
     'authorization',

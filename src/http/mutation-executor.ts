@@ -1,15 +1,9 @@
 import { z } from 'zod';
-import { CliExit, type CliNextStep } from '../core/cli-errors.ts';
-import type { CliFetch, CliHttpResponse } from './http-contracts.ts';
+import { CliExit } from '../core/cli-errors.ts';
+import type { CliFetch, CliHttpResponse, CliSessionFetch } from './http-contracts.ts';
 import { classifyApiResponse, sendApiRequest } from './http-transport.ts';
 
 const jsonObjectSchema = z.record(z.string(), z.unknown());
-
-interface MutationResponseClassificationOptions {
-    readonly secrets: readonly string[];
-    readonly retryNextStep?: CliNextStep;
-    readonly idempotencyKey?: string;
-}
 
 interface MutationOutcomeFields {
     readonly request_outcome: 'applied' | 'unknown';
@@ -17,58 +11,59 @@ interface MutationOutcomeFields {
     readonly idempotency_key?: string;
 }
 
-/** Input for one idempotency-keyed mutation whose unknown outcome must remain replayable. */
-export interface IdempotentMutationRequest {
-    readonly fetchImplementation: CliFetch;
+/** One mutation, and the key that makes repeating it safe. */
+interface IdempotentMutationRequest {
+    readonly fetchImplementation: CliSessionFetch;
     readonly url: URL;
     readonly init: RequestInit;
     readonly secrets: readonly string[];
     readonly idempotencyKey?: string;
-    readonly retryStep?: CliNextStep;
 }
 
-/** Sends and classifies a mutation while preserving the same replay key after ambiguous transport failure. */
+/** Sends and classifies a mutation, reporting its idempotency key when its outcome is unknown or it can be retried. */
 export async function executeIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
     const response = await sendIdempotentMutation(request);
-    let classificationOptions: MutationResponseClassificationOptions = { secrets: request.secrets };
-    if (request.retryStep !== undefined) {
-        classificationOptions = { ...classificationOptions, retryNextStep: request.retryStep };
-    }
-    if (request.idempotencyKey !== undefined) {
-        classificationOptions = { ...classificationOptions, idempotencyKey: request.idempotencyKey };
-    }
-    return classifyApiResponse(response, classificationOptions);
+    return classifyApiResponse(response, { secrets: request.secrets, idempotencyKey: request.idempotencyKey });
 }
 
-/** Sends an idempotent mutation while preserving replay guidance for transport failures, without classifying HTTP status. */
+/**
+ * Sends a mutation without classifying its HTTP status.
+ *
+ * A keyed mutation that was sent and got no complete response fails as `request_outcome: "unknown"` with its
+ * key. A failure to authenticate it, before it is sent or after a 401 refused it, passes through unchanged.
+ */
 export async function sendIdempotentMutation(request: IdempotentMutationRequest): Promise<CliHttpResponse> {
-    let response: CliHttpResponse;
+    const { idempotencyKey } = request;
+    let isAuthenticating = false;
+    const fetchMutation: CliFetch = (input, init) =>
+        request.fetchImplementation(input, init, (authenticating) => {
+            isAuthenticating = authenticating;
+        });
     try {
-        response = await sendApiRequest(request.fetchImplementation, request.url, request.init);
+        return await sendApiRequest(fetchMutation, request.url, request.init, { retryableTransportFailure: idempotencyKey !== undefined });
     } catch (cause) {
-        if (!(cause instanceof CliExit) || request.idempotencyKey === undefined || request.retryStep === undefined) throw cause;
+        if (!(cause instanceof CliExit) || isAuthenticating || idempotencyKey === undefined) throw cause;
         throw new CliExit(cause.message, cause.exitCode, {
             code: cause.code,
             retryable: true,
-            idempotencyKey: request.idempotencyKey,
-            safeDetails: mergeSafeDetails(cause.safeDetails, {
-                request_outcome: 'unknown',
-                idempotency_key: request.idempotencyKey,
-            }),
-            nextStep: request.retryStep,
+            idempotencyKey,
+            safeDetails: mergeSafeDetails(cause.safeDetails, { request_outcome: 'unknown', idempotency_key: idempotencyKey }),
             cause,
         });
     }
-
-    return response;
 }
 
-/** Reclassifies a post-send output failure without losing an already-applied mutation or its replay key. */
+/**
+ * Reclassifies a post-send output failure without losing an already-applied mutation or its idempotency key.
+ *
+ * `canRepeat` is false when repeating the mutation would only return the same unusable response: the key is
+ * still reported, without the instruction to use it.
+ */
 export function createAppliedMutationOutputFailure<Cause>(
     cause: Cause,
     response: CliHttpResponse,
     idempotencyKey: string | undefined,
-    replayStep: CliNextStep | undefined,
+    canRepeat = true,
 ): Cause | CliExit {
     if (!(cause instanceof CliExit) || cause.outputAlreadyWritten) return cause;
     let outcomeFields: MutationOutcomeFields = {
@@ -83,9 +78,8 @@ export function createAppliedMutationOutputFailure<Cause>(
         status: response.status,
         requestId: response.headers.get('request-id') ?? response.headers.get('x-request-id') ?? undefined,
         retryAfter: response.headers.get('retry-after') ?? undefined,
-        idempotencyKey,
+        idempotencyKey: canRepeat ? idempotencyKey : undefined,
         safeDetails: mergeSafeDetails(cause.safeDetails, outcomeFields),
-        nextStep: replayStep,
         outputExternalizationOutcome: cause.outputExternalizationOutcome,
         cause,
     });

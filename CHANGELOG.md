@@ -104,6 +104,22 @@ The CLI was rebuilt around signing in as a person, with WorkOS Agent Registratio
   A request is no longer refused because one of its values cannot be redacted. Gone: `CLI_API_RESPONSE_SECRET_COUNT_LIMIT`,
   `CLI_API_RESPONSE_SECRET_BYTES_LIMIT`, `CLI_API_RESPONSE_SECRET_TRAVERSAL_LIMIT`,
   `CLI_API_RESPONSE_SECRET_TOO_SHORT` and `CLI_API_RESPONSE_SECRET_NON_STRING`.
+- A write whose outcome is unknown, or whose output failed after it was applied, is repeated by idempotency
+  key. `error.details` carries `request_outcome` and the `idempotency_key` that was sent, `error.message`
+  says to run the same command again with `--idempotency-key <key>`, and a terminal shows all three. The CLI
+  never prints the command back, because its arguments may hold secrets, and no longer stores the request
+  under the cache directory. A write that fails before it is sent, or that a 401 refused, reports no outcome.
+  Failed reads carry no `next_steps` retry either. `--idempotency-key` and `--no-idempotency` are unchanged.
+  Writes no longer call `GET /v1/whoami` first. Gone: `--replay-file`, `--replay-sha256`, `--consume-replay` and
+  `--data-sha256` on `modem api`, `--input-sha256` on generated commands, and `--expected-org-id` on both;
+  the error codes `CLI_API_REPLAY_FILE_REQUIRED`, `CLI_API_REPLAY_FILE_UNREADABLE`,
+  `CLI_API_REPLAY_BODY_UNREADABLE`, `CLI_API_REPLAY_JSON_INVALID`, `CLI_API_REPLAY_MANIFEST_INVALID`,
+  `CLI_API_REPLAY_SHA256_REQUIRED`, `CLI_API_REPLAY_OPTION_CONFLICT`,
+  `CLI_API_REPLAY_IDEMPOTENCY_KEY_REQUIRED`, `CLI_API_REQUEST_BOUNDS_EXCEEDED`, `CLI_API_DATA_REQUIRED`,
+  `CLI_INPUT_REQUIRED`, `CLI_ORGANIZATION_MISMATCH`, `CLI_RECOVERY_SHA256_INVALID`,
+  `CLI_RECOVERY_INPUT_CHANGED`, `CLI_RECOVERY_ARTIFACT_EXPIRED`, `CLI_RECOVERY_ARTIFACT_INSPECTION_FAILED`,
+  `CLI_RECOVERY_ARTIFACT_SYMLINK_REJECTED` and `CLI_RECOVERY_ARTIFACT_CONFLICT`; and the next-step
+  actions `verify_identity`, `retry_request` and `replay_request`.
 
 ### Changes since the unpublished preview of this release
 

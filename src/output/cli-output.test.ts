@@ -207,7 +207,6 @@ describe('CLI output', () => {
                 new CliExit('later page failed', 1, {
                     code: 'CLI_PAGE_FAILED',
                     retryable: true,
-                    idempotencyKey: 'retry-key',
                 }),
             ),
             'jsonl',
@@ -222,7 +221,7 @@ describe('CLI output', () => {
                 code: 'CLI_PAGE_FAILED',
                 message: 'later page failed',
                 retryable: true,
-                details: { idempotency_key: 'retry-key' },
+                details: {},
             },
             meta: {},
         });

@@ -1,3 +1,4 @@
+import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import type { CliFailureEnvelope, CliProtocolObject, CliProtocolValue } from './cli-output.ts';
 
 /** Most columns a generic table shows; wider records fall back to one block per record. */
@@ -35,8 +36,9 @@ export function renderTextTable(rows: readonly CliProtocolObject[], columns: rea
 }
 
 /**
- * Renders a failure for a person on stderr: the message, its stable code, any field issues, and the one
- * command that recovers from it. The JSON envelope carries the same facts for machines.
+ * Renders a failure for a person on stderr: the message, its stable code, any field issues, a failed write's
+ * outcome and idempotency key, and the one command that recovers from it. The JSON envelope carries the same
+ * facts for machines.
  */
 export function renderFailureText(envelope: CliFailureEnvelope): string {
     const lines = [`error: ${envelope.error.message}`, `${INDENT}code: ${envelope.error.code}`];
@@ -46,6 +48,9 @@ export function renderFailureText(envelope: CliFailureEnvelope): string {
             if (isRecord(issue)) lines.push(`${INDENT}${renderScalar(issue.path)}: ${renderScalar(issue.message)}`);
         }
     }
+    const { request_outcome: outcome, idempotency_key: idempotencyKey } = envelope.error.details;
+    if (outcome === 'unknown' || outcome === 'applied') lines.push(`${INDENT}outcome: ${outcome}`);
+    if (idempotencyKey !== undefined) lines.push(`${INDENT}idempotency key: ${renderTerminalSafeText(renderScalar(idempotencyKey))}`);
     if (envelope.error.retryable) lines.push(`${INDENT}retryable: yes`);
     const nextStep = envelope.next_steps?.[0];
     if (nextStep !== undefined) lines.push(`${INDENT}next: ${renderArgv(nextStep.argv)}`);

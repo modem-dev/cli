@@ -2,32 +2,19 @@ import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import { resolveModemOrigins } from '../auth/cli-config.ts';
 import { resolveCliSession, type CliSession } from '../auth/cli-session.ts';
-import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import { registerIntegrationConnectCommand, renderIntegrationListPayload } from '../commands/integrations-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, replaceCliFailureNextStep, routeJsonlStreamFailure, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, routeJsonlStreamFailure } from '../core/cli-errors.ts';
 import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../http/http-transport.ts';
 import { applyApiIdempotencyKey, assertApiIdempotencyControls } from '../http/idempotency-key.ts';
-import {
-    createAppliedMutationOutputFailure,
-    executeIdempotentMutation,
-    type IdempotentMutationRequest,
-} from '../http/mutation-executor.ts';
+import { createAppliedMutationOutputFailure, executeIdempotentMutation } from '../http/mutation-executor.ts';
 import { applyJsonFormatAlias, parseCliOutputFormat, writeJsonPayload, type CliSuccessMeta } from '../output/cli-output.ts';
 import { assertCommandOutputWritable, prepareBoundedCliFailure, writeBoundedCommandPayload } from '../output/command-output.ts';
 import { addJqOutputOption } from '../output/jq-output.ts';
-import {
-    assertRecoveryArtifactFresh,
-    assertRecoveryInputSha256,
-    createRecoveryInputReference,
-    removeRecoveryInputReference,
-    type RecoveryInputReference,
-} from '../request/recovery-input.ts';
 import { resolveApiRequestUrl } from '../request/request-url.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
 import { summarizeOpaqueBody } from '../safety/secret-redaction.ts';
 import {
-    createAgentExecutionArgv,
     agentJsonObjectSchema,
     agentJsonValueSchema,
     assertAgentResponseJsonWithinBudget,
@@ -93,12 +80,6 @@ interface TopicArchiveInput {
 
 const topicArchiveReasonOptionSchema = z.string().optional();
 
-interface ResolvedAgentCommandInput {
-    readonly value: AgentJsonObject;
-    readonly rawText: string;
-    readonly originalSource: string;
-}
-
 interface AgentRequestPlan {
     readonly url: URL;
     readonly headers: Headers;
@@ -113,7 +94,7 @@ interface BatchFailureDetail {
     readonly reported?: AgentJsonObject;
 }
 
-/** One completed request plus the key that makes replaying it safe. */
+/** One completed request plus the key that makes repeating it safe. */
 interface AgentRequestOutcome {
     readonly response: CliHttpResponse;
     readonly idempotencyKey?: string;
@@ -187,8 +168,7 @@ function addSharedCommandOptions(command: Command, formatDescription: string): C
 /** Adds the write-safety controls shared by generated mutations and the topic archive sugar. */
 function addMutationOptions(command: Command): Command {
     return command
-        .option('--idempotency-key <key>', 'explicit idempotency key')
-        .option('--expected-org-id <id>', 'refuse execution when the active credential belongs to another organization')
+        .option('--idempotency-key <key>', 'idempotency key; to repeat a failed write safely, pass the key its failure reported')
         .option('--no-idempotency', 'disable automatic idempotency keys')
         .option('--dry-run', 'validate the request offline and print a non-sensitive validation receipt');
 }
@@ -219,7 +199,6 @@ function registerAgentEndpointCommand(
         if (definition.inputRequired) command.requiredOption('--input <value>', `${inputDescription} (required)`);
         else if (definition.defaultInput === undefined) command.option('--input <value>', inputDescription);
         else command.option('--input <value>', `${inputDescription} (default: ${JSON.stringify(definition.defaultInput)})`);
-        command.option('--input-sha256 <digest>', 'require resolved input bytes to match SHA-256');
     }
 
     addSharedCommandOptions(command, definition.paginated ? 'json, pretty, or jsonl (streams all pages)' : 'json or pretty');
@@ -337,8 +316,8 @@ async function executeAgentEndpointCommand(
         });
     }
 
-    const resolvedInput = await resolveAgentCommandInput(definition, options.input, options.inputSha256, dependencies);
-    const input = applyPaginationOptions(definition, resolvedInput?.value, options);
+    const resolvedInput = await resolveAgentCommandInput(definition, options.input, dependencies);
+    const input = applyPaginationOptions(definition, resolvedInput, options);
     assertAgentCommandInput(definition, input);
     assertAgentCommandPathParameter(definition, pathId);
     if (options.includeUrl) resolveTopicDashboardLocation(options, dependencies.io);
@@ -353,100 +332,34 @@ async function executeAgentEndpointCommand(
     // Every output refusal this command can decide locally happens here, before any request is sent.
     await assertCommandOutputWritable(dependencies.io, options.outputFile);
     const session = await resolveCliSession(dependencies);
-    let executionOptions = options;
-    if (definition.sideEffect === 'mutation') {
-        const identity = await resolveCredentialOrganization(session);
-        assertExpectedOrganizationId(options.expectedOrgId, identity.organization.id);
-        executionOptions = { ...options, expectedOrgId: identity.organization.id };
-    }
-    const recoveryInput =
-        definition.sideEffect === 'mutation' && resolvedInput !== undefined
-            ? await createRecoveryInputReference(dependencies.io, resolvedInput.originalSource, resolvedInput.rawText)
-            : undefined;
-    if (definition.paginated && (executionOptions.all || executionOptions.format === 'jsonl')) {
-        await executeAllPages(definition, requestPath, input, executionOptions, session, dependencies);
+    if (definition.paginated && (options.all || options.format === 'jsonl')) {
+        await executeAllPages(definition, requestPath, input, options, session, dependencies);
         return;
     }
 
-    let outcome: AgentRequestOutcome;
+    const { response, idempotencyKey } = await sendClassifiedAgentRequest(definition, requestPath, input, options, session);
     try {
-        outcome = await sendClassifiedAgentRequest(
-            definition,
-            pathId,
-            requestPath,
-            input,
-            executionOptions,
-            session,
-            dependencies,
-            recoveryInput,
-        );
-    } catch (failure) {
-        if (recoveryInput !== undefined && !(failure instanceof CliExit && cliFailureReferencesRecoveryInput(failure, recoveryInput))) {
-            await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
-        }
-        throw failure;
-    }
-    const { response, idempotencyKey } = outcome;
-    try {
-        await writeAgentCommandResponse(definition, response, input, pathId, executionOptions, dependencies);
-        if (recoveryInput !== undefined) {
-            await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
-        }
+        await writeAgentCommandResponse(definition, response, input, pathId, options, dependencies);
     } catch (error) {
-        let failure = createPostResponseMutationFailure(
-            error,
-            definition,
-            pathId,
-            input,
-            executionOptions,
-            response,
-            idempotencyKey,
-            recoveryInput,
-        );
-        if (definition.sideEffect === 'mutation' && failure instanceof CliExit) {
-            const preparedFailure = await prepareBoundedCliFailure(dependencies.io, failure, executionOptions.format);
-            failure =
-                preparedFailure.outputExternalizationOutcome === 'failed'
-                    ? createPostResponseMutationFailure(
-                          preparedFailure,
-                          definition,
-                          pathId,
-                          input,
-                          executionOptions,
-                          response,
-                          idempotencyKey,
-                          recoveryInput,
-                      )
-                    : preparedFailure;
-        }
-        if (recoveryInput !== undefined && !cliFailureReferencesRecoveryInput(failure, recoveryInput)) {
-            await removeRecoveryInputReference(dependencies.io, recoveryInput).catch(() => undefined);
-        }
-        throw failure;
+        const failure = createPostResponseMutationFailure(error, definition, response, idempotencyKey);
+        if (definition.sideEffect !== 'mutation') throw failure;
+        const preparedFailure = await prepareBoundedCliFailure(dependencies.io, failure, options.format);
+        if (preparedFailure.outputExternalizationOutcome !== 'failed') throw preparedFailure;
+        throw createPostResponseMutationFailure(preparedFailure, definition, response, idempotencyKey);
     }
-}
-
-/** Keeps a private recovery artifact only when the emitted command refers to that exact artifact. */
-function cliFailureReferencesRecoveryInput(failure: CliExit, recoveryInput: RecoveryInputReference): boolean {
-    return failure.nextStep?.argv.includes(recoveryInput.argument) === true;
 }
 
 /**
  * Preserves a completed mutation when any response processing or output step fails afterward.
  *
  * The server already applied the change, so the caller needs the outcome and the key it was sent with;
- * a recovery step that minted a fresh key would apply the same change a second time. Replay is offered
- * only when a key exists, and omits the original output destination so a local write failure cannot recur.
+ * a repeat that minted a fresh key would apply the same change a second time.
  */
 function createPostResponseMutationFailure(
     cause: unknown,
     definition: AgentCommandDefinition,
-    pathId: string | undefined,
-    input: AgentJsonObject | undefined,
-    options: AgentCommandOptions,
     response: CliHttpResponse,
     idempotencyKey: string | undefined,
-    recoveryInput: RecoveryInputReference | undefined,
 ): CliExit {
     const failure =
         cause instanceof CliExit
@@ -459,21 +372,8 @@ function createPostResponseMutationFailure(
         return failure;
     }
 
-    const replayStep: CliNextStep | undefined =
-        idempotencyKey === undefined || failure.code === 'CLI_BATCH_RESPONSE_INDETERMINATE'
-            ? undefined
-            : {
-                  action: 'replay_request',
-                  argv: createAgentExecutionArgv(
-                      definition,
-                      pathId,
-                      input,
-                      { ...options, outputFile: undefined },
-                      idempotencyKey,
-                      recoveryInput,
-                  ),
-              };
-    return createAppliedMutationOutputFailure(failure, response, idempotencyKey, replayStep);
+    const canRepeat = failure.code !== 'CLI_BATCH_RESPONSE_INDETERMINATE';
+    return createAppliedMutationOutputFailure(failure, response, idempotencyKey, canRepeat);
 }
 
 /** Fetches a complete offset-paginated collection with a no-progress guard. */
@@ -498,12 +398,10 @@ async function executeAllPages(
         while (true) {
             const { response } = await sendClassifiedAgentRequest(
                 definition,
-                undefined,
                 requestPath,
                 { ...(input ?? {}), page: nextPage },
                 options,
                 session,
-                dependencies,
             );
             assertAgentResponseJsonWithinBudget(getDecodedAgentResponseBody(response));
             aggregateResponseBytes = addAllPagesResponseBytes(aggregateResponseBytes, Buffer.byteLength(response.rawText));
@@ -594,72 +492,36 @@ function parsePaginatedEnvelope(
     return envelopeResult.data;
 }
 
-/** Sends one authenticated request assembled from a generated command descriptor, returning its replay key. */
+/** Sends one authenticated request assembled from a generated command descriptor, returning its idempotency key. */
 async function sendClassifiedAgentRequest(
     definition: AgentCommandDefinition,
-    pathId: string | undefined,
     requestPath: string,
     input: AgentJsonObject | undefined,
     options: AgentCommandOptions,
     session: CliSession,
-    dependencies: CliCommandDependencies,
-    recoveryInput?: RecoveryInputReference,
 ): Promise<AgentRequestOutcome> {
     const request = createAgentRequestPlan(definition, requestPath, input, options, session.apiUrl);
     const idempotencyKey = request.headers.get('Idempotency-Key') ?? undefined;
-    const canRetryRead =
-        definition.sideEffect === 'none' &&
-        options.input === undefined &&
-        !options.all &&
-        options.format !== 'jsonl' &&
-        options.jq === undefined;
-    const canRetryMutation = definition.sideEffect === 'mutation' && idempotencyKey !== undefined;
-    const retryStep: CliNextStep | undefined =
-        canRetryRead || canRetryMutation
-            ? {
-                  action: 'retry_request',
-                  argv: createAgentExecutionArgv(definition, pathId, input, options, idempotencyKey, recoveryInput),
-              }
-            : undefined;
     const requestInit: RequestInit = {
         method: definition.method,
         headers: request.headers,
     };
     if (request.body !== undefined) requestInit.body = request.body;
-    let mutationRequest: IdempotentMutationRequest = {
-        fetchImplementation: session.fetch,
-        url: request.url,
-        init: requestInit,
-        secrets: session.secrets,
-    };
-    if (idempotencyKey !== undefined) mutationRequest = { ...mutationRequest, idempotencyKey };
-    if (retryStep !== undefined) mutationRequest = { ...mutationRequest, retryStep };
     const response =
         definition.sideEffect === 'mutation'
-            ? await executeIdempotentMutation(mutationRequest)
-            : await sendClassifiedAgentReadRequest(session, request, requestInit, retryStep);
+            ? await executeIdempotentMutation({
+                  fetchImplementation: session.fetch,
+                  url: request.url,
+                  init: requestInit,
+                  secrets: session.secrets,
+                  idempotencyKey,
+              })
+            : classifyApiResponse(await sendApiRequest(session.fetch, request.url, requestInit, { retryableTransportFailure: true }), {
+                  secrets: session.secrets,
+              });
 
     if (idempotencyKey === undefined) return { response };
     return { response, idempotencyKey };
-}
-
-/** Sends a generated read and attaches retry only when its exact argv contains no caller-supplied input. */
-async function sendClassifiedAgentReadRequest(
-    session: CliSession,
-    request: AgentRequestPlan,
-    requestInit: RequestInit,
-    retryStep: CliNextStep | undefined,
-): Promise<CliHttpResponse> {
-    let response: CliHttpResponse;
-    try {
-        response = await sendApiRequest(session.fetch, request.url, requestInit, {
-            retryableTransportFailure: true,
-        });
-    } catch (cause) {
-        if (!(cause instanceof CliExit) || cause.retryable !== true || retryStep === undefined) throw cause;
-        throw replaceCliFailureNextStep(cause, retryStep);
-    }
-    return classifyApiResponse(response, { secrets: session.secrets, retryNextStep: retryStep });
 }
 
 /** Emits a no-network validation receipt: proof the request is valid, carrying none of its resolved values. */
@@ -896,21 +758,13 @@ function throwBatchPartialFailure(
     });
 }
 
-/** Reads and validates a digest-bound JSON object from a literal, `@file`, or standard input. */
+/** Reads and validates a JSON object from a literal, `@file`, or standard input. */
 async function resolveAgentCommandInput(
     definition: AgentCommandDefinition,
     inputSource: string | undefined,
-    expectedSha256: string | undefined,
     dependencies: CliCommandDependencies,
-): Promise<ResolvedAgentCommandInput | undefined> {
-    if (inputSource === undefined) {
-        if (expectedSha256 !== undefined) {
-            throw new CliExit('--input-sha256 requires --input', 3, { code: 'CLI_INPUT_REQUIRED' });
-        }
-        if (definition.defaultInput === undefined) return undefined;
-        const defaultText = JSON.stringify(definition.defaultInput);
-        return { value: definition.defaultInput, rawText: defaultText, originalSource: defaultText };
-    }
+): Promise<AgentJsonObject | undefined> {
+    if (inputSource === undefined) return definition.defaultInput;
 
     let rawText: string;
     if (inputSource === '-') {
@@ -918,7 +772,6 @@ async function resolveAgentCommandInput(
     } else if (inputSource.startsWith('@')) {
         const filePath = inputSource.slice(1);
         if (!filePath) throw new CliExit('Command input file path cannot be empty', 3, { code: 'CLI_INPUT_FILE_PATH_EMPTY' });
-        await assertRecoveryArtifactFresh(dependencies.io, filePath);
         try {
             rawText = await dependencies.io.readFile(filePath, { maxBytes: MAX_REQUEST_INPUT_BYTES });
         } catch (cause) {
@@ -941,14 +794,13 @@ async function resolveAgentCommandInput(
             nextStep: describeCommandNextStep(definition),
         });
     }
-    assertRecoveryInputSha256(rawText, expectedSha256, 'Command input');
     if (!result.success) {
         throw new CliExit('Command input must be a JSON object', 3, {
             code: 'CLI_INPUT_OBJECT_REQUIRED',
             nextStep: describeCommandNextStep(definition),
         });
     }
-    return { value: result.data, rawText, originalSource: inputSource };
+    return result.data;
 }
 
 /** Applies explicit page controls while rejecting ambiguous duplicate sources. */

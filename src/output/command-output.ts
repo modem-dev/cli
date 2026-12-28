@@ -5,7 +5,13 @@ import path from 'node:path';
 import { z } from 'zod';
 import { createArgvPinner, pinProfileInPayload, type ArgvPinner } from '../auth/profile-argv.ts';
 import { getActiveProfile } from '../auth/profile-context.ts';
-import { CliExit, markCliFailureOutputExternalization, preserveCliFailureRecovery, routeJsonlStreamFailure } from '../core/cli-errors.ts';
+import {
+    CliExit,
+    markCliFailureOutputExternalization,
+    preserveCliFailureRecovery,
+    readMutationOutcome,
+    routeJsonlStreamFailure,
+} from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
 import type { CliHttpResponse } from '../http/http-transport.ts';
 import { assertNoSymlinkOrJunctionAncestors, type FsAncestorContainmentOptions } from '../safety/fs-containment.ts';
@@ -141,7 +147,7 @@ export async function writeBoundedCliFailure(io: CliIo, error: CliExit, format?:
     }
 }
 
-/** Retains failure classification while replacing oversized details with their artifact receipt. */
+/** Retains failure classification and any write outcome while replacing oversized details with their artifact receipt. */
 function createExternalizedCliFailure(error: CliExit, artifact: CliOutputReceipt): CliExit {
     return new CliExit(error.message, error.exitCode, {
         code: error.code,
@@ -150,7 +156,7 @@ function createExternalizedCliFailure(error: CliExit, artifact: CliOutputReceipt
         requestId: error.requestId,
         retryable: error.retryable,
         idempotencyKey: error.idempotencyKey,
-        safeDetails: { artifact },
+        safeDetails: { ...readMutationOutcome(error), artifact },
         nextStep: error.nextStep,
         outputExternalizationOutcome: 'externalized',
         failureStream: error.failureStream,
@@ -559,7 +565,7 @@ function createOutputSymlinkError(outputPath: string): CliExit {
 }
 
 /** Narrows filesystem failures by their stable Node error code. */
-export function isNodeErrorCode(cause: unknown, code: string): cause is NodeJS.ErrnoException {
+function isNodeErrorCode(cause: unknown, code: string): cause is NodeJS.ErrnoException {
     return cause instanceof Error && 'code' in cause && cause.code === code;
 }
 

@@ -2,7 +2,7 @@ import { SYSTEM_CLI_CLOCK, type CliClock } from '../core/cli-clock.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit, createAuthenticationNextStep } from '../core/cli-errors.ts';
 import type { CliIo } from '../core/cli-io.ts';
-import type { CliFetch } from '../http/http-contracts.ts';
+import type { CliFetch, CliSessionFetch } from '../http/http-contracts.ts';
 import {
     discoverResourceIndicator,
     exchangeAssertion,
@@ -52,7 +52,7 @@ export interface CliSession {
     readonly apiUrl: URL;
     readonly appUrl: URL;
     readonly mcpUrl: URL;
-    readonly fetch: CliFetch;
+    readonly fetch: CliSessionFetch;
     readonly secrets: readonly string[];
 }
 
@@ -126,15 +126,21 @@ export class PersonCliSession implements CliSession {
         return this.#stored;
     }
 
-    readonly fetch: CliFetch = async (input, init) => {
+    readonly fetch: CliSessionFetch = async (input, init, onAuthenticating) => {
         const url = assertCredentialDestination(input, this);
         const audience: TokenAudience = url.origin === this.mcpUrl.origin && url.pathname === this.mcpUrl.pathname ? 'mcp' : 'api';
-        const response = await this.#send(input, init, await this.#currentAccessToken(audience));
+        const authenticateAndSend = async (): Promise<Response> => {
+            onAuthenticating?.(true);
+            const token = await this.#currentAccessToken(audience);
+            onAuthenticating?.(false);
+            return this.#send(input, init, token);
+        };
+        const response = await authenticateAndSend();
         if (response.status !== 401) return response;
         // The token may have been revoked or expired early; one freshly minted token decides.
-        await response.body?.cancel().catch(() => undefined);
+        void response.body?.cancel().catch(() => undefined);
         this.#accessTokens.delete(audience);
-        return this.#send(input, init, await this.#currentAccessToken(audience));
+        return authenticateAndSend();
     };
 
     /** Records the Modem organization `/v1/whoami` reported, so `status` can name it without a call. */

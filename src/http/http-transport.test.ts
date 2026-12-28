@@ -107,7 +107,7 @@ describe('HTTP transport', () => {
         expect(String(error)).not.toContain(secret);
     });
 
-    it('never marks a 501 as retryable or attaches retry guidance', () => {
+    it('never marks a 501 as retryable or attaches an idempotency key', () => {
         let error: unknown;
         try {
             classifyApiResponse(
@@ -117,14 +117,14 @@ describe('HTTP transport', () => {
                     rawText: '{"code":"NOT_IMPLEMENTED","message":"Not implemented"}',
                     parsedBody: { code: 'NOT_IMPLEMENTED', message: 'Not implemented' },
                 },
-                { retryNextStep: { action: 'retry_request', argv: ['modem', 'topics', 'list'] } },
+                { idempotencyKey: 'retry-key' },
             );
         } catch (caught) {
             error = caught;
         }
         const cliError = requireCliExit(error);
         expect(cliError.retryable).toBeUndefined();
-        expect(cliError.nextStep).toBeUndefined();
+        expect(cliError.idempotencyKey).toBeUndefined();
         expect(cliError.exitCode).toBe(1);
     });
 
@@ -450,10 +450,6 @@ describe('HTTP transport', () => {
                 {
                     secrets: ['secret-token'],
                     idempotencyKey: 'retry-key',
-                    retryNextStep: {
-                        action: 'retry_request',
-                        argv: ['modem', 'topics', 'update', 'topic-1', '--idempotency-key', 'retry-key'],
-                    },
                 },
             );
         } catch (caught) {
@@ -466,7 +462,6 @@ describe('HTTP transport', () => {
             retryable: true,
             retryAfter: '7',
             idempotencyKey: 'retry-key',
-            nextStep: expect.objectContaining({ action: 'retry_request' }),
         } satisfies Partial<CliExit>);
         expect(requireCliExit(error).message).not.toContain('secret-token');
     });
@@ -516,7 +511,7 @@ describe('HTTP transport', () => {
         expect(error).toMatchObject({ retryAfter: excessiveDelay, nextStep: undefined });
     });
 
-    it('prefers authentication over contextual or retry recovery for a 401', () => {
+    it('asks for a sign-in after a 401, without an idempotency key', () => {
         let error: unknown;
         try {
             classifyApiResponse(
@@ -526,16 +521,14 @@ describe('HTTP transport', () => {
                     rawText: '',
                     parsedBody: undefined,
                 },
-                {
-                    nextStep: { action: 'inspect_command_schema', argv: ['modem', 'describe', 'topics', 'update'] },
-                    retryNextStep: { action: 'retry_request', argv: ['modem', 'topics', 'update', 'topic-1'] },
-                },
+                { idempotencyKey: 'retry-key' },
             );
         } catch (caught) {
             error = caught;
         }
 
         expect(error).toMatchObject({
+            idempotencyKey: undefined,
             nextStep: { action: 'authenticate', argv: ['modem', 'auth', 'login'] },
         } satisfies Partial<CliExit>);
     });

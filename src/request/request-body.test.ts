@@ -1,10 +1,9 @@
-import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createTestCliIo } from '../core/test-cli-io.ts';
 import { createProcessCliIo } from '../output/cli-output.ts';
 import { MAX_REQUEST_INPUT_BYTES } from '../safety/bounded-text-input.ts';
-import { calculateRecoveryInputSha256, RECOVERY_ARTIFACT_RETENTION_MS } from './recovery-input.ts';
 import { resolveApiRequestBody } from './request-body.ts';
 
 describe('resolveApiRequestBody', () => {
@@ -44,44 +43,6 @@ describe('resolveApiRequestBody', () => {
         expect(textHeaders.get('Content-Type')).toBe('text/plain');
     });
 
-    it('binds replayed body files to the reviewed digest', async () => {
-        const io = createTestCliIo({ files: { 'body.json': '{"reviewed":true}' } });
-        const expectedSha256 = calculateRecoveryInputSha256('{"reviewed":true}');
-
-        await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io, expectedSha256)).resolves.toBe('{"reviewed":true}');
-        io.files.set('/workspace/body.json', '{"changed":true}');
-        await expect(resolveApiRequestBody('@body.json', 'POST', new Headers(), io, expectedSha256)).rejects.toMatchObject({
-            code: 'CLI_RECOVERY_INPUT_CHANGED',
-        });
-    });
-
-    it('preserves the structured expired-artifact failure instead of flattening it to unreadable', async () => {
-        const root = await mkdtemp(path.join(tmpdir(), 'modem-expired-body-'));
-        const previousXdgCacheHome = process.env.XDG_CACHE_HOME;
-        process.env.XDG_CACHE_HOME = root;
-        try {
-            const replayDirectory = path.join(root, 'modem', 'replay');
-            const artifactPath = path.join(replayDirectory, `${'b'.repeat(64)}.json`);
-            await mkdir(replayDirectory, { recursive: true });
-            await writeFile(artifactPath, '{}');
-            const expiredAt = new Date(Date.now() - RECOVERY_ARTIFACT_RETENTION_MS - 1_000);
-            await utimes(artifactPath, expiredAt, expiredAt);
-
-            await expect(
-                resolveApiRequestBody(
-                    `@${artifactPath}`,
-                    'POST',
-                    new Headers(),
-                    createProcessCliIo(() => undefined),
-                ),
-            ).rejects.toMatchObject({ code: 'CLI_RECOVERY_ARTIFACT_EXPIRED', exitCode: 3 });
-        } finally {
-            if (previousXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
-            else process.env.XDG_CACHE_HOME = previousXdgCacheHome;
-            await rm(root, { recursive: true, force: true });
-        }
-    });
-
     it('preserves real process-IO refusals for unsuitable body files', async () => {
         const root = await mkdtemp(path.join(tmpdir(), 'modem-body-file-'));
         const targetPath = path.join(root, 'target.json');
@@ -108,13 +69,6 @@ describe('resolveApiRequestBody', () => {
         const headers = new Headers();
         await expect(resolveApiRequestBody(undefined, 'POST', headers, createTestCliIo())).resolves.toBeUndefined();
         expect(headers.has('Content-Type')).toBe(false);
-    });
-
-    it('rejects a body digest without a body', async () => {
-        await expect(resolveApiRequestBody(undefined, 'POST', new Headers(), createTestCliIo(), 'a'.repeat(64))).rejects.toMatchObject({
-            code: 'CLI_API_DATA_REQUIRED',
-            exitCode: 3,
-        });
     });
 
     it.each(['GET', 'HEAD'])('rejects a body on %s', async (method) => {

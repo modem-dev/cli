@@ -1,9 +1,8 @@
-import {
-    createApiRequestHeaders,
-    MAX_API_REQUEST_HEADER_ENTRIES,
-    MAX_API_REQUEST_HEADER_ENTRY_BYTES,
-    MAX_API_REQUEST_HEADER_TOTAL_BYTES,
-} from './request-headers.ts';
+import { createApiRequestHeaders } from './request-headers.ts';
+
+const MAXIMUM_ENTRIES = 64;
+const MAXIMUM_ENTRY_BYTES = 16 * 1024;
+const MAXIMUM_TOTAL_BYTES = 64 * 1024;
 
 describe('createApiRequestHeaders', () => {
     it('preserves allowed repeated headers', () => {
@@ -54,7 +53,7 @@ describe('createApiRequestHeaders', () => {
     });
 
     it('rejects excessive header cardinality before parsing entries', () => {
-        const entries = Array.from({ length: MAX_API_REQUEST_HEADER_ENTRIES + 1 }, () => 'X-Test: value');
+        const entries = Array.from({ length: MAXIMUM_ENTRIES + 1 }, () => 'X-Test: value');
 
         expect(() => createApiRequestHeaders(entries)).toThrow(
             expect.objectContaining({ code: 'CLI_REQUEST_HEADERS_TOO_MANY', exitCode: 3 }),
@@ -62,23 +61,23 @@ describe('createApiRequestHeaders', () => {
     });
 
     it('measures individual header limits in UTF-8 bytes without reflecting the value', () => {
-        const oversizedEntry = `X-Test: ${'💥'.repeat(Math.ceil(MAX_API_REQUEST_HEADER_ENTRY_BYTES / 4))}`;
+        const oversizedEntry = `X-Test: ${'💥'.repeat(Math.ceil(MAXIMUM_ENTRY_BYTES / 4))}`;
 
         expect(() => createApiRequestHeaders([oversizedEntry])).toThrow(
             expect.objectContaining({
                 code: 'CLI_REQUEST_HEADER_TOO_LARGE',
-                safeDetails: expect.objectContaining({ maximum_bytes: MAX_API_REQUEST_HEADER_ENTRY_BYTES }),
+                safeDetails: expect.objectContaining({ maximum_bytes: MAXIMUM_ENTRY_BYTES }),
             }),
         );
     });
 
     it('rejects excessive cumulative header bytes even when every entry is individually bounded', () => {
-        const entry = `X-Test: ${'a'.repeat(Math.floor(MAX_API_REQUEST_HEADER_TOTAL_BYTES / 4) - Buffer.byteLength('X-Test: '))}`;
+        const entry = `X-Test: ${'a'.repeat(Math.floor(MAXIMUM_TOTAL_BYTES / 4) - Buffer.byteLength('X-Test: '))}`;
 
         expect(() => createApiRequestHeaders(Array.from({ length: 5 }, () => entry))).toThrow(
             expect.objectContaining({
                 code: 'CLI_REQUEST_HEADERS_TOO_LARGE',
-                safeDetails: expect.objectContaining({ maximum_bytes: MAX_API_REQUEST_HEADER_TOTAL_BYTES }),
+                safeDetails: expect.objectContaining({ maximum_bytes: MAXIMUM_TOTAL_BYTES }),
             }),
         );
     });

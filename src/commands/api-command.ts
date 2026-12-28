@@ -1,11 +1,9 @@
-import path from 'node:path';
 import { Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
 import { resolveModemOrigins } from '../auth/cli-config.ts';
 import { resolveCliSession } from '../auth/cli-session.ts';
-import { assertExpectedOrganizationId, resolveCredentialOrganization } from '../auth/organization-binding.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, markCliFailureOutputWritten, type CliNextStep } from '../core/cli-errors.ts';
+import { CliExit, markCliFailureOutputWritten } from '../core/cli-errors.ts';
 import {
     classifyApiResponse,
     MAX_HTTP_STREAMED_RESPONSE_BODY_BYTES,
@@ -24,15 +22,6 @@ import {
 } from '../output/cli-output.ts';
 import { assertCommandOutputWritable, reserveRawCommandOutput, writeBoundedCommandPayload } from '../output/command-output.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
-import {
-    assertRawApiRecoveryRequestBounds,
-    createRawApiRecoveryManifest,
-    readRawApiRecoveryReplay,
-    removeRawApiRecoveryReplay,
-    type RawApiRecoveryManifest,
-    type RawApiRecoveryReplay,
-} from '../request/raw-api-recovery.ts';
-import { removeRecoveryInputReference, type RecoveryInputReference } from '../request/recovery-input.ts';
 import { resolveApiRequestBody } from '../request/request-body.ts';
 import { createApiRequestHeaders } from '../request/request-headers.ts';
 import { resolveApiRequestUrl } from '../request/request-url.ts';
@@ -52,32 +41,13 @@ export const MODEM_COMMAND_SPEC_VERSION = '2';
 
 interface ApiCommandOptions {
     readonly data?: string;
-    readonly dataSha256?: string;
     readonly header: string[];
     readonly query: string[];
     readonly idempotencyKey?: string;
-    readonly replayFile?: string;
-    readonly replaySha256?: string;
-    readonly consumeReplay?: boolean;
-    readonly expectedOrgId?: string;
     readonly idempotency: boolean;
     readonly format?: CliOutputFormat;
     readonly outputFile?: string;
     readonly dryRun?: boolean;
-}
-
-/** Raw API request state after an optional secure replay manifest is applied. */
-interface ResolvedRawApiExecution {
-    readonly method: string;
-    readonly path: string;
-    readonly query: readonly string[];
-    readonly header: readonly string[];
-    readonly bodyFromManifest?: string;
-    readonly idempotencyKey?: string;
-    readonly expectedOrgId?: string;
-    readonly idempotency: boolean;
-    readonly sourceReplay?: RawApiRecoveryReplay;
-    readonly sourceRecoveryReference?: RecoveryInputReference;
 }
 
 type RawApiDryRunBodyKind = 'json' | 'form' | 'text' | 'other';
@@ -117,14 +87,9 @@ export function registerApiCommand(program: Command, dependencies: CliCommandDep
         .argument('<METHOD>', 'HTTP method', parseMethod)
         .argument('<path>', 'path beneath the API root')
         .option('-d, --data <value>', 'raw request body: JSON literal, @file, or - for stdin; sent without schema validation or wrapping')
-        .option('--data-sha256 <digest>', 'require resolved request body bytes to match SHA-256')
-        .option('--replay-file <path>', 'secure request manifest emitted by a prior recovery step')
-        .option('--replay-sha256 <digest>', 'require recovery manifest bytes to match SHA-256')
-        .option('--consume-replay', 'remove generated replay artifacts after successful output')
         .option('-H, --header <header>', 'request header', collectOption, [])
         .option('-q, --query <query>', 'query key=value', collectOption, [])
-        .option('--idempotency-key <key>', 'explicit idempotency key')
-        .option('--expected-org-id <id>', 'refuse a mutation under another active organization')
+        .option('--idempotency-key <key>', 'idempotency key; to repeat a failed write safely, pass the key its failure reported')
         .option('--no-idempotency', 'disable automatic idempotency keys')
         .option('--dry-run', 'validate request grammar offline and print shape-only metadata without sending it')
         .option('--format <format>', 'json or pretty', parseCliOutputFormat)
@@ -152,75 +117,26 @@ Examples:
                     code: 'CLI_JSONL_REQUIRES_RECORDS',
                 });
             }
-            const execution = await resolveRawApiExecution(method, path, options, dependencies);
-            assertApiIdempotencyControls(execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
-            if (isMutationMethod(execution.method) && execution.idempotency) {
-                assertRawApiRecoveryRequestBounds({
-                    path: execution.path,
-                    query: execution.query,
-                });
-            }
+            assertApiIdempotencyControls(method, options.idempotencyKey, options.idempotency);
             if (options.dryRun) {
-                await writeApiDryRun(execution, options, dependencies);
+                await writeApiDryRun(method, path, options, dependencies);
                 return;
             }
             // Same rule as the generated commands: refuse a doomed output destination before the request is sent.
             await assertCommandOutputWritable(dependencies.io, options.outputFile);
             const session = await resolveCliSession(dependencies);
-            const isMutation = isMutationMethod(execution.method);
-            const requestUrl = resolveApiRequestUrl(session.apiUrl, execution.path, execution.query);
+            const isMutation = isMutationMethod(method);
+            const requestUrl = resolveApiRequestUrl(session.apiUrl, path, options.query);
             // The session's fetch adds Authorization, a reserved request header.
-            const headers = createApiRequestHeaders(execution.header);
-            const body =
-                execution.bodyFromManifest === undefined
-                    ? await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256)
-                    : execution.bodyFromManifest;
-            applyApiIdempotencyKey(headers, execution.method, execution.idempotencyKey ?? options.idempotencyKey, execution.idempotency);
-            const requestSecrets = collectLiveResponseSecrets(headers, execution.header, session.secrets);
+            const headers = createApiRequestHeaders(options.header);
+            const body = await resolveApiRequestBody(options.data, method, headers, dependencies.io);
+            applyApiIdempotencyKey(headers, method, options.idempotencyKey, options.idempotency);
+            const requestSecrets = collectLiveResponseSecrets(headers, options.header, session.secrets);
             // Read the session's secrets again after the request: a person's token may have rotated while it was sent.
             const responseSecrets = (): string[] => [...requestSecrets, ...session.secrets];
-            let expectedOrganizationId = execution.expectedOrgId;
-            if (isMutation) {
-                const identity = await resolveCredentialOrganization(session);
-                assertExpectedOrganizationId(expectedOrganizationId, identity.organization.id);
-                expectedOrganizationId = identity.organization.id;
-            }
             const idempotencyKey = headers.get('Idempotency-Key') ?? undefined;
-            const createdRecoveryReference =
-                isMutation && idempotencyKey !== undefined && execution.sourceRecoveryReference === undefined
-                    ? await createRawApiRecoveryManifest(dependencies.io, createRawApiRecoveryState(execution, body, idempotencyKey))
-                    : undefined;
-            const recoveryReference =
-                isMutation && idempotencyKey !== undefined ? (createdRecoveryReference ?? execution.sourceRecoveryReference) : undefined;
-            const consumeRecoveryReference = createdRecoveryReference !== undefined || options.consumeReplay === true;
-            const retryStep: CliNextStep | undefined =
-                recoveryReference === undefined
-                    ? undefined
-                    : {
-                          action: 'retry_request',
-                          argv: createRawApiReplayArgv(
-                              execution.method,
-                              recoveryReference,
-                              consumeRecoveryReference,
-                              options.outputFile,
-                              expectedOrganizationId,
-                          ),
-                      };
-            const appliedReplayStep: CliNextStep | undefined =
-                recoveryReference === undefined
-                    ? undefined
-                    : {
-                          action: 'replay_request',
-                          argv: createRawApiReplayArgv(
-                              execution.method,
-                              recoveryReference,
-                              consumeRecoveryReference,
-                              undefined,
-                              expectedOrganizationId,
-                          ),
-                      };
             const requestInit: RequestInit = {
-                method: execution.method,
+                method,
                 headers,
             };
             if (body !== undefined) requestInit.body = body;
@@ -254,13 +170,8 @@ Examples:
                         init: requestInit,
                         secrets: requestSecrets,
                         idempotencyKey,
-                        retryStep,
                     });
-                    classificationOptions = {
-                        secrets: responseSecrets(),
-                        idempotencyKey,
-                        retryNextStep: retryStep,
-                    };
+                    classificationOptions = { secrets: responseSecrets(), idempotencyKey };
                 }
                 response = classifyRawApiResponse(rawResponse, classificationOptions, dependencies.io);
             } catch (cause) {
@@ -280,15 +191,9 @@ Examples:
                         outputFile: options.outputFile,
                     });
                 }
-                if (createdRecoveryReference !== undefined) {
-                    await removeRecoveryInputReference(dependencies.io, createdRecoveryReference).catch(() => undefined);
-                }
-                if (options.consumeReplay === true && execution.sourceReplay !== undefined) {
-                    await removeRawApiRecoveryReplay(dependencies.io, execution.sourceReplay).catch(() => undefined);
-                }
             } catch (cause) {
                 if (!isMutation) throw cause;
-                throw createAppliedMutationOutputFailure(cause, response, idempotencyKey, appliedReplayStep);
+                throw createAppliedMutationOutputFailure(cause, response, idempotencyKey);
             }
         });
 
@@ -360,87 +265,21 @@ function suppressHelpSubcommands(command: Command): void {
     for (const childCommand of command.commands) suppressHelpSubcommands(childCommand);
 }
 
-/** Applies an optional private replay manifest while rejecting ambiguous request overrides. */
-async function resolveRawApiExecution(
+/** Emits a shape-only raw API request preview without credentials or network access. */
+async function writeApiDryRun(
     method: string,
     requestPath: string,
     options: ApiCommandOptions,
     dependencies: CliCommandDependencies,
-): Promise<ResolvedRawApiExecution> {
-    if (options.replayFile === undefined) {
-        if (options.replaySha256 !== undefined) {
-            throw new CliExit('--replay-sha256 requires --replay-file', 3, { code: 'CLI_API_REPLAY_FILE_REQUIRED' });
-        }
-        if (options.consumeReplay === true) {
-            throw new CliExit('--consume-replay requires --replay-file', 3, { code: 'CLI_API_REPLAY_FILE_REQUIRED' });
-        }
-        return {
-            method,
-            path: requestPath,
-            query: options.query,
-            header: options.header,
-            idempotencyKey: options.idempotencyKey,
-            expectedOrgId: options.expectedOrgId,
-            idempotency: options.idempotency,
-        };
-    }
-    if (
-        options.dryRun ||
-        options.data !== undefined ||
-        options.dataSha256 !== undefined ||
-        options.query.length > 0 ||
-        options.header.length > 0 ||
-        options.idempotencyKey !== undefined ||
-        options.idempotency === false
-    ) {
-        throw new CliExit('A raw API replay manifest cannot be combined with request-building options', 3, {
-            code: 'CLI_API_REPLAY_OPTION_CONFLICT',
-        });
-    }
-    if (options.replaySha256 === undefined) {
-        throw new CliExit('--replay-file requires --replay-sha256', 3, {
-            code: 'CLI_API_REPLAY_SHA256_REQUIRED',
-        });
-    }
-    const sourceReplay = await readRawApiRecoveryReplay(dependencies.io, options.replayFile, options.replaySha256);
-    const manifest = sourceReplay.manifest;
-    if (isMutationMethod(manifest.method) && manifest.automatic_idempotency && manifest.idempotency_key === undefined) {
-        throw new CliExit('A mutation replay with automatic idempotency requires a stored idempotency key', 3, {
-            code: 'CLI_API_REPLAY_IDEMPOTENCY_KEY_REQUIRED',
-        });
-    }
-    return {
-        method: manifest.method,
-        path: manifest.path,
-        query: manifest.query,
-        header: manifest.headers,
-        bodyFromManifest: manifest.body,
-        idempotencyKey: manifest.idempotency_key,
-        expectedOrgId: options.expectedOrgId,
-        idempotency: manifest.automatic_idempotency,
-        sourceReplay,
-        sourceRecoveryReference: {
-            argument: `@${path.resolve(dependencies.io.cwd(), options.replayFile)}`,
-            sha256: options.replaySha256,
-            storage: 'digest-bound-source',
-        },
-    };
-}
-
-/** Emits a shape-only raw API request preview without credentials, network access, or recovery artifacts. */
-async function writeApiDryRun(
-    execution: ResolvedRawApiExecution,
-    options: ApiCommandOptions,
-    dependencies: CliCommandDependencies,
 ): Promise<void> {
     const apiRootUrl = resolveModemOrigins(dependencies.io).apiUrl;
-    const requestUrl = resolveApiRequestUrl(apiRootUrl, execution.path, execution.query);
-    const headers = createApiRequestHeaders(execution.header);
-    const body = await resolveApiRequestBody(options.data, execution.method, headers, dependencies.io, options.dataSha256);
+    const requestUrl = resolveApiRequestUrl(apiRootUrl, requestPath, options.query);
+    const headers = createApiRequestHeaders(options.header);
+    const body = await resolveApiRequestBody(options.data, method, headers, dependencies.io);
     const safeBody = createSafeDryRunBody(headers, body);
     const requestPathname = requestUrl.pathname.slice(apiRootUrl.pathname.length);
     const request: ApiDryRunRequestPayload = {
-        method: execution.method,
+        method,
         path_segment_count: requestPathname.split('/').filter(Boolean).length,
         query_parameter_count: requestUrl.searchParams.size,
         header_count: [...headers.keys()].length,
@@ -455,49 +294,6 @@ async function writeApiDryRun(
         request,
     };
     writeJsonPayload(dependencies.io, payload, options.format);
-}
-
-/** Creates the exact private request manifest consumed by raw API replay. */
-function createRawApiRecoveryState(
-    execution: ResolvedRawApiExecution,
-    body: string | undefined,
-    idempotencyKey: string | undefined,
-): RawApiRecoveryManifest {
-    return {
-        version: 1,
-        method: methodSchema.parse(execution.method),
-        path: execution.path,
-        query: [...execution.query],
-        headers: [...execution.header],
-        body,
-        idempotency_key: idempotencyKey,
-        automatic_idempotency: execution.idempotency,
-    };
-}
-
-/** Builds executable raw API argv that references a digest-bound private manifest, never resolved request values. */
-function createRawApiReplayArgv(
-    method: string,
-    recoveryReference: RecoveryInputReference,
-    consumeReplay: boolean,
-    outputFile: string | undefined,
-    expectedOrganizationId?: string,
-): string[] {
-    return [
-        'modem',
-        'api',
-        method,
-        '/',
-        '--replay-file',
-        recoveryReference.argument.slice(1),
-        '--replay-sha256',
-        recoveryReference.sha256,
-        ...(consumeReplay ? ['--consume-replay'] : []),
-        ...(expectedOrganizationId === undefined ? [] : ['--expected-org-id', expectedOrganizationId]),
-        ...(outputFile === undefined ? [] : ['--output-file', outputFile]),
-        '--format',
-        'json',
-    ];
 }
 
 /** Represents every schema-less raw request body only by a finite kind, byte count, and digest. */
@@ -524,9 +320,15 @@ function classifyRawApiDryRunBodyKind(headers: Headers): RawApiDryRunBodyKind {
 /** Conventional credential-bearing header names. `cookie` only ever appears as a header. */
 const SENSITIVE_HEADER_NAME_PATTERN = /(?:api[_-]?key|authorization|cookie|credential|password|secret|token)/iu;
 
-/** Identifies conventional credential-bearing headers for live response redaction. */
+/** Identifies conventional credential-bearing headers, whose values never reach CLI output. */
 function isSensitiveHeaderName(name: string): boolean {
     return SENSITIVE_HEADER_NAME_PATTERN.test(name);
+}
+
+/** Splits one validated `Name: value` header option into its trimmed name and value. */
+function parseHeaderEntry(headerEntry: string): [string, string] {
+    const separatorIndex = headerEntry.indexOf(':');
+    return [headerEntry.slice(0, separatorIndex).trim(), headerEntry.slice(separatorIndex + 1).trim()];
 }
 
 /**
@@ -541,11 +343,7 @@ function collectLiveResponseSecrets(
     originalHeaderEntries: readonly string[],
     credentialSecrets: readonly string[],
 ): string[] {
-    const originalHeaders = originalHeaderEntries.map((headerEntry): [string, string] => {
-        const separatorIndex = headerEntry.indexOf(':');
-        return [headerEntry.slice(0, separatorIndex).trim(), headerEntry.slice(separatorIndex + 1).trim()];
-    });
-    const sensitiveHeaderValues = [...headers.entries(), ...originalHeaders]
+    const sensitiveHeaderValues = [...headers.entries(), ...originalHeaderEntries.map(parseHeaderEntry)]
         .filter(([name, value]) => isSensitiveHeaderName(name) && value.length >= MIN_REDACTABLE_HEADER_VALUE_CHARACTERS)
         .map(([, value]) => value);
     const secrets = [...credentialSecrets, ...sensitiveHeaderValues];

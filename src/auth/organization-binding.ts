@@ -48,16 +48,6 @@ export async function readSignedInIdentity(session: CliSession): Promise<SignedI
     return { person: { id: user.id, email: user.email, name: user.name }, organization, role: user.role };
 }
 
-/** Refuses a recovery step when the active credential belongs to a different organization. */
-export function assertExpectedOrganizationId(expectedOrganizationId: string | undefined, actualOrganizationId: string): void {
-    if (expectedOrganizationId === undefined || expectedOrganizationId === actualOrganizationId) return;
-    throw new CliExit('The active Modem credential belongs to a different organization than this recovery step', 3, {
-        code: 'CLI_ORGANIZATION_MISMATCH',
-        safeDetails: { expected_organization_id: expectedOrganizationId, actual_organization_id: actualOrganizationId },
-        nextStep: { action: 'verify_identity', argv: ['modem', 'whoami', '--json'] },
-    });
-}
-
 function createIdentityInvalid(): CliExit {
     return new CliExit('The Modem API returned an unrecognized organization identity', 1, {
         code: 'CLI_ORGANIZATION_IDENTITY_INVALID',

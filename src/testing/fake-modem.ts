@@ -44,6 +44,7 @@ export interface FakeRequestRecord {
     readonly path: string;
     readonly search: string;
     readonly authorization: string | null;
+    readonly idempotencyKey: string | null;
     readonly userAgent: string | null;
     readonly sessionId: string | null;
     readonly protocolVersion: string | null;
@@ -111,12 +112,12 @@ interface AgentRun {
     polls: number;
 }
 
-/** A one-shot (or n-shot) canned response for requests whose path starts with `pathPrefix`. */
+/** A one-shot (or n-shot) canned response for requests whose path starts with `pathPrefix`; one that throws drops the connection. */
 interface Fault {
     readonly pathPrefix: string;
     readonly method?: string;
     remaining: number;
-    readonly respond: () => Response;
+    readonly respond: () => Response | Promise<Response>;
 }
 
 const FAKE_API_KEY = 'modem_fake_ci_key';
@@ -390,8 +391,11 @@ export class FakeModem {
         row.connectUrl = undefined;
     }
 
-    /** Answers the next `times` requests under `pathPrefix` with a canned response instead of the real one. */
-    failNext(pathPrefix: string, respond: () => Response, times = 1, method?: string): void {
+    /**
+     * Answers the next `times` requests under `pathPrefix` with `respond` instead of the real server. A `respond`
+     * that throws is a dropped connection, and one whose promise never settles is a server that never answers.
+     */
+    failNext(pathPrefix: string, respond: () => Response | Promise<Response>, times = 1, method?: string): void {
         this.#faults.push(
             method === undefined ? { pathPrefix, remaining: times, respond } : { pathPrefix, remaining: times, respond, method },
         );
@@ -412,6 +416,7 @@ export class FakeModem {
             path: url.pathname,
             search: url.search,
             authorization: request.headers.get('authorization'),
+            idempotencyKey: request.headers.get('idempotency-key'),
             userAgent: request.headers.get('user-agent'),
             sessionId: request.headers.get('mcp-session-id'),
             protocolVersion: request.headers.get('mcp-protocol-version'),

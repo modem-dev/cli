@@ -114,7 +114,7 @@ it('stores an oversized complete failure and emits its receipt without changing 
     const error = new CliExit('Batch request failed', 1, {
         code: 'CLI_BATCH_PARTIAL_FAILURE',
         safeDetails: { results: Array.from({ length: 20 }, (_value, index) => ({ index, error: 'not found' })) },
-        nextStep: { action: 'retry_request', argv: ['modem', 'topics', 'list'] },
+        nextStep: { action: 'list_commands', argv: ['modem', 'commands', 'list', 'topics'] },
     });
     const completeEnvelope = createCliFailureEnvelope(error);
     const serializedCompleteEnvelope = JSON.stringify(completeEnvelope);
@@ -188,7 +188,7 @@ it('preserves applied local state when failure artifact creation fails', async (
     });
 });
 
-it('preserves mutation outcome and replay guidance when failure artifact creation fails', async () => {
+it('preserves mutation outcome and retry guidance when failure artifact creation fails', async () => {
     const baseIo = createTestCliIo({ env: { MODEM_OUTPUT_BUDGET_BYTES: '100' } });
     const io = {
         ...baseIo,
@@ -205,10 +205,6 @@ it('preserves mutation outcome and replay guidance when failure artifact creatio
             idempotency_key: 'same-request-key',
             values: Array.from({ length: 20 }, (_value, index) => ({ index })),
         },
-        nextStep: {
-            action: 'replay_request',
-            argv: ['modem', 'api', 'POST', '/topics', '--idempotency-key', 'same-request-key'],
-        },
     });
 
     const preparedFailure = await prepareBoundedCliFailure(io, originalFailure);
@@ -220,15 +216,14 @@ it('preserves mutation outcome and replay guidance when failure artifact creatio
         idempotencyKey: 'same-request-key',
         outputExternalizationOutcome: 'failed',
         safeDetails: { request_outcome: 'unknown', idempotency_key: 'same-request-key' },
-        nextStep: { action: 'replay_request' },
     });
     expect(JSON.parse(io.stdout.join(''))).toMatchObject({
         error: {
             code: 'CLI_OUTPUT_WRITE_FAILED',
+            message: expect.stringContaining('--idempotency-key same-request-key'),
             retryable: true,
             details: { request_outcome: 'unknown', idempotency_key: 'same-request-key' },
         },
-        next_steps: [{ action: 'replay_request', argv: expect.arrayContaining(['same-request-key']) }],
     });
 });
 
@@ -290,10 +285,6 @@ it('preserves externalized mutation recovery when the first failure write throws
             idempotency_key: 'same-request-key',
             values: Array.from({ length: 20 }, (_value, index) => ({ index })),
         },
-        nextStep: {
-            action: 'replay_request',
-            argv: ['modem', 'api', 'POST', '/topics', '--idempotency-key', 'same-request-key'],
-        },
     });
 
     const emittedFailure = await writeBoundedCliFailure(io, originalFailure);
@@ -309,18 +300,17 @@ it('preserves externalized mutation recovery when the first failure write throws
             idempotency_key: 'same-request-key',
             artifact: expect.objectContaining({ automatic: true }),
         },
-        nextStep: { action: 'replay_request' },
     });
     expect(emittedEnvelope).toMatchObject({
         error: {
             code: 'CLI_OUTPUT_WRITE_FAILED',
+            message: expect.stringContaining('--idempotency-key same-request-key'),
             details: {
                 request_outcome: 'unknown',
                 idempotency_key: 'same-request-key',
                 artifact: { automatic: true },
             },
         },
-        next_steps: [{ action: 'replay_request', argv: expect.arrayContaining(['same-request-key']) }],
     });
 });
 

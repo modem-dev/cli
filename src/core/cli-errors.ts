@@ -16,9 +16,6 @@ type CliNextStepAction =
     | 'list_commands'
     | 'inspect_command_schema'
     | 'authenticate'
-    | 'verify_identity'
-    | 'retry_request'
-    | 'replay_request'
     | 'inspect_skill_status'
     | 'resume'
     | 'confirm'
@@ -45,6 +42,7 @@ interface CliExitDetails {
     readonly retryAfter?: string;
     readonly requestId?: string;
     readonly retryable?: boolean;
+    /** The key a write was sent with, when repeating it is the way to recover; the failure's message then says so. */
     readonly idempotencyKey?: string;
     readonly safeDetails?: unknown;
     readonly fieldIssues?: readonly CliFieldIssue[];
@@ -113,11 +111,6 @@ export function routeJsonlStreamFailure(error: CliExit): CliExit {
     return copyCliFailure(error, { failureStream: 'stderr' });
 }
 
-/** Copies a classified failure while replacing its optional single recovery hop. */
-export function replaceCliFailureNextStep(error: CliExit, nextStep: CliNextStep): CliExit {
-    return copyCliFailure(error, { nextStep });
-}
-
 /** Preserves a completed local state change when only rendering its success result failed. */
 export function createAppliedLocalStateOutputFailure<Cause>(cause: Cause, outcomeDetails: AppliedLocalStateDetails): Cause | CliExit {
     if (!(cause instanceof CliExit) || cause.outputAlreadyWritten) return cause;
@@ -138,7 +131,7 @@ export function createAppliedLocalStateOutputFailure<Cause>(cause: Cause, outcom
     });
 }
 
-/** Carries bounded applied-state and replay facts onto a replacement output failure. */
+/** Carries bounded applied-state and retry facts onto a replacement output failure. */
 export function preserveCliFailureRecovery(original: CliExit, replacement: CliExit): CliExit {
     const replacementDetails = cliSafeDetailsObjectSchema.safeParse(replacement.safeDetails);
     let nextStep = replacement.nextStep;
@@ -205,10 +198,15 @@ export function preserveCliFailureRecovery(original: CliExit, replacement: CliEx
     });
 }
 
+/** The write outcome a failure's details report, or undefined when they report none. */
+export function readMutationOutcome(error: CliExit): z.infer<typeof mutationOutcomeDetailsSchema> | undefined {
+    return mutationOutcomeDetailsSchema.safeParse(error.safeDetails).data;
+}
+
 /** Copies a classified failure while changing only its output disposition. */
 function copyCliFailure(
     error: CliExit,
-    output: Pick<CliExitDetails, 'failureStream' | 'nextStep' | 'outputAlreadyWritten' | 'outputExternalizationOutcome'>,
+    output: Pick<CliExitDetails, 'failureStream' | 'outputAlreadyWritten' | 'outputExternalizationOutcome'>,
 ): CliExit {
     return new CliExit(error.message, error.exitCode, {
         code: error.code,
@@ -219,7 +217,7 @@ function copyCliFailure(
         idempotencyKey: error.idempotencyKey,
         safeDetails: error.safeDetails,
         fieldIssues: error.fieldIssues,
-        nextStep: output.nextStep ?? error.nextStep,
+        nextStep: error.nextStep,
         outputAlreadyWritten: output.outputAlreadyWritten ?? error.outputAlreadyWritten,
         outputExternalizationOutcome: output.outputExternalizationOutcome ?? error.outputExternalizationOutcome,
         failureStream: output.failureStream ?? error.failureStream,

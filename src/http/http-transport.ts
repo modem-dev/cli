@@ -97,8 +97,6 @@ export type { CliFetch, CliHttpResponse } from './http-contracts.ts';
 
 export interface ClassifyApiResponseOptions {
     readonly secrets?: readonly string[];
-    readonly nextStep?: CliNextStep;
-    readonly retryNextStep?: CliNextStep;
     readonly idempotencyKey?: string;
     /** Disables retryability itself when repeating an ambiguous mutation could duplicate a side effect. */
     readonly allowRetry?: boolean;
@@ -226,8 +224,6 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
     const retryable = options.allowRetry !== false && isRetryableHttpStatus(response.status);
     const retryAfter = sanitizeResponseMetadata(response.headers.get('retry-after'), secrets);
     const requestId = sanitizeResponseMetadata(response.headers.get('request-id') ?? response.headers.get('x-request-id'), secrets);
-    let nextStep = retryable ? (options.retryNextStep ?? options.nextStep) : options.nextStep;
-    if (response.status === 401 && nextStep?.action !== 'authenticate') nextStep = createAuthenticationNextStep();
 
     // A normal-command server 401 is the single public rejected-credential state. Raw `modem api` still
     // preserves byte-faithful bytes: its wrapper writes the response body and reuses only the exit status.
@@ -238,7 +234,7 @@ export function classifyApiResponse(response: CliHttpResponse, options: Classify
         retryAfter,
         requestId,
         fieldIssues: serverError?.fieldIssues,
-        nextStep,
+        nextStep: isRejectedAuth ? createAuthenticationNextStep() : undefined,
     };
     if (retryable) exitDetails.retryable = true;
     if (retryable && options.idempotencyKey !== undefined) exitDetails.idempotencyKey = options.idempotencyKey;
