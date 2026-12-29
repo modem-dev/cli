@@ -1,6 +1,6 @@
 {
     "name": "@modem-dev/cli",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "description": "Agent-friendly command-line client for the Modem public API",
     "keywords": [
         "api",
