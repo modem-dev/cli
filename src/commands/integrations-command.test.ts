@@ -16,7 +16,7 @@ describe('modem integrations list', () => {
         });
     });
 
-    it('renders a table on a terminal with the command that connects each row', async () => {
+    it('lists what is connected first on a terminal, and says once how to connect the rest', async () => {
         const harness = createCliHarness({ io: { stdoutIsTTY: true } });
         harness.fake.connectIntegration('linear', 'Acme Linear');
 
@@ -24,10 +24,11 @@ describe('modem integrations list', () => {
 
         expect(result.stdout).toBe(
             [
-                'SLUG        NAME        STATE          DETAIL',
-                'slack       Slack       not-connected  modem integrations connect slack',
-                'salesforce  Salesforce  locked         requires the enterprise plan',
-                'linear      Linear      connected      Acme Linear',
+                '  ✓ Linear      linear      Acme Linear',
+                '  ○ Slack       slack       not connected',
+                '  ○ Salesforce  salesforce  requires the enterprise plan',
+                '',
+                'Connect one: modem integrations connect <slug>',
                 '',
             ].join('\n'),
         );
@@ -329,12 +330,34 @@ describe('modem integrations on a terminal', () => {
 
         const { stdout } = await harness.run('integrations', 'list');
 
-        expect(stdout).toMatch(/^slack .* Acme workspace — The Slack token expired; No events for 3 days$/mu);
-        expect(stdout).toMatch(/^salesforce .* requires a higher plan$/mu);
-        expect(stdout).toMatch(/^linear .* connect in the dashboard$/mu);
+        expect(stdout).toBe(
+            [
+                '  ! Slack       slack       Acme workspace — The Slack token expired; No events for 3 days',
+                '  ○ Linear      linear      connect in the dashboard',
+                '  ○ Salesforce  salesforce  requires a higher plan',
+                '',
+            ].join('\n'),
+        );
     });
 
-    it('never cuts the command that connects a row', async () => {
+    it('lists every page the same way with --all', async () => {
+        const harness = createCliHarness(terminal);
+
+        const { stdout } = await harness.run('integrations', 'list', '--limit', '2', '--all');
+
+        expect(stdout).toBe(
+            [
+                '  ○ Linear      linear      not connected',
+                '  ○ Slack       slack       not connected',
+                '  ○ Salesforce  salesforce  requires the enterprise plan',
+                '',
+                'Connect one: modem integrations connect <slug>',
+                '',
+            ].join('\n'),
+        );
+    });
+
+    it('names the profile in the command that connects a row', async () => {
         const harness = createCliHarness(terminal);
         await harness.run('profile', 'add', 'staging');
         await harness.run('--profile', 'staging', 'auth', 'login', '--email', 'ada@example.test', '--no-wait');
@@ -342,7 +365,7 @@ describe('modem integrations on a terminal', () => {
 
         const { stdout } = await harness.run('--profile', 'staging', 'integrations', 'list');
 
-        expect(stdout).toMatch(/modem --profile staging integrations connect slack$/mu);
+        expect(stdout).toMatch(/^Connect one: modem --profile staging integrations connect <slug>$/mu);
     });
 
     it('says on stderr that a page is not the whole list', async () => {

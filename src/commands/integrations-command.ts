@@ -2,8 +2,10 @@ import { InvalidArgumentError, type Command } from 'commander';
 import { z } from 'zod';
 import { resolveCliSession } from '../auth/cli-session.ts';
 import type { ArgvPinner } from '../auth/profile-argv.ts';
+import { canAskPerson } from '../core/agent-environment.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit } from '../core/cli-errors.ts';
+import { CliExit, createMissingInput } from '../core/cli-errors.ts';
+import type { CliIo } from '../core/cli-io.ts';
 import {
     connectIntegration,
     DEFAULT_CONNECT_POLL_INTERVAL_SECONDS,
@@ -11,9 +13,12 @@ import {
     type IntegrationConnectOutcome,
 } from '../integrations/integration-connect.ts';
 import { integrationRowSchema, integrationSlugSchema, type IntegrationRow } from '../integrations/integration-list.ts';
+import { createSetupScreen } from '../onboarding/setup-screen.ts';
+import { connectIntegrationsStep } from '../onboarding/setup-steps.ts';
 import { toCliProtocolValue } from '../output/cli-output.ts';
+import { chooseMarks, type Marks } from '../output/marks.ts';
 import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
-import { renderArgv, renderGenericText, renderTextTable } from '../output/text-render.ts';
+import { measureDisplayWidth, renderArgv, renderGenericText } from '../output/text-render.ts';
 import { parseTimeoutSeconds } from './auth-command.ts';
 
 interface IntegrationConnectOptions extends CommandOutputOptions {
@@ -29,7 +34,7 @@ export function registerIntegrationConnectCommand(integrationsCommand: Command, 
         integrationsCommand
             .command('connect')
             .description('Open the dashboard page that connects an integration, then wait until the API reports it connected')
-            .argument('<slug>', 'integration slug, as `modem integrations list` reports it')
+            .argument('[slug]', 'integration slug, as `modem integrations list` reports it; a person at a terminal may leave it out')
             .option('--no-open', 'print the connect URL instead of also opening a browser')
             .option('--no-wait', 'return the connect URL immediately instead of waiting for the connection')
             .option('--timeout <seconds>', 'how long to wait for the connection', parseTimeoutSeconds, DEFAULT_CONNECT_TIMEOUT_SECONDS)
@@ -45,9 +50,16 @@ export function registerIntegrationConnectCommand(integrationsCommand: Command, 
 The connection is made by a person in the browser. This command never trusts the browser:
 it reports "connected" only when \`GET /v1/integrations\` says so. A wait that runs out exits 6
 with the command that checks again. Only an organization admin can connect integrations.
+On a terminal, with no slug, it lists the integrations you can connect and connects the ones you pick.
 `,
             ),
-    ).action(async (slug: string, options: IntegrationConnectOptions) => {
+    ).action(async (slug: string | undefined, options: IntegrationConnectOptions) => {
+        if (slug === undefined) {
+            if (!canAskPerson(dependencies.io, options.format))
+                throw createMissingInput("missing required argument 'slug'", 'argument', ['modem', 'integrations', 'connect', '--help']);
+            await connectIntegrationsStep(dependencies, createSetupScreen(dependencies.io));
+            return;
+        }
         const slugResult = integrationSlugSchema.safeParse(slug);
         if (!slugResult.success) {
             throw new CliExit('Integration slug must be lowercase letters, digits, and hyphens', 3, { code: 'CLI_ARGUMENT_INVALID' });
@@ -88,48 +100,70 @@ function renderConnectOutcomeText(outcome: IntegrationConnectOutcome): string {
 }
 
 /**
- * Renders the rows `integrations list` returned as a table for a terminal.
+ * Builds the text form of the rows `integrations list` returned, drawn with this platform's marks.
  *
  * The generated command owns the request; this only shapes its text. Rows this CLI cannot read fall back to
  * the generic renderer rather than printing nothing.
  */
-export function renderIntegrationListPayload<Payload>(payload: Payload, pin: ArgvPinner = (argv) => argv): string {
-    const value = toCliProtocolValue(payload);
-    const candidates = z.array(z.unknown()).safeParse(value);
-    if (!candidates.success) return renderGenericText(value);
-    const rows = candidates.data.flatMap((candidate) => {
-        const row = integrationRowSchema.safeParse(candidate);
-        return row.success ? [row.data] : [];
+export function createIntegrationListRenderer(io: CliIo): <Payload>(payload: Payload, pin?: ArgvPinner) => string {
+    const marks = chooseMarks(io.platform);
+    return (payload, pin = (argv) => argv) => {
+        const value = toCliProtocolValue(payload);
+        const candidates = z.array(z.unknown()).safeParse(value);
+        if (!candidates.success) return renderGenericText(value);
+        const rows = candidates.data.flatMap((candidate) => {
+            const row = integrationRowSchema.safeParse(candidate);
+            return row.success ? [row.data] : [];
+        });
+        if (rows.length !== candidates.data.length) return renderGenericText(value);
+        return rows.length === 0 ? 'No integrations matched.' : renderIntegrationRows(rows, marks, pin);
+    };
+}
+
+/** What a person does about a row, which is also the order the list is read in: what is wrong comes first. */
+type IntegrationRowGroup = 'problem' | 'connected' | 'connectable' | 'dashboard' | 'locked';
+const GROUP_ORDER: readonly IntegrationRowGroup[] = ['problem', 'connected', 'connectable', 'dashboard', 'locked'];
+
+function groupIntegrationRow(row: IntegrationRow): IntegrationRowGroup {
+    if (row.state === 'connected') return row.healthIssues.length > 0 ? 'problem' : 'connected';
+    if (row.state === 'locked') return 'locked';
+    return row.connectUrl === undefined ? 'dashboard' : 'connectable';
+}
+
+/**
+ * One line per integration: its mark, name, slug, and the account or what stands in the way. The rows are
+ * grouped by what to do about them and sorted by name inside a group, and the command that connects one is
+ * said once, below, not on every row.
+ */
+function renderIntegrationRows(rows: readonly IntegrationRow[], marks: Marks, pin: ArgvPinner): string {
+    const byName = new Intl.Collator('en', { sensitivity: 'base' });
+    const sorted = rows
+        .map((row) => ({ row, group: groupIntegrationRow(row) }))
+        .sort(
+            (left, right) =>
+                GROUP_ORDER.indexOf(left.group) - GROUP_ORDER.indexOf(right.group) ||
+                byName.compare(left.row.displayName, right.row.displayName),
+        );
+    const nameWidth = Math.max(...rows.map((row) => measureDisplayWidth(row.displayName)));
+    const slugWidth = Math.max(...rows.map((row) => row.slug.length));
+    const lines = sorted.map(({ row, group }) => {
+        const mark = group === 'problem' ? marks.problem : group === 'connected' ? marks.done : marks.open;
+        const name = row.displayName + ' '.repeat(nameWidth - measureDisplayWidth(row.displayName));
+        return `  ${mark} ${name}  ${row.slug.padEnd(slugWidth)}  ${describeIntegrationRow(row)}`;
     });
-    if (rows.length !== candidates.data.length) return renderGenericText(value);
-    return rows.length === 0 ? 'No integrations matched.' : renderIntegrationTable(rows, pin);
+    if (sorted.some(({ group }) => group === 'connectable')) {
+        lines.push('', `Connect one: ${renderArgv(pin(['modem', 'integrations', 'connect']))} <slug>`);
+    }
+    return lines.join('\n');
 }
 
-/** One aligned table of integrations: what it is, its state, and the account or the command that connects it. */
-function renderIntegrationTable(rows: readonly IntegrationRow[], pin: ArgvPinner = (argv) => argv): string {
-    return renderTextTable(
-        rows.map((row) => ({
-            slug: row.slug,
-            name: row.displayName,
-            state: row.state,
-            detail: describeIntegrationRow(row, pin),
-        })),
-        [
-            { field: 'slug', heading: 'slug' },
-            { field: 'name', heading: 'name' },
-            { field: 'state', heading: 'state' },
-            { field: 'detail', heading: 'detail', whole: true },
-        ],
-    );
-}
-
-function describeIntegrationRow(row: IntegrationRow, pin: ArgvPinner): string {
+function describeIntegrationRow(row: IntegrationRow): string {
     if (row.state === 'connected') {
         const health = row.healthIssues.map((issue) => issue.message).join('; ');
         return `${row.externalName ?? 'connected'}${health === '' ? '' : ` — ${health}`}`;
     }
     if (row.state === 'locked') return row.requiredPlan === undefined ? 'requires a higher plan' : `requires the ${row.requiredPlan} plan`;
-    return row.connectUrl === undefined ? 'connect in the dashboard' : renderArgv(pin(['modem', 'integrations', 'connect', row.slug]));
+    return row.connectUrl === undefined ? 'connect in the dashboard' : 'not connected';
 }
 
 function parseIntervalSeconds(value: string): number {

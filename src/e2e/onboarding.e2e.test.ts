@@ -262,8 +262,8 @@ describe('onboarding as a person', () => {
 
         await signIn();
         const table = await world.run(['integrations', 'list', '--format', 'text']);
-        expect(table.stdout).toContain('SLUG        NAME        STATE          DETAIL');
-        expect(table.stdout).toContain('modem integrations connect slack');
+        expect(table.stdout).toMatch(/^ {2}○ Slack +slack +not connected$/mu);
+        expect(table.stdout).toContain('Connect one: modem integrations connect <slug>');
     });
 });
 

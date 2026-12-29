@@ -10,8 +10,9 @@ import type { CliIo } from '../core/cli-io.ts';
 import { listIntegrations } from '../integrations/integration-list.ts';
 import { inspectMcpHost, listMcpHostScopes, mcpHosts, type McpHost, type McpInstallScope } from '../mcp/host-config.ts';
 import { withModemMcp } from '../mcp/mcp-session.ts';
+import { renderMarkedRows, type MarkedRow } from '../output/marked-rows.ts';
 import { chooseMarks, type Marks } from '../output/marks.ts';
-import { foldList, renderArgv } from '../output/text-render.ts';
+import { renderArgv } from '../output/text-render.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 
@@ -288,16 +289,6 @@ export function createSetupStatusRenderer(io: CliIo): (status: SetupStatus, pin:
 }
 
 /** One part of the setup as the summary shows it. A `problem` is something wrong, not something left to do. */
-interface SummaryRow {
-    readonly state: 'done' | 'open' | 'problem';
-    readonly label: string;
-    /** One value, or a list folded between its items. */
-    readonly value: readonly string[];
-}
-
-/** The summary is set as a page this wide, since stdout does not say how wide its reader is. */
-const SUMMARY_COLUMNS = 80;
-
 /**
  * Renders the setup summary for a terminal: a line per part with its mark, the labels in one column and the
  * values in the next, then what is left to do, each command on a line of its own.
@@ -305,13 +296,7 @@ const SUMMARY_COLUMNS = 80;
 function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner, marks: Marks): string {
     const lines = [status.ready ? 'Modem is set up.' : 'Modem setup is not finished.', ''];
     if (status.profile !== undefined) lines.push(`Profile: ${status.profile}`, '');
-    const rows = listSummaryRows(status);
-    const labelWidth = Math.max(...rows.map((row) => row.label.length));
-    const indent = ' '.repeat(2 + marks.open.length + 1 + labelWidth + 2);
-    for (const row of rows) {
-        const [first = '', ...rest] = foldList(row.value, SUMMARY_COLUMNS - indent.length);
-        lines.push(`  ${marks[row.state]} ${row.label.padEnd(labelWidth)}  ${first}`, ...rest.map((line) => `${indent}${line}`));
-    }
+    lines.push(...renderMarkedRows(listMarkedRows(status), marks));
     if (status.next_steps.length > 0) {
         lines.push('', 'Next:');
         for (const step of status.next_steps) lines.push(`  ${step.detail}`, `    ${renderArgv(step.argv)}`);
@@ -321,7 +306,7 @@ function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner, marks: Mark
     return lines.join('\n');
 }
 
-function listSummaryRows(status: SetupStatus): SummaryRow[] {
+function listMarkedRows(status: SetupStatus): MarkedRow[] {
     const isApiKeyRefused = status.next_steps.some((step) => step.step === 'replace_api_key');
     const usableSkills = status.skill.filter(isUsableSkill);
     return [
@@ -376,7 +361,7 @@ function listSummaryRows(status: SetupStatus): SummaryRow[] {
         },
         ...status.skill
             .filter((entry) => !isUsableSkill(entry))
-            .map((entry): SummaryRow => ({ state: 'problem', label: 'Skill not usable for', value: [describeSkill(entry)] })),
+            .map((entry): MarkedRow => ({ state: 'problem', label: 'Skill not usable for', value: [describeSkill(entry)] })),
     ];
 }
 

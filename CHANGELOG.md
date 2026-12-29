@@ -4,6 +4,14 @@ Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the min
 
 ## Unreleased
 
+- On a terminal, three commands ask instead of failing when you leave out what to act on: `modem integrations
+  connect` lists the integrations you can connect, and `modem skill install` and `modem mcp install` list the
+  coding agents found on this machine, ticked. Anywhere else, and with `--json`, they fail as before.
+- `modem mcp status` no longer needs `--host`: without it, it reports every coding agent under `hosts`.
+- `modem integrations list`, `modem skill status` and `modem mcp status` print a line per row with a mark, as
+  `modem status` does. The integrations list puts what reports a problem first and says once how to connect
+  one. Text output only; `--json` is unchanged.
+- `modem init` shows a line while it waits on the network.
 - `modem skill install --host` takes several agents separated by commas, and the result then lists them under
   `installations`. `modem status` gives one command for every outdated skill copy in a scope, not one per agent.
 - `modem init` on a terminal asks with lists instead of typed names. Each step opens with its suggestion ticked,

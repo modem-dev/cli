@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { resolveModemOrigins } from '../auth/cli-config.ts';
 import { resolveCliSession, type CliSession } from '../auth/cli-session.ts';
 import { setMissingSubcommandFailure } from '../command-routing.ts';
-import { registerIntegrationConnectCommand, renderIntegrationListPayload } from '../commands/integrations-command.ts';
+import { createIntegrationListRenderer, registerIntegrationConnectCommand } from '../commands/integrations-command.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
 import { CliExit } from '../core/cli-errors.ts';
 import { classifyApiResponse, sendApiRequest, type CliHttpResponse } from '../http/http-transport.ts';
@@ -444,6 +444,7 @@ async function executeAllPages(context: AgentRequestContext, input: AgentJsonObj
         jq: options.jq,
         itemCount: allItems.length,
         pagination: { totalCount, page: 1, limit: finalLimit, pagesFetched: nextPage, complete: true },
+        renderText: definition.operationId === INTEGRATIONS_LIST_OPERATION_ID ? createIntegrationListRenderer(dependencies.io) : undefined,
     };
     await writeCommandPayload(dependencies.io, options.format === 'jsonl' ? { ...outputOptions, jsonLines: allItems } : outputOptions);
 }
@@ -615,7 +616,8 @@ async function writeAgentCommandResponse(
             outputFile: options.outputFile,
             jq: options.jq,
             // The one generated list with a purpose-built text form: onboarding reads it to see what is connected.
-            renderText: definition.operationId === INTEGRATIONS_LIST_OPERATION_ID ? renderIntegrationListPayload : undefined,
+            renderText:
+                definition.operationId === INTEGRATIONS_LIST_OPERATION_ID ? createIntegrationListRenderer(dependencies.io) : undefined,
             itemCount: responseItems.length,
             pagination: {
                 totalCount: envelope.totalCount,

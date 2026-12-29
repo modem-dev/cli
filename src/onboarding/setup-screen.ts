@@ -31,6 +31,8 @@ export interface SetupScreen {
     banner(): void;
     /** Starts a step: `title` completes "Step n of 4: ". */
     step(number: number, title: string): void;
+    /** Shows `text` while `work` runs, so a wait on the network is not a silent pause, then takes the line away. */
+    during<Result>(text: string, work: () => Promise<Result>): Promise<Result>;
 }
 
 /** Builds the screen for this invocation's terminal, or for plain stderr when there is none. */
@@ -60,6 +62,17 @@ export function createSetupScreen(io: CliIo): SetupScreen {
                 const caption = MARK_CAPTIONS[row];
                 if (terminal.columns >= BANNER_COLUMNS) say(accent(pixels), ...(caption === undefined ? [] : [plain('     '), caption]));
                 else if (caption !== undefined) say(caption);
+            }
+        },
+        during: async (text, work) => {
+            if (terminal === undefined) return work();
+            const frame = terminal.openFrame();
+            frame.draw([[dim(`${text}…`)]]);
+            try {
+                return await work();
+            } finally {
+                frame.draw([]);
+                frame.close();
             }
         },
         step: (number, title) => {

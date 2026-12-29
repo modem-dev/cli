@@ -7,6 +7,9 @@ import { createModemCliCommand } from '../program.ts';
 import { createCliHarness } from '../testing/cli-harness.ts';
 import { runFakeClaude } from '../testing/fake-claude.ts';
 
+/** The lists drawn, without the one-line "working" frames shown during a wait and the empty frames that clear them. */
+const listFrames = (frames: readonly (readonly string[])[]): readonly (readonly string[])[] => frames.filter((frame) => frame.length > 1);
+
 describe('modem init: agent guide', () => {
     it('prints the Markdown guide off a terminal, without signing in, requesting or writing anything', async () => {
         const harness = createCliHarness({ signedIn: false });
@@ -404,7 +407,7 @@ describe('modem init: on a terminal that can redraw', () => {
         const harness = createCliHarness({ io: { ...TERMINAL, files: FOUND, keys: ['enter', 'enter'], runCommand: runFakeClaude } });
         for (const row of harness.fake.integrations) harness.fake.connectIntegration(row.slug);
         await harness.run('init');
-        const framesDrawn = harness.io.frames.length;
+        const listsDrawn = listFrames(harness.io.frames).length;
         const filesBefore = new Map(harness.io.files);
 
         const again = await harness.run('init');
@@ -412,7 +415,10 @@ describe('modem init: on a terminal that can redraw', () => {
         expect(again.exitCode).toBe(0);
         expect(again.stderr).toContain('✓ Already installed for Claude Code, Cursor.');
         expect(again.stderr).toContain('✓ Already registered with Claude Code, Cursor.');
-        expect(harness.io.frames).toHaveLength(framesDrawn);
+        expect(listFrames(harness.io.frames)).toHaveLength(listsDrawn);
+        expect(harness.io.frames).toContainEqual(['Reading your integrations…']);
+        expect(harness.io.frames).toContainEqual(['Checking your setup…']);
+        expect(again.stderr).not.toContain('…');
         expect(harness.io.files).toEqual(filesBefore);
     });
 
@@ -425,7 +431,12 @@ describe('modem init: on a terminal that can redraw', () => {
 
         const result = await harness.run('init');
 
-        expect(harness.io.frames[0]).toEqual(['Connect', '❯ ○ Linear', '  ○ Slack', '↑↓ move · space pick · enter continue · esc skip']);
+        expect(listFrames(harness.io.frames)[0]).toEqual([
+            'Connect',
+            '❯ ○ Linear',
+            '  ○ Slack',
+            '↑↓ move · space pick · enter continue · esc skip',
+        ]);
         expect(result.stderr).toContain('Nothing is connected yet. Modem reads what your customers say from these.');
         expect(result.stderr).toContain('Connect: Slack\n');
         expect(result.stderr).toContain('✓ Slack is connected.');
@@ -604,6 +615,6 @@ describe('modem init: names the server supplies', () => {
         const drawn = [...harness.io.frames.flat(), result.stderr].join('\n');
         expect(drawn.replaceAll('\n', '').match(/\p{Cc}|\p{Cf}/gu)).toBeNull();
         expect(drawn).not.toMatch(/^Step 9 of 9/mu);
-        expect(harness.io.frames[0]?.[1]).toContain('❯ ○ Linear Evil\\u001b]0;owned');
+        expect(listFrames(harness.io.frames)[0]?.[1]).toContain('❯ ○ Linear Evil\\u001b]0;owned');
     });
 });

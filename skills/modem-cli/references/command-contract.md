@@ -211,7 +211,7 @@ A call to a tool that is not `read`, sent and never answered, is not retryable a
 
 ## MCP server registration
 
-`modem mcp install`, `uninstall` and `status` report `host`, `scope`, `path`, `url`, `changed` and `state`. `status` without `--scope` reports both scopes under `installations`.
+`modem mcp install`, `uninstall` and `status` report `host`, `scope`, `path`, `url`, `changed` and `state`. `status` without `--scope` reports both scopes under `installations`, and without `--host` reports every host's scopes under `hosts`. Always pass `--host` and `--scope` to `install`, and a slug to `integrations connect`: only a person at a terminal may leave them out.
 
 | `state`         | Meaning                                                              |
 | --------------- | -------------------------------------------------------------------- |

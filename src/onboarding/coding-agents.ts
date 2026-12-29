@@ -6,6 +6,7 @@ import type { CliIo } from '../core/cli-io.ts';
 import { resolveHomeDirectory } from '../core/home-directory.ts';
 import { inspectMcpHost, type McpHost, type McpHostEntryState } from '../mcp/host-config.ts';
 import type { ChecklistItem } from '../output/checklist-prompt.ts';
+import { nameCodingAgent } from './agent-names.ts';
 
 /**
  * What the interactive setup offers for each coding agent.
@@ -15,23 +16,9 @@ import type { ChecklistItem } from '../output/checklist-prompt.ts';
  * it is shown as done, and something the CLI did not write there is offered but never suggested.
  */
 
-const AGENT_NAMES = {
-    claude: 'Claude Code',
-    codex: 'Codex',
-    cursor: 'Cursor',
-    gemini: 'Gemini CLI',
-    // `.agents/skills` is the folder several agents share, not one agent.
-    agents: 'Other agents',
-} satisfies Record<SkillHost, string>;
-
 /** The order the setup lists agents in: by name, with the shared folder last. */
 const SKILL_HOST_ORDER: readonly SkillHost[] = ['claude', 'codex', 'cursor', 'gemini', 'agents'];
 const MCP_HOST_ORDER: readonly McpHost[] = ['claude', 'codex', 'cursor'];
-
-/** The name a person knows a host by. */
-export function nameCodingAgent(host: SkillHost): string {
-    return AGENT_NAMES[host];
-}
 
 /** One row per place the skill can be installed for this person; none when there is no home directory. */
 export async function listSkillChoices(dependencies: CliCommandDependencies): Promise<ChecklistItem[]> {
@@ -40,7 +27,7 @@ export async function listSkillChoices(dependencies: CliCommandDependencies): Pr
         const installation = await inspectSkillInstallation('user', host, dependencies);
         if (installation.path === null) continue;
         const isFound = await pathExists(dependencies.io, path.dirname(path.dirname(installation.path)));
-        const base = { value: host, label: AGENT_NAMES[host] };
+        const base = { value: host, label: nameCodingAgent(host) };
         const found = host === 'agents' ? '~/.agents/skills' : isFound ? 'found' : 'not found';
         switch (installation.status) {
             case 'linked':
@@ -78,7 +65,7 @@ export async function listMcpChoices(io: CliIo, mcpUrl: URL): Promise<ChecklistI
             continue;
         }
         const isFound = home !== undefined && (await pathExists(io, path.join(home, `.${host}`)));
-        const base = { value: host, label: AGENT_NAMES[host] };
+        const base = { value: host, label: nameCodingAgent(host) };
         switch (state) {
             case 'installed':
                 items.push({ ...base, done: true, note: 'registered' });

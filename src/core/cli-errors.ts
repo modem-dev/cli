@@ -258,3 +258,14 @@ const mutationOutcomeDetailsSchema = z.object({
     request_status: z.number().optional(),
     idempotency_key: z.string().optional(),
 });
+
+/**
+ * The usage error for an argument or option a command needs and was not given, with the same code and
+ * recovery as the parser's own. For input a person at a terminal may leave out, which the parser cannot require.
+ */
+export function createMissingInput(message: string, kind: 'argument' | 'option', helpArgv: readonly string[]): CliExit {
+    return new CliExit(message, 3, {
+        code: kind === 'argument' ? 'CLI_ARGUMENT_REQUIRED' : 'CLI_OPTION_REQUIRED',
+        nextStep: { action: 'show_help', argv: [...helpArgv] },
+    });
+}

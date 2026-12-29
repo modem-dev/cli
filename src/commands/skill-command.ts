@@ -2,11 +2,15 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { type Command, InvalidArgumentError } from 'commander';
 import { z } from 'zod';
+import { canAskPerson } from '../core/agent-environment.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
+import { CliExit, createAppliedLocalStateOutputFailure, createMissingInput } from '../core/cli-errors.ts';
 import type { CliPathState } from '../core/cli-io.ts';
 import { requireHomeDirectory, resolveHomeDirectory } from '../core/home-directory.ts';
+import { nameCodingAgent } from '../onboarding/agent-names.ts';
 import { writeCommandPayload } from '../output/command-output.ts';
+import { renderMarkedRows, type MarkedRow } from '../output/marked-rows.ts';
+import { chooseMarks } from '../output/marks.ts';
 import { addCommandOutputOptions, type CommandOutputOptions } from '../output/output-options.ts';
 import { MODEM_CLI_SKILL_PATH, MODEM_CLI_VERSION } from '../package-assets.ts';
 import { recordOnboardingEvent, toTelemetryHost } from '../telemetry/onboarding-telemetry.ts';
@@ -27,13 +31,24 @@ const skillHostDirectoryNames = {
 } satisfies Readonly<Record<SkillHost, string>>;
 const DEFAULT_SKILL_HOST: SkillHost = 'agents';
 
+/** How `skill status` words each state for a person. */
+const SKILL_STATUS_WORDS: Readonly<Record<SkillInstallStatus, string>> = {
+    missing: 'not installed',
+    copied: 'installed',
+    linked: 'linked',
+    outdated_copy: 'outdated',
+    stale_link: 'a link to something else',
+    conflict: 'something else is at that path',
+};
+
 /** How `skill install` puts the skill in place: a copy of the bundled files (the default) or a link to them. */
 export type SkillInstallMethod = 'copy' | 'link';
 
 interface SkillInstallOptions extends CommandOutputOptions {
-    readonly scope: SkillInstallScope;
+    /** Left out only by a person at a terminal, who is then asked which coding agents to install for. */
+    readonly scope?: SkillInstallScope;
     /** One host, or several from a comma-separated `--host`, each named once. */
-    readonly host: readonly SkillHost[];
+    readonly host?: readonly SkillHost[];
     readonly link?: boolean;
 }
 
@@ -42,8 +57,14 @@ interface SkillUninstallOptions extends CommandOutputOptions {
     readonly host: SkillHost;
 }
 
+/**
+ * Asks a person at a terminal which coding agents to install the skill for, and installs it. Passed in, because
+ * the setup step that does it is built on this module's own install.
+ */
+type AskWhichAgents = (dependencies: CliCommandDependencies) => Promise<void>;
+
 /** Registers canonical skill path, installation status, and safe copy or link installation commands. */
-export function registerSkillCommand(program: Command, dependencies: CliCommandDependencies): void {
+export function registerSkillCommand(program: Command, dependencies: CliCommandDependencies, askWhichAgents: AskWhichAgents): void {
     const skill = program.command('skill').description('Locate or install the bundled Modem CLI agent skill');
     skill.action(() => skill.outputHelp());
 
@@ -68,6 +89,14 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
         async (options: CommandOutputOptions) => {
             await writeCommandPayload(dependencies.io, {
                 payload: await createSkillStatusReport(dependencies),
+                renderText: (report) =>
+                    [
+                        'Modem skill',
+                        '',
+                        ...renderMarkedRows(listSkillStatusRows(report.hosts), chooseMarks(dependencies.io.platform)),
+                        '',
+                        `Bundled with this CLI: ${report.canonical_path}`,
+                    ].join('\n'),
                 meta: { operation_id: 'skill.status' },
                 format: options.format,
                 jq: options.jq,
@@ -79,13 +108,11 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
         skill
             .command('install')
             .description('Copy the bundled skill into a standard agent skill directory; run it again after a CLI upgrade')
-            .requiredOption('--scope <scope>', 'project or user', parseSkillScope)
-            .option('--host <hosts>', 'agents, claude, codex, cursor, or gemini; several with commas', parseSkillHosts, [
-                DEFAULT_SKILL_HOST,
-            ])
+            .option('--scope <scope>', 'project or user; required unless a person at a terminal leaves out --host too', parseSkillScope)
+            .option('--host <hosts>', 'agents (the default), claude, codex, cursor, or gemini; several with commas', parseSkillHosts)
             .option('--link', 'link to the bundled skill instead of copying it; the link breaks when the package moves'),
     ).action(async (options: SkillInstallOptions) => {
-        await runSkillInstallCommand(options, dependencies);
+        await runSkillInstallCommand(options, dependencies, askWhichAgents);
     });
 
     addCommandOutputOptions(
@@ -182,6 +209,28 @@ async function uninstallBundledSkill(
     return { removed: true, status: 'missing', host, path: installPath };
 }
 
+type SkillInstallation = Awaited<ReturnType<typeof inspectSkillInstallation>>;
+
+/** One row per coding agent: where it has the skill, and whether a copy there needs attention. */
+function listSkillStatusRows(hosts: Readonly<Record<string, Readonly<Record<SkillInstallScope, SkillInstallation>>>>): MarkedRow[] {
+    // Named agents first, as the setup lists them; the shared folder other agents read comes last.
+    return [...skillHosts.filter((host) => host !== 'agents'), 'agents' as const].map((host): MarkedRow => {
+        const found = (['user', 'project'] as const).flatMap((scope) => {
+            const installation = hosts[host]?.[scope];
+            if (installation === undefined || installation.status === 'missing' || installation.status === 'unavailable') return [];
+            return [{ scope, status: installation.status }];
+        });
+        const label = nameCodingAgent(host);
+        if (found.length === 0) return { state: 'open', label, value: ['not installed'] };
+        const isCurrent = (status: SkillInstallStatus): boolean => status === 'copied' || status === 'linked';
+        return {
+            state: found.every((entry) => isCurrent(entry.status)) ? 'done' : 'problem',
+            label,
+            value: found.map((entry) => `${entry.scope}: ${SKILL_STATUS_WORDS[entry.status]}`),
+        };
+    });
+}
+
 /** Returns the canonical skill location and every host's state; `installations` repeats the default host under a stable name. */
 async function createSkillStatusReport(dependencies: CliCommandDependencies) {
     const hosts = Object.fromEntries(
@@ -203,9 +252,21 @@ async function createSkillStatusReport(dependencies: CliCommandDependencies) {
 }
 
 /** Runs `skill install` and writes its result; a result that cannot be written still reports what changed. */
-async function runSkillInstallCommand(options: SkillInstallOptions, dependencies: CliCommandDependencies): Promise<void> {
+async function runSkillInstallCommand(
+    options: SkillInstallOptions,
+    dependencies: CliCommandDependencies,
+    askWhichAgents: AskWhichAgents,
+): Promise<void> {
+    if (options.scope === undefined) {
+        // Never a default scope: it would write into whatever directory the command ran in.
+        if (options.host !== undefined || options.link === true || !canAskPerson(dependencies.io, options.format)) {
+            throw createMissingInput("required option '--scope <scope>' not specified", 'option', ['modem', 'skill', 'install', '--help']);
+        }
+        await askWhichAgents(dependencies);
+        return;
+    }
     const results: SkillInstallResult[] = [];
-    for (const host of options.host) {
+    for (const host of options.host ?? [DEFAULT_SKILL_HOST]) {
         results.push(await installBundledSkill(options.scope, host, options.link === true ? 'link' : 'copy', dependencies));
     }
     const [first] = results;

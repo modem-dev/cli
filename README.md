@@ -91,7 +91,8 @@ modem integrations connect slack
 ```
 
 An organization admin connects it in the browser. The command prints the link and waits until Modem reports the
-integration connected; `--no-wait` returns the link at once.
+integration connected; `--no-wait` returns the link at once. On a terminal, `modem integrations connect` with no
+name lists the ones you can connect.
 
 ## Ask the Modem agent and use MCP tools
 
@@ -122,6 +123,8 @@ modem mcp install --host cursor --scope user
 modem mcp install --host codex --scope user       # Codex has user scope only
 modem skill install --host claude --scope user    # or agents, codex, cursor, gemini
 modem skill install --host claude,cursor --scope user
+modem skill install                               # on a terminal: pick from the agents found
+modem mcp install                                 # the same, for the MCP server
 ```
 
 `mcp install` writes only the server's URL to the host's configuration; the host signs in by itself. For Claude
