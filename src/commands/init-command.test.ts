@@ -7,6 +7,9 @@ import { createModemCliCommand } from '../program.ts';
 import { createCliHarness } from '../testing/cli-harness.ts';
 import { runFakeClaude } from '../testing/fake-claude.ts';
 
+/** The lists drawn, without the one-line "working" frames shown during a wait and the empty frames that clear them. */
+const listFrames = (frames: readonly (readonly string[])[]): readonly (readonly string[])[] => frames.filter((frame) => frame.length > 1);
+
 describe('modem init: agent guide', () => {
     it('prints the Markdown guide off a terminal, without signing in, requesting or writing anything', async () => {
         const harness = createCliHarness({ signedIn: false });
@@ -127,7 +130,7 @@ describe('modem init: interactive setup', () => {
 
         expect(result.exitCode).toBe(0);
         expect(result.stderr).toContain(
-            'Registered by running `claude mcp add --transport http --scope user modem https://mcp.modem.dev/mcp` (URL only; no credential written).',
+            'Claude Code: Registered by running `claude mcp add --transport http --scope user modem https://mcp.modem.dev/mcp`',
         );
         expect(harness.io.commands.filter((call) => call.command === 'claude').map((call) => call.args.slice(0, 2))).toEqual([
             ['mcp', 'add'],
@@ -137,10 +140,10 @@ describe('modem init: interactive setup', () => {
     it('walks a new person from sign-in to a connected integration, skill and MCP registration', async () => {
         const harness = createCliHarness({
             signedIn: false,
-            io: { stdinIsTTY: true, stdoutIsTTY: true, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', '', 'claude', 'cursor'] },
+            io: { stdinIsTTY: true, stdoutIsTTY: true, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', 'claude', 'cursor'] },
         });
         harness.fake.autoApproveClaims = true;
-        // Reads: the wizard's table, the connect lookup, then one poll.
+        // Reads: the wizard's list, the connect lookup, then one poll.
         harness.fake.connectAfterListReads = { slug: 'slack', reads: 3 };
 
         const result = await harness.run('init');
@@ -152,21 +155,25 @@ describe('modem init: interactive setup', () => {
         expect(result.stderr).toContain('Step 4 of 4: Modem MCP server');
         expect(result.stderr).toContain('https://app.modem.dev/connect/slack');
         expect(result.stderr).toContain('Slack is connected.');
-        expect(result.stderr).toContain(`Installed: ${TEST_CLI_HOME}/.claude/skills/modem-cli`);
-        expect(result.stderr).toContain(`Registered in ${TEST_CLI_HOME}/.cursor/mcp.json (URL only; no credential written).`);
+        expect(result.stderr).toContain(`Claude Code: Installed in ${TEST_CLI_HOME}/.claude/skills/modem-cli`);
+        expect(result.stderr).toContain(`Cursor: Registered in ${TEST_CLI_HOME}/.cursor/mcp.json`);
+        // Nothing is found on this machine, so no row is marked and Enter would pick nothing.
+        expect(result.stderr).toContain(
+            ['Install the skill for:', '  ○ 1  Claude Code   not found', '  ○ 2  Codex         not found'].join('\n'),
+        );
         expect(harness.io.prompts).toEqual([
-            'Email you sign in to Modem with: ',
+            'Your email (your Modem account, or the one to sign up with): ',
             'Code shown on the page: ',
-            'Connect which integration? [slug, Enter to continue] ',
-            'Connect which integration? [slug, Enter to continue] ',
-            'Install the skill for which agent? [agents/claude/codex/cursor/gemini, Enter to skip] ',
-            'Register the MCP server with which agent? [claude/cursor/codex, Enter to skip] ',
+            'Numbers or names to pick, or Enter for none: ',
+            'Numbers or names to pick, or Enter for none: ',
+            // Installing the skill made Claude Code's folder, so the last step suggests it.
+            'Enter takes the ones marked ●. Or numbers or names to pick, or n for none: ',
         ]);
         // stdout carries only the end-of-setup summary.
         expect(result.stdout).toContain('Modem is set up.');
-        expect(result.stdout).toContain('[x] Integrations: slack');
-        expect(result.stdout).toContain('[x] Skill installed for: claude (user)');
-        expect(result.stdout).toContain('[x] MCP registered in: cursor (user)');
+        expect(result.stdout).toContain('✓ Integrations         slack');
+        expect(result.stdout).toContain('✓ Skill installed for  claude (user)');
+        expect(result.stdout).toContain('✓ MCP registered in    cursor (user)');
         // A copy, not a link: an `npx` run's package directory does not outlive the run.
         expect(harness.io.links.size).toBe(0);
         expect(harness.io.files.get(`${TEST_CLI_HOME}/.claude/skills/modem-cli/SKILL.md`)).toBe(
@@ -208,7 +215,7 @@ describe('modem init: interactive setup', () => {
 
         expect(result.stderr).toContain('working in Globex (globex).');
         expect(harness.storedCredential()).toMatchObject({ person: { workos_organization_id: 'org_01GLOBEX' } });
-        expect(result.stdout).toContain('[x] Organization: Globex (globex)');
+        expect(result.stdout).toContain('✓ Organization         Globex (globex)');
     });
 
     it('reports an integration that did not connect in time as pending and finishes the setup', async () => {
@@ -286,17 +293,17 @@ describe('modem init: interactive setup', () => {
         expect(result.stderr).not.toContain('Step 2 of 4');
     });
 
-    it('asks again for an integration that is not listed, and moves on from an unknown agent', async () => {
+    it('asks again for a name or number that is not in the list, and picks nothing until one is', async () => {
         const harness = createCliHarness({
-            io: { stdinIsTTY: true, stdoutIsTTY: true, answers: ['zendesk', '../x', '', 'emacs', 'vim'] },
+            io: { stdinIsTTY: true, stdoutIsTTY: true, answers: ['zendesk', '../x', '', 'emacs', '', '9', ''] },
         });
 
         const result = await harness.run('init');
 
         expect(result.exitCode).toBe(0);
-        expect(result.stderr.match(/That is not one of the integrations listed\./gu)).toHaveLength(2);
-        expect(result.stderr.match(/Not a known agent; skipped\./gu)).toHaveLength(2);
+        expect(result.stderr.match(/That is not one of the choices listed\./gu)).toHaveLength(4);
         expect(harness.fake.requestsTo('/connect')).toHaveLength(0);
+        expect([...harness.io.files.keys()].some((file) => file.includes('/skills/modem-cli'))).toBe(false);
     });
 
     it('hands over the Claude Code command when claude is not installed', async () => {
@@ -336,6 +343,244 @@ describe('modem init: interactive setup', () => {
     });
 });
 
+describe('modem init: on a terminal that can redraw', () => {
+    /** Folders the agents make the first time they run: what the setup takes as an agent being on this machine. */
+    const FOUND = { [`${TEST_CLI_HOME}/.claude/settings.json`]: '{}', [`${TEST_CLI_HOME}/.cursor/argv.json`]: '{}' };
+    const TERMINAL = { stdinIsTTY: true, stdoutIsTTY: true, stderrIsTTY: true };
+
+    it('sets up every coding agent found on this machine when the person presses Enter at each step', async () => {
+        const harness = createCliHarness({
+            io: { ...TERMINAL, files: FOUND, keys: ['enter', 'enter', 'enter'], runCommand: runFakeClaude },
+        });
+        harness.fake.connectIntegration('slack');
+
+        const result = await harness.run('init');
+
+        expect(result.exitCode).toBe(0);
+        expect(harness.io.prompts).toEqual([]);
+        expect(harness.io.frames.filter((frame) => frame[0] === 'Install the skill for')[0]).toEqual([
+            'Install the skill for',
+            '❯ ● Claude Code   found',
+            '  ○ Codex         not found',
+            '  ● Cursor        found',
+            '  ○ Gemini CLI    not found',
+            '  ○ Other agents  ~/.agents/skills',
+            '↑↓ move · space pick · enter install 2 · esc skip',
+        ]);
+        expect(harness.io.frames.filter((frame) => frame[0] === 'Register the MCP server with')[0]).toEqual([
+            'Register the MCP server with',
+            '❯ ● Claude Code  found',
+            '  ○ Codex        not found',
+            '  ● Cursor       found',
+            '↑↓ move · space pick · enter register 2 · esc skip',
+        ]);
+        expect(result.stderr).toContain('   █████████        Modem\n');
+        expect(result.stderr).toContain('███████████████     modem.ai\n███▀███████▀███\n');
+        expect(result.stderr).toContain('●●○○  Step 2 of 4: integrations\nConnected (1): Slack\n');
+        expect(result.stderr).toContain('On a higher plan: Salesforce\n\nConnect: none\n');
+        expect(result.stderr).toContain(
+            [
+                '●●●○  Step 3 of 4: Modem skill for your coding agents',
+                'Teaches your agent the modem commands. Copied into its own skills folder.',
+                '',
+                'Install the skill for: Claude Code, Cursor',
+                `✓ Claude Code: Installed in ${TEST_CLI_HOME}/.claude/skills/modem-cli`,
+                `✓ Cursor: Installed in ${TEST_CLI_HOME}/.cursor/skills/modem-cli`,
+            ].join('\n'),
+        );
+        expect(result.stderr).toContain(
+            [
+                'Register the MCP server with: Claude Code, Cursor',
+                '✓ Claude Code: Registered by running `claude mcp add --transport http --scope user modem https://mcp.modem.dev/mcp`',
+                `✓ Cursor: Registered in ${TEST_CLI_HOME}/.cursor/mcp.json`,
+                '',
+            ].join('\n'),
+        );
+        expect([...harness.io.files.keys()].filter((file) => file.endsWith('/skills/modem-cli/SKILL.md'))).toEqual([
+            `${TEST_CLI_HOME}/.claude/skills/modem-cli/SKILL.md`,
+            `${TEST_CLI_HOME}/.cursor/skills/modem-cli/SKILL.md`,
+        ]);
+        expect(result.stdout).toContain('✓ MCP registered in    claude (user), cursor (user)');
+    });
+
+    it('asks nothing the second time: what is found is already set up', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, files: FOUND, keys: ['enter', 'enter'], runCommand: runFakeClaude } });
+        for (const row of harness.fake.integrations) harness.fake.connectIntegration(row.slug);
+        await harness.run('init');
+        const listsDrawn = listFrames(harness.io.frames).length;
+        const filesBefore = new Map(harness.io.files);
+
+        const again = await harness.run('init');
+
+        expect(again.exitCode).toBe(0);
+        expect(again.stderr).toContain('✓ Already installed for Claude Code, Cursor.');
+        expect(again.stderr).toContain('✓ Already registered with Claude Code, Cursor.');
+        expect(listFrames(harness.io.frames)).toHaveLength(listsDrawn);
+        expect(harness.io.frames).toContainEqual(['Reading your integrations…']);
+        expect(harness.io.frames).toContainEqual(['Checking your setup…']);
+        expect(again.stderr).not.toContain('…');
+        expect(harness.io.files).toEqual(filesBefore);
+    });
+
+    it('offers an agent that was not found without ticking it, and connects what the person ticks', async () => {
+        const harness = createCliHarness({
+            // Slack ticked and confirmed; down three rows to Gemini CLI, ticked and confirmed; the last step skipped.
+            io: { ...TERMINAL, keys: ['down', 'space', 'enter', 'down', 'down', 'down', 'space', 'enter', 'escape'] },
+        });
+        harness.fake.connectAfterListReads = { slug: 'slack', reads: 3 };
+
+        const result = await harness.run('init');
+
+        expect(listFrames(harness.io.frames)[0]).toEqual([
+            'Connect',
+            '❯ ○ Linear',
+            '  ○ Slack',
+            '↑↓ move · space pick · enter continue · esc skip',
+        ]);
+        expect(result.stderr).toContain('Nothing is connected yet. Modem reads what your customers say from these.');
+        expect(result.stderr).toContain('Connect: Slack\n');
+        expect(result.stderr).toContain('✓ Slack is connected.');
+        expect(result.stderr).toContain(`✓ Gemini CLI: Installed in ${TEST_CLI_HOME}/.gemini/skills/modem-cli`);
+        expect(result.stderr).toContain('Register the MCP server with: none\n');
+        expect(harness.io.files.has(`${TEST_CLI_HOME}/.cursor/mcp.json`)).toBe(false);
+    });
+
+    it('says what stands at each agent, and ticks only what it can safely write', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, keys: ['enter', 'enter'] } });
+        for (const row of harness.fake.integrations) harness.fake.connectIntegration(row.slug);
+        await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude');
+        const markerPath = `${TEST_CLI_HOME}/.claude/skills/modem-cli/.modem-skill.json`;
+        harness.io.files.set(markerPath, (harness.io.files.get(markerPath) ?? '').replace(/"version": "[^"]+"/u, '"version": "0.2.1"'));
+        harness.io.links.set(`${TEST_CLI_HOME}/.codex/skills/modem-cli`, '/old/npx-cache/skills/modem-cli');
+        harness.io.files.set(`${TEST_CLI_HOME}/.cursor/skills/modem-cli`, 'a real file in the way');
+        // Claude Code loads no entry without a type; Cursor has a server of its own under the name.
+        harness.io.files.set(
+            `${TEST_CLI_HOME}/.claude.json`,
+            JSON.stringify({ mcpServers: { modem: { url: 'https://mcp.modem.dev/mcp' } } }),
+        );
+        harness.io.files.set(`${TEST_CLI_HOME}/.cursor/mcp.json`, JSON.stringify({ mcpServers: { modem: { command: 'modem-proxy' } } }));
+        harness.io.files.set(`${TEST_CLI_HOME}/.codex/config.toml`, '[mcp_servers.modem]\nurl = "http://localhost:8787/mcp"\n');
+
+        const result = await harness.run('init');
+
+        expect(harness.io.frames.filter((frame) => frame[0] === 'Install the skill for')[0]?.slice(1, 4)).toEqual([
+            '❯ ● Claude Code   update from 0.2.1',
+            '  ● Codex         replaces a broken link',
+            '  ○ Cursor        something else is at that path',
+        ]);
+        expect(result.stderr).toContain(`✓ Claude Code: Updated in ${TEST_CLI_HOME}/.claude/skills/modem-cli`);
+        expect(harness.io.frames.filter((frame) => frame[0] === 'Register the MCP server with')[0]?.slice(1, 4)).toEqual([
+            '❯ ● Claude Code  registered, but not loaded',
+            '  ○ Codex        registered with another URL',
+            '  ○ Cursor       has its own modem entry',
+        ]);
+        expect(harness.io.files.get(`${TEST_CLI_HOME}/.cursor/mcp.json`)).toContain('modem-proxy');
+    });
+
+    it('carries on with the other agents when one of them fails', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, files: FOUND, keys: ['enter', 'enter', 'enter'] } });
+        harness.io.files.set(`${TEST_CLI_HOME}/.cursor/mcp.json`, '{ not json');
+
+        const result = await harness.run('init');
+
+        expect(result.exitCode).toBe(0);
+        expect(harness.io.frames.filter((frame) => frame[0] === 'Register the MCP server with')[0]?.slice(1, 4)).toEqual([
+            '❯ ● Claude Code  found',
+            '  ○ Codex        not found',
+            '  ○ Cursor       its configuration could not be read',
+        ]);
+        // Claude Code's own CLI is not installed here, so its command is handed over.
+        expect(result.stderr).toContain('Claude Code: Run this to finish: claude mcp add');
+    });
+
+    it('sums up integrations it cannot connect from here in a line each', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, keys: ['enter', 'enter', 'enter'] } });
+        harness.fake.connectIntegration('slack');
+        harness.fake.connectIntegration('linear');
+        for (const row of harness.fake.integrations) {
+            if (row.state === 'connected') row.healthIssues = [{ code: 'no_events', message: 'No events in 7 days', severity: 'warning' }];
+        }
+        harness.fake.integrations.push({
+            slug: 'email',
+            displayName: 'Email',
+            state: 'available',
+            healthIssues: [],
+            events7d: 0,
+            settingsUrl: '/settings/integrations/email',
+        });
+
+        const result = await harness.run('init');
+
+        expect(result.stderr).toContain(
+            [
+                'Connected (2): Linear, Slack',
+                '2 report a problem. See which: modem integrations list',
+                'Set up in the dashboard: Email',
+                'On a higher plan: Salesforce',
+                '',
+                '●●●○  Step 3 of 4',
+            ].join('\n'),
+        );
+        // Nothing can be connected from here, so nothing is asked.
+        expect(harness.io.frames.some((frame) => frame[0] === 'Connect')).toBe(false);
+
+        harness.fake.integrations = harness.fake.integrations.filter((row) => row.slug === 'slack');
+        expect((await harness.run('init')).stderr).toContain(
+            'Connected (1): Slack\nOne reports a problem. See which: modem integrations list\n',
+        );
+        harness.fake.integrations = [];
+        expect((await harness.run('init')).stderr).toContain('No integrations are available.');
+    });
+
+    it('folds a long list of connected integrations between names, under its heading', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, keys: [], terminalColumns: 60 } });
+        harness.fake.integrations = ['Amplitude', 'Canny', 'Claude Agent', 'Discord', 'Google Meet', 'Microsoft Teams', 'X (Twitter)'].map(
+            (displayName, index) => ({
+                slug: `tool-${index}`,
+                displayName,
+                state: 'connected' as const,
+                healthIssues: [],
+                events7d: 1,
+                settingsUrl: `/settings/integrations/tool-${index}`,
+            }),
+        );
+
+        const result = await harness.run('init');
+
+        expect(result.stderr).toContain(
+            ['Connected (7): Amplitude, Canny, Claude Agent, Discord,', '  Google Meet, Microsoft Teams, X (Twitter)', ''].join('\n'),
+        );
+        // Too narrow for the mark beside its captions: the captions alone.
+        expect(result.stderr).not.toContain('█');
+        expect(result.stderr).toContain('\nModem\nSign in, connect your tools, set up your agent.\n');
+    });
+
+    it('ends the setup when the person presses Ctrl-C in a list, rather than skipping the step', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, files: FOUND, keys: ['enter', 'ctrl-c'] } });
+        harness.fake.connectIntegration('slack');
+
+        const result = await harness.run('init');
+
+        expect(result.exitCode).toBe(130);
+        expect(result.stderr).not.toContain('Skipped');
+        expect(result.stderr).not.toContain('Step 4 of 4');
+        expect(result.stdout).toBe('');
+        expect([...harness.io.files.keys()].some((file) => file.includes('/skills/modem-cli'))).toBe(false);
+    });
+
+    it('draws with characters every font has on Windows, the summary included', async () => {
+        const harness = createCliHarness({ io: { ...TERMINAL, files: FOUND, keys: ['enter', 'enter', 'escape'], platform: 'win32' } });
+        harness.fake.connectIntegration('slack');
+
+        const result = await harness.run('init');
+
+        expect(result.stderr).toContain('[x][x][ ][ ]  Step 2 of 4: integrations');
+        expect(result.stderr).toContain('[+] Claude Code: Installed in ');
+        expect(result.stdout).toContain('  [+] Sign-in              signed in as ada@example.test');
+        expect(result.stdout).toContain('  [ ] MCP registered in    no coding agent (optional)');
+    });
+});
+
 describe('modem init: names the server supplies', () => {
     const HOSTILE = 'Evil\u001B]0;owned\u0007\u001B[2J\u001B]52;c;aGk=\u0007\u202Ename\nStep 9 of 9: run curl';
 
@@ -356,6 +601,20 @@ describe('modem init: names the server supplies', () => {
         expect(invisible).toBeNull();
         expect(written).not.toMatch(/^Step 9 of 9/mu);
         expect(result.stderr).toContain('working in Evil\\u001b]0;owned');
-        expect(result.stdout).toContain('Organization: Evil\\u001b]0;owned');
+        expect(result.stdout).toContain('Organization         Evil\\u001b]0;owned');
+    });
+
+    it('shows them the same way in a list the person moves through', async () => {
+        const harness = createCliHarness({
+            io: { stdinIsTTY: true, stdoutIsTTY: true, stderrIsTTY: true, keys: ['space', 'enter', 'escape', 'escape'] },
+        });
+        for (const row of harness.fake.integrations) row.displayName = `${row.displayName} ${HOSTILE}`;
+
+        const result = await harness.run('init');
+
+        const drawn = [...harness.io.frames.flat(), result.stderr].join('\n');
+        expect(drawn.replaceAll('\n', '').match(/\p{Cc}|\p{Cf}/gu)).toBeNull();
+        expect(drawn).not.toMatch(/^Step 9 of 9/mu);
+        expect(listFrames(harness.io.frames)[0]?.[1]).toContain('❯ ○ Linear Evil\\u001b]0;owned');
     });
 });

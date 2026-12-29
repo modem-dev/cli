@@ -2,6 +2,33 @@
 
 Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the minor version.
 
+## Unreleased
+
+- On a terminal, three commands ask instead of failing when you leave out what to act on: `modem integrations
+  connect` lists the integrations you can connect, and `modem skill install` and `modem mcp install` list the
+  coding agents found on this machine, ticked. Anywhere else, and with `--json`, they fail as before.
+- `modem mcp status` no longer needs `--host`: without it, it reports every coding agent under `hosts`.
+- `modem integrations list`, `modem skill status` and `modem mcp status` print a line per row with a mark, as
+  `modem status` does. The integrations list puts what reports a problem first and says once how to connect
+  one. Text output only; `--json` is unchanged.
+- `modem init` shows a line while it waits on the network.
+- `modem skill install --host` takes several agents separated by commas, and the result then lists them under
+  `installations`. `modem status` gives one command for every outdated skill copy in a scope, not one per agent.
+- `modem init` on a terminal asks with lists instead of typed names. Each step opens with its suggestion ticked,
+  so Enter accepts it: arrow keys move, space changes a row, Esc skips the step, and a long list narrows as you
+  type. The skill and MCP steps tick every coding agent found on this machine and say which already have them;
+  when all of them do, the step asks nothing. Integrations already connected are summed up in a line instead
+  of a table.
+- Where a list cannot be drawn (`--interactive` off a terminal, or `TERM=dumb`), each step prints numbered rows
+  and reads one line: numbers or names, `n` for none, or an empty line for the rows marked as suggested. An
+  empty line used to skip the skill and MCP steps; answer `n` to skip them now. The integrations step asks
+  once instead of again after each connection. Input that ends still changes nothing.
+- `modem status` and the summary `modem init` ends with line up their values in a column, mark what is done,
+  not done and wrong apart (`✓`, `○`, `!`), fold a long list of integrations, and put each next command on a
+  line of its own. `--json` output is unchanged.
+- `modem auth login` and `modem init` say the email can be one to sign up with, not only an existing account's.
+- New environment variables read: `NO_COLOR` leaves color out of the lists; `TERM=dumb` turns them off.
+
 ## 0.3.2 - 2026-12-28
 
 - The README links to the source repository for the changelog, the agent guide, the command contract, issues and

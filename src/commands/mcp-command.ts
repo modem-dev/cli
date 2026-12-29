@@ -1,9 +1,9 @@
 import { InvalidArgumentError, type Command } from 'commander';
 import { z } from 'zod';
 import { resolveModemOrigins } from '../auth/cli-config.ts';
-import { detectAgentHost } from '../core/agent-environment.ts';
+import { canAskPerson, detectAgentHost } from '../core/agent-environment.ts';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { CliExit, createAppliedLocalStateOutputFailure } from '../core/cli-errors.ts';
+import { CliExit, createAppliedLocalStateOutputFailure, createMissingInput } from '../core/cli-errors.ts';
 import {
     inspectMcpHost,
     installMcpHost,
@@ -25,7 +25,12 @@ import {
     requireTool,
     type ToolEffect,
 } from '../mcp/tool-call.ts';
+import { nameCodingAgent } from '../onboarding/agent-names.ts';
+import { createSetupScreen } from '../onboarding/setup-screen.ts';
+import { registerMcpStep } from '../onboarding/setup-steps.ts';
 import type { CliProtocolObject } from '../output/cli-output.ts';
+import { renderMarkedRows, type MarkedRow } from '../output/marked-rows.ts';
+import { chooseMarks } from '../output/marks.ts';
 import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
 import { renderArgv, renderTextTable } from '../output/text-render.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
@@ -38,14 +43,21 @@ interface McpCallOptions extends CommandOutputOptions {
 }
 
 interface McpHostOptions extends CommandOutputOptions {
-    readonly host: McpHost;
-    readonly scope: McpInstallScope;
+    /** Both are left out only for `install`, by a person at a terminal, who is then asked which coding agents. */
+    readonly host?: McpHost;
+    readonly scope?: McpInstallScope;
     readonly print?: boolean;
 }
 
 interface McpStatusOptions extends CommandOutputOptions {
-    readonly host: McpHost;
+    readonly host?: McpHost;
     readonly scope?: McpInstallScope;
+}
+
+/** `mcp status` without `--host`: every host at every scope it has. */
+interface McpAllHostsReport {
+    readonly url: string;
+    readonly hosts: Readonly<Record<McpHost, McpHostScopesReport['installations']>>;
 }
 
 /** `mcp status` without `--scope`: one host at both scopes; null for a scope the host does not have (Codex project). */
@@ -145,9 +157,9 @@ To ask the Modem agent a question, \`modem ask\` is the direct path.
             mcpCommand
                 .command(action)
                 .description(descriptions[action])
-                .requiredOption('--host <host>', mcpHosts.join(', '), parseMcpHost)
-                // Required, as for `skill install`: a default would write into whatever directory the command ran in.
-                .requiredOption('--scope <scope>', 'project (this directory) or user (everywhere); Codex has user only', parseMcpScope)
+                .option('--host <host>', mcpHosts.join(', '), parseMcpHost)
+                // No default, as for `skill install`: one would write into whatever directory the command ran in.
+                .option('--scope <scope>', 'project (this directory) or user (everywhere); Codex has user only', parseMcpScope)
                 .option('--print', 'Claude Code user scope only: print the `claude mcp` command instead of running it')
                 .addHelpText(
                     'after',
@@ -158,13 +170,25 @@ the change goes through Claude's own CLI (\`claude mcp add\`, \`claude mcp remov
 listed in ran_argv, and the file is read again to confirm it. When \`claude\` is not on PATH, or with
 --print, nothing is run and the command is returned in manual_argv for you to run. Every other host
 and scope is a file this command edits; there --print is refused.
+--host and --scope are required, except that on a terminal \`mcp install\` alone lists the coding agents
+found on this machine and registers the server, at user scope, with the ones you pick.
 `,
                 ),
         ).action(async (options: McpHostOptions) => {
             const { io } = dependencies;
             const { mcpUrl } = resolveModemOrigins(io);
+            const { host, scope } = options;
+            if (host === undefined || scope === undefined) {
+                const isBare = host === undefined && scope === undefined && options.print !== true;
+                if (action === 'install' && isBare && canAskPerson(io, options.format)) {
+                    await registerMcpStep(dependencies, createSetupScreen(io));
+                    return;
+                }
+                const missing = host === undefined ? '--host <host>' : '--scope <scope>';
+                throw createMissingInput(`required option '${missing}' not specified`, 'option', ['modem', 'mcp', action, '--help']);
+            }
             const change = { install: installMcpHost, uninstall: uninstallMcpHost }[action];
-            const report = await change(io, options.host, options.scope, mcpUrl, { print: options.print === true });
+            const report = await change(io, host, scope, mcpUrl, { print: options.print === true });
             if (action === 'install' && report.changed) {
                 recordOnboardingEvent(dependencies, 'mcp_installed', { host: report.host, user_scope: report.scope === 'user' });
             }
@@ -181,23 +205,40 @@ and scope is a file this command edits; there --print is refused.
         mcpCommand
             .command('status')
             .description("Show whether the Modem MCP server is registered in a coding agent's configuration")
-            .requiredOption('--host <host>', mcpHosts.join(', '), parseMcpHost)
-            .option('--scope <scope>', 'project or user (default: report both, as `skill status` does)', parseMcpScope),
+            .option('--host <host>', `${mcpHosts.join(', ')} (default: report every one)`, parseMcpHost)
+            .option('--scope <scope>', 'project or user, with --host (default: report both, as `skill status` does)', parseMcpScope),
     ).action(async (options: McpStatusOptions) => {
         const { io } = dependencies;
         const { mcpUrl } = resolveModemOrigins(io);
+        const inspectScopes = async (host: McpHost): Promise<McpHostScopesReport['installations']> => {
+            const supported = listMcpHostScopes(host);
+            const inspect = (scope: McpInstallScope) => (supported.includes(scope) ? inspectMcpHost(io, host, scope, mcpUrl) : null);
+            return { project: await inspect('project'), user: await inspect('user') };
+        };
+        const { host } = options;
+        if (host === undefined) {
+            if (options.scope !== undefined) throw new CliExit('--scope needs --host', 3, { code: 'CLI_USAGE_ERROR' });
+            const payload: McpAllHostsReport = {
+                url: mcpUrl.toString(),
+                hosts: {
+                    claude: await inspectScopes('claude'),
+                    cursor: await inspectScopes('cursor'),
+                    codex: await inspectScopes('codex'),
+                },
+            };
+            const renderText = (report: McpAllHostsReport): string =>
+                [`Modem MCP server: ${report.url}`, '', ...renderMarkedRows(listMcpStatusRows(report), chooseMarks(io.platform))].join(
+                    '\n',
+                );
+            await writeCommandResult(io, { operationId: 'mcp.status', payload, renderText }, options);
+            return;
+        }
         if (options.scope !== undefined) {
-            const report = await inspectMcpHost(io, options.host, options.scope, mcpUrl);
+            const report = await inspectMcpHost(io, host, options.scope, mcpUrl);
             await writeCommandResult(io, { operationId: 'mcp.status', payload: report, renderText: renderHostReportText }, options);
             return;
         }
-        const supported = listMcpHostScopes(options.host);
-        const inspect = (scope: McpInstallScope) => (supported.includes(scope) ? inspectMcpHost(io, options.host, scope, mcpUrl) : null);
-        const payload: McpHostScopesReport = {
-            host: options.host,
-            url: mcpUrl.toString(),
-            installations: { project: await inspect('project'), user: await inspect('user') },
-        };
+        const payload: McpHostScopesReport = { host, url: mcpUrl.toString(), installations: await inspectScopes(host) };
         await writeCommandResult(io, { operationId: 'mcp.status', payload, renderText: renderHostScopesText }, options);
     });
 }
@@ -302,6 +343,23 @@ function renderHostReportText(report: McpHostReport): string {
     lines.push(`Server: ${report.url}`);
     if (report.note !== undefined) lines.push(report.note);
     return lines.join('\n');
+}
+
+/** One row per coding agent: the scopes the server is registered at, and whether an entry there needs attention. */
+function listMcpStatusRows(report: McpAllHostsReport): MarkedRow[] {
+    return mcpHosts.map((host): MarkedRow => {
+        const found = (['user', 'project'] as const).flatMap((scope) => {
+            const entry = report.hosts[host][scope];
+            return entry === null || entry.state === 'absent' ? [] : [{ scope, state: entry.state }];
+        });
+        const label = nameCodingAgent(host);
+        if (found.length === 0) return { state: 'open', label, value: ['not registered'] };
+        return {
+            state: found.every((entry) => entry.state === 'installed') ? 'done' : 'problem',
+            label,
+            value: found.map((entry) => `${entry.scope}: ${entry.state === 'installed' ? 'registered' : entry.state.replace('_', ' ')}`),
+        };
+    });
 }
 
 function renderHostScopesText(payload: McpHostScopesReport): string {

@@ -1,4 +1,4 @@
-import type { CliIo } from '../core/cli-io.ts';
+import type { CliIo, CliStyledLine, CliTerminal } from '../core/cli-io.ts';
 
 /** Columns between the tab stops a terminal uses by default. */
 const TAB_WIDTH = 8;
@@ -50,9 +50,29 @@ export function createTerminalSafeIo(io: CliIo): CliIo {
         isTerminal ? renderTerminalSafeText(text, { preserveLineFeeds: true }) : text;
     return {
         ...io,
+        terminal: io.terminal === undefined ? undefined : createTerminalSafeTerminal(io.terminal),
         promptLine: (question) => io.promptLine(forTerminal(io.stderrIsTTY, question)),
         writeStdout: (text) => io.writeStdout(forTerminal(io.stdoutIsTTY, text)),
         writeStderr: (text) => io.writeStderr(forTerminal(io.stderrIsTTY, text)),
+    };
+}
+
+/** The terminal with the text of every span made inert; the emphasis a span asks for is the CLI's own and is kept. */
+function createTerminalSafeTerminal(terminal: CliTerminal): CliTerminal {
+    const safe = (lines: readonly CliStyledLine[]): CliStyledLine[] =>
+        lines.map((line) => line.map((span) => ({ ...span, text: renderTerminalSafeText(span.text) })));
+    return {
+        get columns() {
+            return terminal.columns;
+        },
+        get rows() {
+            return terminal.rows;
+        },
+        print: (lines) => terminal.print(safe(lines)),
+        openFrame: () => {
+            const frame = terminal.openFrame();
+            return { ...frame, draw: (lines) => frame.draw(safe(lines)) };
+        },
     };
 }
 

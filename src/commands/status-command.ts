@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
 import type { CliCommandDependencies } from '../core/cli-dependencies.ts';
-import { collectSetupStatus, renderSetupStatusText } from '../onboarding/setup-status.ts';
+import { collectSetupStatus, createSetupStatusRenderer } from '../onboarding/setup-status.ts';
 import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
 import { recordOnboardingEvent } from '../telemetry/onboarding-telemetry.ts';
 
@@ -21,6 +21,10 @@ It exits non-zero only when the status itself could not be produced.
         const status = await collectSetupStatus(dependencies);
         // Sent only for a setup this machine saw start, and once: see `recordOnboardingEvent`.
         if (status.ready) recordOnboardingEvent(dependencies, 'setup_completed', { connected_count: status.integrations.connected.length });
-        await writeCommandResult(dependencies.io, { operationId: 'status', payload: status, renderText: renderSetupStatusText }, options);
+        await writeCommandResult(
+            dependencies.io,
+            { operationId: 'status', payload: status, renderText: createSetupStatusRenderer(dependencies.io) },
+            options,
+        );
     });
 }

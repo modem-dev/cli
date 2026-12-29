@@ -35,6 +35,12 @@ A person gets text and a program gets one JSON envelope, chosen by whether stdou
 
 Renderers also call `renderTerminalSafeText` where a server's text goes inside a line the CLI composes. That keeps it on one line and lets tables measure what is printed.
 
+### Lists a person moves through
+
+`modem init` draws lists that are redrawn in place and read one key at a time. That needs escape sequences, which the choke point above exists to stop, so they do not travel as text. `CliIo.terminal` is present when stdin and stderr are both a terminal that can redraw. A command gives it lines of spans, each a piece of text and at most one of three emphases (`bold`, `dim`, `accent`). `createTerminalSafeIo` escapes the text of every span, and only `src/output/terminal-frame.ts` turns an emphasis or a redraw into escape sequences. A command never writes one.
+
+`src/output/process-terminal.ts` holds the raw-mode key reading and gives the terminal back when a frame closes: on an answer, on a failure, and before Ctrl-C is raised as the interrupt the rest of the CLI already handles. `askChecklist` in `src/output/checklist-prompt.ts` is the one prompt built on it. Without `CliIo.terminal` it prints the same rows with numbers and reads a line, so every step works over a pipe and in tests with scripted answers.
+
 ### Redaction
 
 The CLI replaces only secrets it holds: the session's tokens, the API key, and the values of request headers whose names say they carry a credential. It does not redact fields by name, because that destroys real data (a topic about a password reset) and gives a false sense of safety.

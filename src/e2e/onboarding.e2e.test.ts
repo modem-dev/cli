@@ -229,24 +229,24 @@ describe('onboarding as a person', () => {
     it('the interactive setup signs in, connects an integration, installs the skill and registers MCP, then summarizes', async () => {
         const { fake } = world.server;
         fake.autoApproveClaims = true;
-        // Reads: the wizard's table, the connect lookup, then the first poll finds it connected.
+        // Reads: the wizard's list, the connect lookup, then the first poll finds it connected.
         fake.connectAfterListReads = { slug: 'slack', reads: 3 };
 
-        // Answers, one per line: the email; the code the page shows; connect slack; no more integrations; skill for claude; MCP for cursor.
+        // Answers, one per line: the email; the code the page shows; connect slack; skill for claude; MCP for cursor.
         const result = await world.run(['init', '--interactive', '--format', 'text'], {
-            stdin: `${EMAIL}\nBCDF-GHJK\nslack\n\nclaude\ncursor\n`,
+            stdin: `${EMAIL}\nBCDF-GHJK\nslack\nclaude\ncursor\n`,
         });
 
         expect(result.exitCode).toBe(0);
-        expect(result.stderr).toContain('To sign in to Modem, open this link, sign in, pick an organization and approve:');
+        expect(result.stderr).toContain('Open this link to sign in to Modem or create an account, then pick an organization and approve:');
         expect(result.stderr).toContain('Signed in as ada@example.test, working in Acme (acme).');
         expect(result.stderr).toContain(`${world.server.origin}/connect/slack`);
         expect(result.stderr).toContain('Slack is connected.');
         expect(result.stdout).toContain('Modem is set up.');
-        expect(result.stdout).toContain('[x] Sign-in: signed in as ada@example.test');
-        expect(result.stdout).toContain('[x] Integrations: slack');
-        expect(result.stdout).toContain('[x] Skill installed for: claude (user)');
-        expect(result.stdout).toContain('[x] MCP registered in: cursor (user)');
+        expect(result.stdout).toContain('✓ Sign-in              signed in as ada@example.test');
+        expect(result.stdout).toContain('✓ Integrations         slack');
+        expect(result.stdout).toContain('✓ Skill installed for  claude (user)');
+        expect(result.stdout).toContain('✓ MCP registered in    cursor (user)');
         expect(result.stdout).toContain('Try: modem ask');
         expect(JSON.parse(await readFile(path.join(world.home, '.cursor', 'mcp.json'), 'utf8'))).toEqual({
             mcpServers: { modem: { url: `${world.server.origin}/mcp` } },
@@ -262,8 +262,8 @@ describe('onboarding as a person', () => {
 
         await signIn();
         const table = await world.run(['integrations', 'list', '--format', 'text']);
-        expect(table.stdout).toContain('SLUG        NAME        STATE          DETAIL');
-        expect(table.stdout).toContain('modem integrations connect slack');
+        expect(table.stdout).toMatch(/^ {2}○ Slack +slack +not connected$/mu);
+        expect(table.stdout).toContain('Connect one: modem integrations connect <slug>');
     });
 });
 

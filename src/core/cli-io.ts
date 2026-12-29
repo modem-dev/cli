@@ -61,6 +61,43 @@ export interface CliUnwritableParent {
     readonly reason: 'not_a_directory' | 'not_writable';
 }
 
+/** One key a person pressed, as far as a prompt tells keys apart; `text` is anything printable. */
+export type CliKey =
+    | { readonly kind: 'up' | 'down' | 'enter' | 'space' | 'backspace' | 'escape' }
+    | { readonly kind: 'text'; readonly text: string };
+
+/** How a span of a drawn line is emphasized. `accent` is the one color; a terminal asked for none shows the text alone. */
+export type CliTextStyle = 'bold' | 'dim' | 'accent';
+
+/** Part of a drawn line: text, with at most one emphasis. */
+export interface CliStyledSpan {
+    readonly text: string;
+    readonly style?: CliTextStyle;
+}
+
+/** One line drawn on the terminal. It never holds a line feed. */
+export type CliStyledLine = readonly CliStyledSpan[];
+
+/** A block of lines a prompt redraws in place while stdin delivers single keys. */
+export interface CliLiveFrame {
+    /** Replaces what this frame drew before. A line wider than the terminal is cut, never wrapped. */
+    draw(lines: readonly CliStyledLine[]): void;
+    /** The next key pressed; undefined once input has ended. */
+    readKey(): Promise<CliKey | undefined>;
+    /** Leaves the last lines on screen and returns stdin to whole lines. Safe to call more than once. */
+    close(): void;
+}
+
+/** stderr as a terminal that shows emphasis and can be redrawn, with stdin as its keyboard. */
+export interface CliTerminal {
+    readonly columns: number;
+    readonly rows: number;
+    /** Writes lines that stay on screen. */
+    print(lines: readonly CliStyledLine[]): void;
+    /** Starts a frame; nothing else may write to the terminal until it is closed. */
+    openFrame(): CliLiveFrame;
+}
+
 /** Minimal process-independent IO boundary used by configuration, output, credential, and skill commands. */
 export interface CliIo {
     readonly env: Readonly<Record<string, string | undefined>>;
@@ -68,6 +105,11 @@ export interface CliIo {
     readonly stderrIsTTY: boolean;
     /** True when standard input is an interactive terminal. */
     readonly stdinIsTTY: boolean;
+    /**
+     * Present when stdin and stderr are both a terminal that can redraw lines, which is what a prompt answered
+     * with single keys needs. Without it, ask with {@link CliIo.promptLine}.
+     */
+    readonly terminal?: CliTerminal;
     /** Host platform, used to select the default browser opener. */
     readonly platform: NodeJS.Platform;
     /** This machine's name, which says whether a process id written to a shared file can be looked up here. */

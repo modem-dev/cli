@@ -10,6 +10,8 @@ import type { CliIo } from '../core/cli-io.ts';
 import { listIntegrations } from '../integrations/integration-list.ts';
 import { inspectMcpHost, listMcpHostScopes, mcpHosts, type McpHost, type McpInstallScope } from '../mcp/host-config.ts';
 import { withModemMcp } from '../mcp/mcp-session.ts';
+import { renderMarkedRows, type MarkedRow } from '../output/marked-rows.ts';
+import { chooseMarks, type Marks } from '../output/marks.ts';
 import { renderArgv } from '../output/text-render.ts';
 import { MODEM_CLI_VERSION } from '../package-assets.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
@@ -234,6 +236,7 @@ async function collectSkillStatus(
     const skill: SetupSkillInstallation[] = [];
     const steps: SetupNextStep[] = [];
     const obstacles: SetupNextStep[] = [];
+    const outdated: Record<SkillInstallScope, { readonly host: SkillHost; readonly version: string }[]> = { project: [], user: [] };
     for (const host of SKILL_HOSTS) {
         for (const scope of SCOPES) {
             const installation = await inspectSkillInstallation(scope, host, dependencies);
@@ -244,8 +247,7 @@ async function collectSkillStatus(
             // Reported, never rewritten here: only `skill install` changes an installed skill.
             const argv = ['modem', 'skill', 'install', '--scope', scope, '--host', host];
             if (state === 'outdated') {
-                const detail = `Update the Modem skill copy for ${host} (${scope}), written by CLI ${version ?? 'unknown'}`;
-                steps.push({ step: 'update_skill', detail, argv });
+                outdated[scope].push({ host, version: version ?? 'unknown' });
             } else if (installation.target_missing === true) {
                 const detail = `Replace the Modem skill link for ${host} (${scope}), which points at nothing`;
                 steps.push({ step: 'install_skill', detail, argv });
@@ -255,6 +257,16 @@ async function collectSkillStatus(
                 obstacles.push({ step: 'resolve_skill_conflict', detail, argv });
             }
         }
+    }
+    // One command for every outdated copy in a scope, so a person pastes once.
+    for (const scope of SCOPES) {
+        const copies = outdated[scope];
+        if (copies.length === 0) continue;
+        const hosts = copies.map((copy) => copy.host);
+        const versions = [...new Set(copies.map((copy) => copy.version))];
+        const what = copies.length === 1 ? 'copy' : 'copies';
+        const detail = `Update the Modem skill ${what} for ${hosts.join(', ')} (${scope}), written by CLI ${versions.join(', ')}`;
+        steps.push({ step: 'update_skill', detail, argv: ['modem', 'skill', 'install', '--scope', scope, '--host', hosts.join(',')] });
     }
     if (skill.some(isUsableSkill)) return { skill, steps };
     if (steps.length > 0 || obstacles.length > 0) return { skill, steps: [...steps, ...obstacles] };
@@ -270,61 +282,87 @@ function isUsableSkill(installation: SetupSkillInstallation): boolean {
     return installation.state === 'linked' || installation.state === 'copied' || installation.state === 'outdated';
 }
 
-/** Renders the setup summary for a terminal: one line per part, then what is left to do. */
-export function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner = (argv) => argv): string {
-    const mark = (done: boolean): string => (done ? '[x]' : '[ ]');
+/** The summary's renderer for this invocation, with the marks its platform's terminals can show. */
+export function createSetupStatusRenderer(io: CliIo): (status: SetupStatus, pin: ArgvPinner) => string {
+    const marks = chooseMarks(io.platform);
+    return (status, pin) => renderSetupStatusText(status, pin, marks);
+}
+
+/** One part of the setup as the summary shows it. A `problem` is something wrong, not something left to do. */
+/**
+ * Renders the setup summary for a terminal: a line per part with its mark, the labels in one column and the
+ * values in the next, then what is left to do, each command on a line of its own.
+ */
+function renderSetupStatusText(status: SetupStatus, pin: ArgvPinner, marks: Marks): string {
     const lines = [status.ready ? 'Modem is set up.' : 'Modem setup is not finished.', ''];
     if (status.profile !== undefined) lines.push(`Profile: ${status.profile}`, '');
-    const who =
-        status.auth.state === 'signed_in'
-            ? `signed in as ${renderTerminalSafeText(status.auth.person?.email ?? '')}`
-            : status.auth.state === 'api_key'
-              ? 'authenticated with MODEM_API_KEY'
-              : status.auth.state === 'error'
-                ? `could not be checked (${status.auth.code ?? 'error'})`
-                : status.next_steps.some((step) => step.step === 'replace_api_key')
-                  ? 'MODEM_API_KEY was not accepted'
-                  : 'not signed in';
-    lines.push(`${mark(status.auth.state === 'signed_in' || status.auth.state === 'api_key')} Sign-in: ${who}`);
-    const organization =
-        status.organization.state === 'selected'
-            ? renderTerminalSafeText(`${status.organization.name ?? ''} (${status.organization.slug ?? ''})`)
-            : status.organization.state.replace('_', ' ');
-    lines.push(`${mark(status.organization.state === 'selected')} Organization: ${organization}`);
-    const integrations =
-        status.integrations.state === 'connected'
-            ? renderTerminalSafeText(status.integrations.connected.join(', '))
-            : status.integrations.state === 'none_connected'
-              ? 'none connected yet'
-              : 'unknown';
-    lines.push(`${mark(status.integrations.state === 'connected')} Integrations: ${integrations}`);
-    const mcp =
-        status.mcp.state === 'reachable'
-            ? `reachable, ${status.mcp.tool_count ?? 0} tools`
-            : status.mcp.state === 'unreachable'
-              ? `unreachable (${status.mcp.code ?? 'error'})`
-              : status.mcp.state === 'refused'
-                ? `refused this credential (${status.mcp.code ?? 'error'})`
-                : 'not checked';
-    lines.push(`${mark(status.mcp.state === 'reachable')} MCP server: ${mcp}`);
-    lines.push(
-        `${mark(status.mcp.hosts.length > 0)} MCP registered in: ${status.mcp.hosts.map((entry) => `${entry.host} (${entry.scope})`).join(', ') || 'no coding agent (optional)'}`,
-    );
-    lines.push(
-        `${mark(status.skill.some(isUsableSkill))} Skill installed for: ${status.skill.filter(isUsableSkill).map(describeSkill).join(', ') || 'no coding agent (optional)'}`,
-    );
-    for (const installation of status.skill.filter((entry) => !isUsableSkill(entry))) {
-        lines.push(`[ ] Skill not usable for: ${describeSkill(installation)}`);
-    }
+    lines.push(...renderMarkedRows(listMarkedRows(status), marks));
     if (status.next_steps.length > 0) {
         lines.push('', 'Next:');
-        for (const step of status.next_steps) {
-            lines.push(`  ${step.detail}: ${renderArgv(step.argv)}`);
-        }
+        for (const step of status.next_steps) lines.push(`  ${step.detail}`, `    ${renderArgv(step.argv)}`);
     } else if (status.ready) {
         lines.push('', `Try: ${renderArgv(pin(['modem', 'ask', 'What are customers asking about this week?']))}`);
     }
     return lines.join('\n');
+}
+
+function listMarkedRows(status: SetupStatus): MarkedRow[] {
+    const isApiKeyRefused = status.next_steps.some((step) => step.step === 'replace_api_key');
+    const usableSkills = status.skill.filter(isUsableSkill);
+    return [
+        {
+            label: 'Sign-in',
+            ...(status.auth.state === 'signed_in'
+                ? { state: 'done', value: [`signed in as ${renderTerminalSafeText(status.auth.person?.email ?? '')}`] }
+                : status.auth.state === 'api_key'
+                  ? { state: 'done', value: ['authenticated with MODEM_API_KEY'] }
+                  : status.auth.state === 'error'
+                    ? { state: 'problem', value: [`could not be checked (${status.auth.code ?? 'error'})`] }
+                    : isApiKeyRefused
+                      ? { state: 'problem', value: ['MODEM_API_KEY was not accepted'] }
+                      : { state: 'open', value: ['not signed in'] }),
+        },
+        {
+            label: 'Organization',
+            ...(status.organization.state === 'selected'
+                ? {
+                      state: 'done',
+                      value: [renderTerminalSafeText(`${status.organization.name ?? ''} (${status.organization.slug ?? ''})`)],
+                  }
+                : { state: 'open', value: ['unknown'] }),
+        },
+        {
+            label: 'Integrations',
+            ...(status.integrations.state === 'connected'
+                ? { state: 'done', value: status.integrations.connected.map((slug) => renderTerminalSafeText(slug)).sort() }
+                : { state: 'open', value: [status.integrations.state === 'none_connected' ? 'none connected yet' : 'unknown'] }),
+        },
+        {
+            label: 'MCP server',
+            ...(status.mcp.state === 'reachable'
+                ? { state: 'done', value: [`reachable, ${status.mcp.tool_count ?? 0} tools`] }
+                : status.mcp.state === 'unreachable'
+                  ? { state: 'problem', value: [`unreachable (${status.mcp.code ?? 'error'})`] }
+                  : status.mcp.state === 'refused'
+                    ? { state: 'problem', value: [`refused this credential (${status.mcp.code ?? 'error'})`] }
+                    : { state: 'open', value: ['not checked'] }),
+        },
+        {
+            label: 'MCP registered in',
+            ...(status.mcp.hosts.length > 0
+                ? { state: 'done', value: status.mcp.hosts.map((entry) => `${entry.host} (${entry.scope})`) }
+                : { state: 'open', value: ['no coding agent (optional)'] }),
+        },
+        {
+            label: 'Skill installed for',
+            ...(usableSkills.length > 0
+                ? { state: 'done', value: usableSkills.map(describeSkill) }
+                : { state: 'open', value: ['no coding agent (optional)'] }),
+        },
+        ...status.skill
+            .filter((entry) => !isUsableSkill(entry))
+            .map((entry): MarkedRow => ({ state: 'problem', label: 'Skill not usable for', value: [describeSkill(entry)] })),
+    ];
 }
 
 /** Names one skill path in the summary: its host and scope, and its state when that is not simply installed. */

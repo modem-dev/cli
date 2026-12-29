@@ -67,8 +67,25 @@ interface InterruptibleDependencies {
 export function makeInterruptible<Dependencies extends InterruptibleDependencies>(dependencies: Dependencies, signal: AbortSignal) {
     const { io, fetchImplementation } = dependencies;
     const clock = dependencies.clock ?? SYSTEM_CLI_CLOCK;
+    const { terminal } = io;
     const interruptibleIo: CliIo = {
         ...io,
+        terminal:
+            terminal === undefined
+                ? undefined
+                : {
+                      get columns() {
+                          return terminal.columns;
+                      },
+                      get rows() {
+                          return terminal.rows;
+                      },
+                      print: (lines) => terminal.print(lines),
+                      openFrame: () => {
+                          const frame = terminal.openFrame();
+                          return { ...frame, readKey: () => untilAborted(signal, () => frame.readKey()) };
+                      },
+                  },
         promptLine: (question) => untilAborted(signal, () => io.promptLine(question)),
         readStdin: (options) => untilAborted(signal, () => io.readStdin(options)),
         readStdinBytes: (maximumBytes) => untilAborted(signal, () => io.readStdinBytes(maximumBytes)),

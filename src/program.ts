@@ -10,6 +10,8 @@ import { registerProfileCommands } from './commands/profile-command.ts';
 import { registerSkillCommand } from './commands/skill-command.ts';
 import { registerStatusCommand } from './commands/status-command.ts';
 import type { CliCommandDependencies } from './core/cli-dependencies.ts';
+import { createSetupScreen } from './onboarding/setup-screen.ts';
+import { installSkillStep } from './onboarding/setup-steps.ts';
 import { createCommanderOutput } from './output/cli-output.ts';
 import { MODEM_CLI_VERSION } from './package-assets.ts';
 
@@ -66,7 +68,7 @@ Examples:
     registerProfileCommands(program, dependencies);
     registerAskCommand(program, dependencies);
     registerMcpCommands(program, dependencies);
-    registerSkillCommand(program, dependencies);
+    registerSkillCommand(program, dependencies, (current) => installSkillStep(current, createSetupScreen(current.io)));
     registerApiCommand(program, dependencies);
     // Last: generated commands take only the root names that are still free.
     registerAgentCommands(program, dependencies);

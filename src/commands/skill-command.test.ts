@@ -436,6 +436,25 @@ describe('modem skill install: a copy, the default', () => {
     const scratchEntries = (io: ReturnType<typeof createTestCliIo>) =>
         [...io.files.keys(), ...io.links.keys()].filter((entry) => entry.includes('.modem-cli-skill-'));
 
+    it('installs for several hosts named with commas, each once, and lists what it did', async () => {
+        const io = createTestCliIo({ cwd: '/repo', env: { HOME: '/home/test' } });
+
+        await runSkill(io, 'install', '--scope', 'user', '--host', 'claude, cursor,claude', '--json');
+
+        expect(lastResult(io)).toMatchObject({
+            ok: true,
+            data: {
+                installations: [
+                    { host: 'claude', installed: true, path: '/home/test/.claude/skills/modem-cli' },
+                    { host: 'cursor', installed: true, path: '/home/test/.cursor/skills/modem-cli' },
+                ],
+            },
+        });
+        await expect(runSkill(io, 'install', '--scope', 'user', '--host', 'claude,vim')).rejects.toThrow(
+            'host must be agents, claude, codex, cursor, or gemini',
+        );
+    });
+
     it('copies every bundled file with a marker naming this CLI version, and is idempotent', async () => {
         const io = createTestCliIo({ cwd: '/repo', env: { HOME: '/home/test' } });
 

@@ -131,6 +131,37 @@ describe('modem status', () => {
         });
     });
 
+    it('gives one command for every outdated copy in a scope', async () => {
+        const harness = createCliHarness({ io: { stdoutIsTTY: true } });
+        harness.fake.connectIntegration('slack');
+        await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude,cursor');
+        for (const [folder, version] of [
+            ['.claude', '0.2.1'],
+            ['.cursor', '0.3.0'],
+        ]) {
+            const markerPath = `${TEST_CLI_HOME}/${folder}/skills/modem-cli/${SKILL_COPY_MARKER_FILE}`;
+            const marker = harness.io.files.get(markerPath) ?? '';
+            harness.io.files.set(markerPath, marker.replace(`"version": "${MODEM_CLI_VERSION}"`, `"version": "${version}"`));
+        }
+
+        const json = await harness.run('status', '--json');
+        const text = await harness.run('status');
+
+        expect(json.data()).toMatchObject({
+            next_steps: [
+                {
+                    step: 'update_skill',
+                    detail: 'Update the Modem skill copies for claude, cursor (user), written by CLI 0.2.1, 0.3.0',
+                    argv: ['modem', 'skill', 'install', '--scope', 'user', '--host', 'claude,cursor'],
+                },
+            ],
+        });
+        expect(text.stdout).toContain('    modem skill install --scope user --host claude,cursor\n');
+
+        await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude,cursor');
+        expect((await harness.run('status', '--json')).data()).toMatchObject({ next_steps: [] });
+    });
+
     it('reports a copy an older CLI wrote and says to install again, without rewriting it', async () => {
         const harness = createCliHarness({ io: { stdoutIsTTY: true } });
         harness.fake.connectIntegration('slack');
@@ -153,14 +184,14 @@ describe('modem status', () => {
                 },
             ],
         });
-        expect(text.stdout).toContain('[x] Skill installed for: claude (user, outdated)');
+        expect(text.stdout).toContain('✓ Skill installed for  claude (user, outdated)');
         expect(text.stdout).toContain(
-            'Update the Modem skill copy for claude (user), written by CLI 0.2.1: modem skill install --scope user --host claude',
+            '  Update the Modem skill copy for claude (user), written by CLI 0.2.1\n    modem skill install --scope user --host claude',
         );
         expect(harness.io.files).toEqual(filesBefore);
     });
 
-    it('renders a checklist with the next command on a terminal', async () => {
+    it('renders the summary with each next command on its own line on a terminal', async () => {
         const harness = createCliHarness({ io: { stdoutIsTTY: true } });
 
         const result = await harness.run('status');
@@ -169,16 +200,18 @@ describe('modem status', () => {
             [
                 'Modem setup is not finished.',
                 '',
-                '[x] Sign-in: signed in as ada@example.test',
-                '[x] Organization: Acme (acme)',
-                '[ ] Integrations: none connected yet',
-                '[x] MCP server: reachable, 6 tools',
-                '[ ] MCP registered in: no coding agent (optional)',
-                '[ ] Skill installed for: no coding agent (optional)',
+                '  ✓ Sign-in              signed in as ada@example.test',
+                '  ✓ Organization         Acme (acme)',
+                '  ○ Integrations         none connected yet',
+                '  ✓ MCP server           reachable, 6 tools',
+                '  ○ MCP registered in    no coding agent (optional)',
+                '  ○ Skill installed for  no coding agent (optional)',
                 '',
                 'Next:',
-                '  Connect a source of customer conversations: modem integrations connect slack',
-                '  Optional: install the Modem skill so your coding agent knows these commands: modem skill install --scope user --host agents',
+                '  Connect a source of customer conversations',
+                '    modem integrations connect slack',
+                '  Optional: install the Modem skill so your coding agent knows these commands',
+                '    modem skill install --scope user --host agents',
                 '',
             ].join('\n'),
         );
@@ -200,9 +233,10 @@ describe('modem status when part of Modem does not answer', () => {
             mcp: { state: 'unknown' },
             next_steps: expect.arrayContaining([{ step: 'check_again', detail: expect.any(String), argv: ['modem', 'status'] }]),
         });
-        expect(text.stdout).toContain('[ ] Sign-in: could not be checked (HTTP_503)');
-        expect(text.stdout).toContain('[ ] Integrations: unknown');
-        expect(text.stdout).toContain('[ ] MCP server: not checked');
+        // Something wrong is marked apart from something not done yet.
+        expect(text.stdout).toContain('! Sign-in              could not be checked (HTTP_503)');
+        expect(text.stdout).toContain('○ Integrations         unknown');
+        expect(text.stdout).toContain('○ MCP server           not checked');
         expect(harness.storedCredential()).toBeDefined();
     });
 
@@ -220,7 +254,7 @@ describe('modem status when part of Modem does not answer', () => {
             integrations: { state: 'unknown', code: 'HTTP_503' },
         });
         expect(JSON.stringify(json.data().next_steps)).not.toContain('connect_integration');
-        expect(text.stdout).toContain('[ ] MCP server: unreachable (CLI_MCP_UNAVAILABLE)');
+        expect(text.stdout).toContain('! MCP server           unreachable (CLI_MCP_UNAVAILABLE)');
     });
 
     it('works with an API key and no home directory: nothing it needs is stored', async () => {
@@ -273,7 +307,7 @@ describe('modem status: what it tells the person to do', () => {
                 argv: ['modem', 'status'],
             });
             expect(JSON.stringify(result)).not.toContain('login');
-            expect(text.stdout).toContain('[ ] Sign-in: MODEM_API_KEY was not accepted');
+            expect(text.stdout).toContain('! Sign-in              MODEM_API_KEY was not accepted');
         },
     );
 
@@ -308,7 +342,7 @@ describe('modem status: what it tells the person to do', () => {
             next_steps: expect.arrayContaining([expect.objectContaining({ step: 'check_again', detail: expect.stringContaining('MCP') })]),
         });
         expect(text.stdout).toContain('Modem setup is not finished.');
-        expect(text.stdout).toContain('[ ] MCP server: refused this credential');
+        expect(text.stdout).toContain('! MCP server           refused this credential');
     });
 
     it('is not ready while the sign-in server refuses a token for the MCP server', async () => {
@@ -374,8 +408,8 @@ describe('modem status: what it tells the person to do', () => {
                 { step: 'resolve_skill_conflict', detail: expect.stringContaining('is a link to something else') },
             ],
         });
-        expect(text.stdout).toContain('[ ] Skill installed for: no coding agent (optional)');
-        expect(text.stdout).toContain('[ ] Skill not usable for: agents (user, conflict)');
+        expect(text.stdout).toContain('○ Skill installed for   no coding agent (optional)');
+        expect(text.stdout).toContain('! Skill not usable for  agents (user, conflict)');
 
         // Once a skill is installed somewhere, what is at another path is reported but asks for nothing.
         await harness.run('skill', 'install', '--scope', 'user', '--host', 'claude');

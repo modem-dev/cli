@@ -118,7 +118,7 @@ A link lasts five minutes; --resume without a code after that prints a new one.
 /** Adds the email, browser and wait options a sign-in takes. */
 export function addSignInOptions(command: Command, noWaitNote: string): Command {
     return command
-        .option('--email <email>', 'the email you sign in to Modem with (asked for at a terminal)')
+        .option('--email <email>', 'your Modem email, or the one to sign up with (asked for at a terminal)')
         .option('--no-open', 'print the sign-in link instead of also opening a browser')
         .option('--no-wait', `return the link immediately instead of asking for the code; ${noWaitNote}`);
 }
