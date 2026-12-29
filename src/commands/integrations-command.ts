@@ -106,7 +106,7 @@ export function renderIntegrationListPayload<Payload>(payload: Payload, pin: Arg
 }
 
 /** One aligned table of integrations: what it is, its state, and the account or the command that connects it. */
-export function renderIntegrationTable(rows: readonly IntegrationRow[], pin: ArgvPinner = (argv) => argv): string {
+function renderIntegrationTable(rows: readonly IntegrationRow[], pin: ArgvPinner = (argv) => argv): string {
     return renderTextTable(
         rows.map((row) => ({
             slug: row.slug,

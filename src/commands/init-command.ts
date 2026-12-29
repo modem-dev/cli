@@ -1,5 +1,6 @@
 import type { Command } from 'commander';
 import { z } from 'zod';
+import { resolveModemOrigins } from '../auth/cli-config.ts';
 import { resolveCliSession } from '../auth/cli-session.ts';
 import { createArgvPinner, pinProfileArgv, pinProfileInProse, type ArgvPinner } from '../auth/profile-argv.ts';
 import { getActiveProfile } from '../auth/profile-context.ts';
@@ -13,20 +14,24 @@ import {
     DEFAULT_CONNECT_POLL_INTERVAL_SECONDS,
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
 } from '../integrations/integration-connect.ts';
-import { integrationSlugSchema, listIntegrations } from '../integrations/integration-list.ts';
-import { installMcpHost, mcpHosts } from '../mcp/host-config.ts';
+import { listIntegrations, type IntegrationRow } from '../integrations/integration-list.ts';
+import { installMcpHost, mcpHosts, type McpHost } from '../mcp/host-config.ts';
 import { AGENT_SETUP_GUIDE } from '../onboarding/agent-guide.ts';
-import { collectSetupStatus, renderSetupStatusText } from '../onboarding/setup-status.ts';
+import { listMcpChoices, listSkillChoices, nameCodingAgent } from '../onboarding/coding-agents.ts';
+import { createSetupScreen, type SetupScreen } from '../onboarding/setup-screen.ts';
+import { collectSetupStatus, createSetupStatusRenderer } from '../onboarding/setup-status.ts';
+import { askChecklist, type ChecklistItem } from '../output/checklist-prompt.ts';
 import { addCommandOutputOptions, writeCommandResult, type CommandOutputOptions } from '../output/output-options.ts';
+import { dim, plain } from '../output/styled-text.ts';
 import { renderArgv } from '../output/text-render.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { recordOnboardingEvent } from '../telemetry/onboarding-telemetry.ts';
 import { createLoginPending } from './auth-command.ts';
-import { renderIntegrationTable } from './integrations-command.ts';
 import { installBundledSkill } from './skill-command.ts';
 
-const skillHostAnswerSchema = z.enum(['agents', 'claude', 'codex', 'cursor', 'gemini']);
-const mcpHostAnswerSchema = z.enum(mcpHosts);
+/** Decodes a checklist's answer back into the host it names. */
+const skillHostSchema = z.enum(['agents', 'claude', 'codex', 'cursor', 'gemini']);
+const mcpHostSchema = z.enum(mcpHosts);
 
 interface InitOptions extends CommandOutputOptions {
     readonly guide?: boolean;
@@ -45,7 +50,8 @@ export function registerInitCommand(program: Command, dependencies: CliCommandDe
                 'after',
                 `
 On a terminal, init walks a person through sign-in (choosing the organization in the browser),
-integrations, and the optional skill and MCP registration, then prints the same summary as \`modem status\`.
+integrations, and the skill and MCP registration for the coding agents found on this machine, then prints
+the same summary as \`modem status\`. Each step opens with its suggestion ticked, so Enter accepts it.
 Anywhere else, or with --guide, it prints a Markdown guide for a coding agent and exits without
 signing in or changing any setup; --json wraps the guide as {"guide": "..."}.
 `,
@@ -89,15 +95,20 @@ async function printAgentGuide(options: InitOptions, dependencies: CliCommandDep
  * The interactive setup. Every question and progress line goes to stderr; stdout carries only the final
  * summary. Each step first checks whether it is already done, so running the wizard again is harmless, and
  * an optional step that fails is reported and skipped rather than ending the setup.
+ *
+ * After the sign-in every step is a checklist that opens with its suggestion ticked, so Enter alone carries
+ * the setup through: nothing for the integrations, which each need a visit to a browser, and every coding
+ * agent found on this machine for the skill and the MCP server.
  */
 async function runSetupWizard(options: InitOptions, dependencies: CliCommandDependencies): Promise<void> {
     const { io } = dependencies;
-    const say = (text: string): void => io.writeStderr(`${text}\n`);
+    const screen = createSetupScreen(io);
     const pin = createArgvPinner(io);
 
-    say('Setting up Modem.\n\nStep 1 of 4: sign in');
+    screen.banner();
+    screen.step(1, 'sign in');
     if (io.env.MODEM_API_KEY?.trim()) {
-        say('Using the organization API key in MODEM_API_KEY; no sign-in needed.');
+        screen.sayDone('Using the organization API key in MODEM_API_KEY; no sign-in needed.');
     } else {
         const signIn = await signInWithAgentRegistration(dependencies, {
             resume: false,
@@ -107,103 +118,167 @@ async function runSetupWizard(options: InitOptions, dependencies: CliCommandDepe
             prompt: true,
         });
         if (signIn.status !== 'signed_in') throw createLoginPending(signIn);
-        say(
+        screen.sayDone(
             `${signIn.already_signed_in ? 'Already signed in' : 'Signed in'} as ${renderTerminalSafeText(signIn.person.email)}, working in ` +
                 `${renderTerminalSafeText(`${signIn.organization.name} (${signIn.organization.slug})`)}. To work in another, run: ${renderArgv(pin(ORGANIZATION_SWITCH_ARGV))}`,
         );
     }
 
-    say('\nStep 2 of 4: integrations');
-    await connectIntegrations(dependencies, say, pin);
+    screen.step(2, 'integrations');
+    await attempt(dependencies, screen, () => connectIntegrations(dependencies, screen, pin));
 
-    say('\nStep 3 of 4: Modem skill for your coding agent (optional)');
-    const skillAnswer = await ask(io, 'Install the skill for which agent? [agents/claude/codex/cursor/gemini, Enter to skip] ');
-    const skillHost = skillHostAnswerSchema.safeParse(skillAnswer);
-    if (skillHost.success) {
-        await attempt(io, say, async () => {
-            const result = await installBundledSkill('user', skillHost.data, 'copy', dependencies);
-            const done = result.previous_status === 'outdated_copy' ? 'Updated' : 'Installed';
-            say(`${result.installed ? done : 'Already installed'}: ${result.path}`);
+    screen.step(3, 'Modem skill for your coding agents');
+    screen.say(dim('Teaches your agent the modem commands. Copied into its own skills folder.'));
+    await attempt(dependencies, screen, async () => {
+        const hosts = await chooseAgents(io, screen, await listSkillChoices(dependencies), {
+            title: 'Install the skill for',
+            action: 'install',
+            alreadyDone: 'Already installed for',
         });
-    } else if (skillAnswer !== '') say('Not a known agent; skipped.');
+        for (const host of hosts) {
+            await attempt(dependencies, screen, async () => {
+                const result = await installBundledSkill('user', skillHostSchema.parse(host), 'copy', dependencies);
+                const done = result.previous_status === 'outdated_copy' ? 'Updated' : 'Installed';
+                screen.sayDone(`${nameCodingAgent(result.host)}: ${result.installed ? done : 'Already installed'} in ${result.path}`);
+            });
+        }
+    });
 
-    say('\nStep 4 of 4: Modem MCP server for your coding agent (optional)');
-    const mcpAnswer = await ask(io, `Register the MCP server with which agent? [${mcpHosts.join('/')}, Enter to skip] `);
-    const mcpHost = mcpHostAnswerSchema.safeParse(mcpAnswer);
-    if (mcpHost.success) {
-        await attempt(io, say, async () => {
-            const session = await resolveCliSession(dependencies);
-            const report = await installMcpHost(io, mcpHost.data, 'user', session.mcpUrl);
-            if (report.state === 'manual') {
-                say(`Run this to finish: ${renderArgv(report.manual_argv ?? [])}`);
-                return;
-            }
-            if (report.state === 'unconfirmed') {
-                say(`Not confirmed. Check with: ${renderArgv(report.manual_argv ?? [])}`);
-                return;
-            }
-            if (report.changed) recordOnboardingEvent(dependencies, 'mcp_installed', { host: report.host, user_scope: true });
-            // Claude Code user scope is changed by Claude's own CLI; every other target is a file this CLI wrote.
-            const where =
-                report.ran_argv !== undefined
-                    ? ` by running ${report.ran_argv.map((argv) => `\`${renderArgv(argv)}\``).join(' and ')}`
-                    : ` in ${report.path ?? ''}`;
-            say(`${report.changed ? 'Registered' : 'Already registered'}${where} (URL only; no credential written).`);
+    screen.step(4, 'Modem MCP server for your coding agents');
+    screen.say(dim('Only the URL is written. Your agent signs in to Modem itself on first use.'));
+    await attempt(dependencies, screen, async () => {
+        const { mcpUrl } = resolveModemOrigins(io);
+        const hosts = await chooseAgents(io, screen, await listMcpChoices(io, mcpUrl), {
+            title: 'Register the MCP server with',
+            action: 'register',
+            alreadyDone: 'Already registered with',
         });
-    } else if (mcpAnswer !== '') say('Not a known agent; skipped.');
+        for (const host of hosts) {
+            await attempt(dependencies, screen, () => registerMcpServer(dependencies, screen, mcpHostSchema.parse(host), mcpUrl));
+        }
+    });
 
-    say('');
+    screen.say();
     const status = await collectSetupStatus(dependencies);
     if (status.ready) recordOnboardingEvent(dependencies, 'setup_completed', { connected_count: status.integrations.connected.length });
-    await writeCommandResult(io, { operationId: 'init', payload: status, renderText: renderSetupStatusText }, options);
+    await writeCommandResult(io, { operationId: 'init', payload: status, renderText: createSetupStatusRenderer(io) }, options);
 }
 
-/** Shows what is connected and connects whatever the person names, one at a time, until they stop. */
-async function connectIntegrations(dependencies: CliCommandDependencies, say: (text: string) => void, pin: ArgvPinner): Promise<void> {
+/**
+ * Says what is connected in a few lines, however many integrations there are, then offers the ones that can be
+ * connected from here and connects each one picked, in turn.
+ */
+async function connectIntegrations(dependencies: CliCommandDependencies, screen: SetupScreen, pin: ArgvPinner): Promise<void> {
     const { io } = dependencies;
-    await attempt(io, say, async () => {
-        const session = await resolveCliSession(dependencies);
-        while (true) {
-            const rows = await listIntegrations(session);
-            say(rows.length === 0 ? 'No integrations are available.' : renderIntegrationTable(rows, pin));
-            if (!rows.some((row) => row.state !== 'connected' && row.connectUrl !== undefined)) return;
-            const answer = await ask(io, 'Connect which integration? [slug, Enter to continue] ');
-            if (answer === '') return;
-            const slug = integrationSlugSchema.safeParse(answer);
-            if (!slug.success || !rows.some((row) => row.slug === slug.data)) {
-                say('That is not one of the integrations listed.');
-                continue;
-            }
+    const session = await resolveCliSession(dependencies);
+    const byName = new Intl.Collator('en', { sensitivity: 'base' });
+    const rows = (await listIntegrations(session)).sort((left, right) => byName.compare(left.displayName, right.displayName));
+    if (rows.length === 0) {
+        screen.say(plain('No integrations are available.'));
+        return;
+    }
+    const names = (list: readonly IntegrationRow[]): string[] => list.map((row) => renderTerminalSafeText(row.displayName));
+    const connected = rows.filter((row) => row.state === 'connected');
+    const troubled = connected.filter((row) => row.healthIssues.length > 0);
+    const locked = rows.filter((row) => row.state === 'locked');
+    const open = rows.filter((row) => row.state !== 'connected' && row.state !== 'locked');
+    const choices = open.filter((row) => row.connectUrl !== undefined);
+    const elsewhere = open.filter((row) => row.connectUrl === undefined);
+
+    if (connected.length === 0) screen.say(plain('Nothing is connected yet. Modem reads what your customers say from these.'));
+    else screen.sayList(`Connected (${connected.length}):`, names(connected));
+    if (troubled.length > 0) {
+        const count = troubled.length === 1 ? 'One reports' : `${troubled.length} report`;
+        screen.say(dim(`${count} a problem. See which: ${renderArgv(pin(['modem', 'integrations', 'list']))}`));
+    }
+    if (elsewhere.length > 0) screen.say(dim(`Set up in the dashboard: ${names(elsewhere).join(', ')}`));
+    if (locked.length > 0) screen.say(dim(`On a higher plan: ${names(locked).join(', ')}`));
+    if (choices.length === 0) return;
+
+    screen.say();
+    const picked = await askChecklist(io, {
+        title: 'Connect',
+        action: 'connect',
+        items: choices.map((row) => ({ value: row.slug, label: renderTerminalSafeText(row.displayName) })),
+    });
+    for (const slug of picked) {
+        await attempt(dependencies, screen, async () => {
             const outcome = await connectIntegration(dependencies, session, {
-                slug: slug.data,
+                slug,
                 open: true,
                 wait: true,
                 timeoutSeconds: DEFAULT_CONNECT_TIMEOUT_SECONDS,
                 intervalSeconds: DEFAULT_CONNECT_POLL_INTERVAL_SECONDS,
             });
             const name = renderTerminalSafeText(outcome.display_name);
-            say(
-                outcome.status === 'connected'
-                    ? `${name} is connected.`
-                    : `${name} is not connected yet. Check later with: ${renderArgv(pin(outcome.resume_argv ?? []))}`,
-            );
-        }
-    });
+            if (outcome.status === 'connected') screen.sayDone(`${name} is connected.`);
+            else screen.say(plain(`${name} is not connected yet. Check later with: ${renderArgv(pin(outcome.resume_argv ?? []))}`));
+        });
+    }
 }
 
-/** Reads one trimmed answer; a closed stdin is the same as pressing Enter. */
-async function ask(io: CliIo, question: string): Promise<string> {
-    return ((await io.promptLine(question)) ?? '').trim();
+/** The words one of the two coding-agent steps asks with. */
+interface AgentQuestion {
+    readonly title: string;
+    readonly action: string;
+    /** Completed by the names of the agents that need nothing: "Already installed for". */
+    readonly alreadyDone: string;
 }
 
-/** Runs one optional step; a failure is shown with its recovery command and the setup carries on. */
-async function attempt(io: CliIo, say: (text: string) => void, step: () => Promise<void>): Promise<void> {
+/**
+ * Asks which coding agents to set up, and says which already are.
+ *
+ * Nothing is asked when every agent found on this machine is already set up: the step is done, and an agent
+ * that was not found is one command away.
+ */
+async function chooseAgents(
+    io: CliIo,
+    screen: SetupScreen,
+    items: readonly ChecklistItem[],
+    question: AgentQuestion,
+): Promise<readonly string[]> {
+    const done = items.filter((item) => item.done === true);
+    if (done.length > 0 && !items.some((item) => item.suggested === true)) {
+        screen.sayDone(`${question.alreadyDone} ${done.map((item) => item.label).join(', ')}.`);
+        return [];
+    }
+    screen.say();
+    return askChecklist(io, { title: question.title, action: question.action, items });
+}
+
+/** Registers the MCP server with one coding agent and says what happened, or what is left for the person to run. */
+async function registerMcpServer(dependencies: CliCommandDependencies, screen: SetupScreen, host: McpHost, mcpUrl: URL): Promise<void> {
+    const report = await installMcpHost(dependencies.io, host, 'user', mcpUrl);
+    const name = nameCodingAgent(host);
+    if (report.state === 'manual') {
+        screen.say(plain(`${name}: Run this to finish: ${renderArgv(report.manual_argv ?? [])}`));
+        return;
+    }
+    if (report.state === 'unconfirmed') {
+        screen.say(plain(`${name}: Not confirmed. Check with: ${renderArgv(report.manual_argv ?? [])}`));
+        return;
+    }
+    if (report.changed) recordOnboardingEvent(dependencies, 'mcp_installed', { host: report.host, user_scope: true });
+    // Claude Code user scope is changed by Claude's own CLI; every other target is a file this CLI wrote.
+    const where =
+        report.ran_argv !== undefined
+            ? ` by running ${report.ran_argv.map((argv) => `\`${renderArgv(argv)}\``).join(' and ')}`
+            : ` in ${report.path ?? ''}`;
+    screen.sayDone(`${name}: ${report.changed ? 'Registered' : 'Already registered'}${where}`);
+}
+
+/**
+ * Runs one optional step; a failure is shown with its recovery command and the setup carries on. Being stopped
+ * is not such a failure: it ends the setup.
+ */
+async function attempt(dependencies: CliCommandDependencies, screen: SetupScreen, step: () => Promise<void>): Promise<void> {
     try {
         await step();
     } catch (cause) {
+        dependencies.signal?.throwIfAborted();
         if (!(cause instanceof CliExit)) throw cause;
-        const profile = getActiveProfile(io);
+        const profile = getActiveProfile(dependencies.io);
         const next = cause.nextStep === undefined ? '' : ` Next: ${renderArgv(pinProfileArgv(cause.nextStep.argv, profile))}`;
-        say(`Skipped: ${renderTerminalSafeText(pinProfileInProse(cause.message, profile))} (${cause.code}).${next}`);
+        screen.say(plain(`Skipped: ${renderTerminalSafeText(pinProfileInProse(cause.message, profile))} (${cause.code}).${next}`));
     }
 }

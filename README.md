@@ -32,8 +32,10 @@ modem init      # sign in, connect an integration, and set up your coding agent
 modem status    # where setup stands and what to do next
 ```
 
-On a terminal, `modem init` asks you what it needs and is safe to run again. Anywhere else it changes no setup
-and prints a [guide for a coding agent](https://github.com/modem-dev/cli/blob/main/skills/modem-cli/references/agent-setup.md): tell your agent "run
+On a terminal, `modem init` signs you in, then shows a list at each step: the integrations you can connect, and
+the coding agents it found on this machine for the Modem skill and the MCP server. Each list opens with its
+suggestion ticked, so Enter accepts it; space changes a row and Esc skips the step. It is safe to run again.
+Anywhere else it changes no setup and prints a [guide for a coding agent](https://github.com/modem-dev/cli/blob/main/skills/modem-cli/references/agent-setup.md): tell your agent "run
 `modem init` and follow it".
 
 ## Commands
@@ -62,8 +64,9 @@ Add `--help` to any command for its options.
 modem auth login
 ```
 
-The CLI asks for the email you use for Modem and prints a link, which it also opens when you are at a terminal.
-On that page you sign in, pick an organization and approve. The page shows a code; type it into the CLI. Every
+The CLI asks for your email and prints a link, which it also opens when you are at a terminal.
+On that page you sign in, or create an account with that email if you are new to Modem, pick an organization
+and approve. The page shows a code; type it into the CLI. Every
 command then acts in that organization. `modem org switch` signs you in again to pick another.
 
 An agent or script that cannot type into a prompt uses two steps:
@@ -118,6 +121,7 @@ modem mcp install --host claude --scope project
 modem mcp install --host cursor --scope user
 modem mcp install --host codex --scope user       # Codex has user scope only
 modem skill install --host claude --scope user    # or agents, codex, cursor, gemini
+modem skill install --host claude,cursor --scope user
 ```
 
 `mcp install` writes only the server's URL to the host's configuration; the host signs in by itself. For Claude
@@ -125,7 +129,8 @@ Code at user scope, the CLI runs `claude mcp add` for you, or prints the command
 `modem` that the CLI did not write is left alone.
 
 `skill install` copies a guide to these commands that agents load. After you upgrade the CLI, `modem status` says
-when the copy is outdated; run the same command to update it. A copy you have edited is not replaced.
+when a copy is outdated and gives one command that updates them all. `--host` takes several agents separated by
+commas. A copy you have edited is not replaced.
 
 `modem mcp uninstall` and `modem skill uninstall` take the same options and undo each.
 
@@ -220,6 +225,8 @@ Every variable the CLI reads:
 | `CLAUDE_CONFIG_DIR`                                                     | Where Claude Code keeps its user configuration. The default is your home directory        |
 | `CODEX_HOME`                                                            | Where Codex keeps `config.toml`. The default is `~/.codex`                                |
 | `HOME`                                                                  | Where `~/.modem` and user-scope files are. The default is your account's home directory   |
+| `NO_COLOR`                                                              | Set to anything, it leaves color out of the lists `modem init` draws                      |
+| `TERM`                                                                  | With `dumb`, `modem init` asks on plain lines instead of drawing lists                    |
 
 `jq` receives only `PATH`, `LANG`, `LC_ALL` and `LC_CTYPE`.
 

@@ -31,13 +31,14 @@ does not refuse the sign-in.
 ## 2. Sign in and pick the organization
 
 Sign-in is WorkOS Agent Registration (https://api.modem.dev/auth.md); you never see a password or a
-token. Ask the person for the email they sign in to Modem with, then:
+token. Ask the person for their email: the one they sign in to Modem with, or the one to sign up
+with if they are new. Then:
 
     modem auth login --email <email> --no-wait --json
 
-Give the person `data.verification_url`. On that page they sign in to Modem (creating an
-organization if they have none), pick the organization you will act in, and approve. The page then
-shows a code like `BCDF-GHJK`. Ask them to read it back to you, then finish:
+Give the person `data.verification_url`. On that page they sign in to Modem, or create an
+account with that email and their first organization, pick the organization you will act in, and
+approve. The page then shows a code like `BCDF-GHJK`. Ask them to read it back to you, then finish:
 
     modem auth login --resume --code <code> --json
 

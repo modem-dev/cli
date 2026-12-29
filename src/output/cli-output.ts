@@ -27,6 +27,7 @@ import type { CliHttpResponse } from '../http/http-contracts.ts';
 import { readBoundedBytes, readBoundedUtf8Chunks, readFileBytesWithLimit, readUtf8FileWithLimit } from '../safety/bounded-text-input.ts';
 import { renderTerminalSafeText } from '../safety/terminal-safe-text.ts';
 import { createProcessOutput } from './process-output.ts';
+import { createProcessTerminal, type ProcessTerminal } from './process-terminal.ts';
 import { findUnwritableParent, stageFile } from './staged-file.ts';
 import { renderArgv, renderFailureText, renderGenericText } from './text-render.ts';
 
@@ -160,9 +161,17 @@ export function createCliResponseMeta(
 
 /** The line reader `promptLine` opened on stdin, kept so the entrypoint can release stdin when the command ends. */
 let promptLines: Interface | undefined;
+/** The terminal a prompt may have left reading single keys, kept so the entrypoint can give it back. */
+let processTerminal: ProcessTerminal | undefined;
+/** How long a lone Esc byte waits for the rest of a sequence before it counts as the Esc key. */
+const ESCAPE_HOLD_MILLISECONDS = 30;
 
-/** Releases stdin once the command has ended, so a read nobody waits for any more does not keep the process alive. */
+/**
+ * Releases stdin once the command has ended, so a read nobody waits for any more does not keep the process alive,
+ * and returns a terminal to whole lines and a visible cursor however the command ended.
+ */
 export function closeProcessCliPrompts(): void {
+    processTerminal?.restore();
     promptLines?.close();
     promptLines = undefined;
     process.stdin.destroy();
@@ -175,11 +184,34 @@ export function createProcessCliIo(onBrokenPipe: () => void): CliIo {
     const stdout = createProcessOutput(process.stdout.fd, process.stdout, onBrokenPipe);
     // Progress nobody reads is no reason to stop a command whose result still has a reader.
     const stderr = createProcessOutput(process.stderr.fd, process.stderr, () => undefined);
+    // A terminal that says it is dumb cannot move its cursor, so prompts there stay line by line.
+    if (process.stdin.isTTY && process.stderr.isTTY && process.env.TERM !== 'dumb') {
+        processTerminal = createProcessTerminal({
+            input: process.stdin,
+            write: (text) => stderr.write(text),
+            measure: () => ({ columns: process.stderr.columns, rows: process.stderr.rows, color: !process.env.NO_COLOR }),
+            releaseInput: () => {
+                promptLines?.close();
+                promptLines = undefined;
+                promptLineIterator = undefined;
+            },
+            // Raised as the terminal would have raised it: to this process's own handler at once, since a signal sent
+            // here arrives only after the event loop has had the chance to end, or with its own effect when none is left.
+            interrupt: () => {
+                if (!process.emit('SIGINT', 'SIGINT')) process.kill(process.pid, 'SIGINT');
+            },
+            holdEscape: (release) => {
+                const timer = setTimeout(release, ESCAPE_HOLD_MILLISECONDS);
+                return () => clearTimeout(timer);
+            },
+        });
+    }
     const processIo: CliIo = {
         env: process.env,
         stdoutIsTTY: Boolean(process.stdout.isTTY),
         stderrIsTTY: Boolean(process.stderr.isTTY),
         stdinIsTTY: Boolean(process.stdin.isTTY),
+        terminal: processTerminal,
         platform: process.platform,
         hostname: hostname(),
         accountHomeDirectory: () => {

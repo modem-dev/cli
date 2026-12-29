@@ -27,9 +27,9 @@ Modem gathers a software team's customer conversations into topics, companies an
 
 ## Sign in
 
-1. Ask the person for the email they use for Modem.
+1. Ask the person for their email: their Modem account's, or the one to sign up with if they are new.
 2. Run `modem auth login --email <email> --no-wait --json` and give them `data.verification_url`. It lasts five minutes.
-3. There they sign in, pick an organization, approve, and get a code. Ask for the code.
+3. There they sign in or create an account with that email, pick an organization, approve, and get a code. Ask for the code.
 4. Run `modem auth login --resume --code <code> --json`. On exit `6`, `error.details.waiting_for` says what the person still has to do.
 
 Every command acts in the organization they picked. `modem org switch --no-wait --json` starts the same steps for another one. In CI, set `MODEM_API_KEY` instead.

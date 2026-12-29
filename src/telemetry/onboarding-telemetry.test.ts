@@ -172,7 +172,7 @@ describe('onboarding telemetry: what is sent and when', () => {
         const harness = createCliHarness({
             signedIn: false,
             telemetry: true,
-            io: { ...WIZARD_TERMINAL, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', '', 'claude', 'cursor'] },
+            io: { ...WIZARD_TERMINAL, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', 'claude', 'cursor'] },
         });
         harness.fake.autoApproveClaims = true;
         harness.fake.connectAfterListReads = { slug: 'slack', reads: 3 };
@@ -199,7 +199,7 @@ describe('onboarding telemetry: what is sent and when', () => {
         const harness = createCliHarness({
             signedIn: false,
             telemetry: true,
-            io: { ...WIZARD_TERMINAL, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', '', 'claude', 'cursor'] },
+            io: { ...WIZARD_TERMINAL, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', 'claude', 'cursor'] },
         });
         harness.fake.autoApproveClaims = true;
         harness.fake.connectAfterListReads = { slug: 'slack', reads: 3 };
@@ -288,7 +288,7 @@ describe('onboarding telemetry: the sign-in link', () => {
         const harness = createCliHarness({
             signedIn: false,
             telemetry: true,
-            io: { ...WIZARD_TERMINAL, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', '', 'claude', 'cursor'] },
+            io: { ...WIZARD_TERMINAL, answers: ['ada@example.test', 'BCDF-GHJK', 'slack', 'claude', 'cursor'] },
         });
         harness.fake.autoApproveClaims = true;
         harness.fake.connectAfterListReads = { slug: 'slack', reads: 3 };

@@ -170,19 +170,42 @@ function renderScalar(value: CliProtocolValue | undefined): string {
 /** Renders one table cell on one line, escaped before it is measured so the columns stay aligned as printed. */
 function renderCell(value: CliProtocolValue | undefined, whole: boolean): string {
     const text = renderTerminalSafeText(renderScalar(value).replaceAll(/\s+/gu, ' '));
-    if (whole || measureDisplayWidth(text) <= MAX_TABLE_CELL_WIDTH) return text;
+    return whole ? text : truncateToWidth(text, MAX_TABLE_CELL_WIDTH);
+}
+
+/** Cuts escaped text to at most `maximumWidth` terminal columns, ending what was cut with an ellipsis. */
+export function truncateToWidth(text: string, maximumWidth: number): string {
+    if (measureDisplayWidth(text) <= maximumWidth) return text;
     let kept = '';
     let width = 0;
     for (const { segment } of GRAPHEMES.segment(text)) {
         width += measureGraphemeWidth(segment);
-        if (width > MAX_TABLE_CELL_WIDTH - 1) break;
+        if (width > maximumWidth - 1) break;
         kept += segment;
     }
     return `${kept}…`;
 }
 
+/**
+ * Joins items with commas into lines no wider than `width`, breaking only between items. The first line can be
+ * given less room, for what the caller writes before it.
+ */
+export function foldList(items: readonly string[], width: number, firstWidth: number = width): string[] {
+    const lines: string[] = [];
+    let line = '';
+    for (const [index, item] of items.entries()) {
+        const piece = index === items.length - 1 ? item : `${item},`;
+        const longer = line === '' ? piece : `${line} ${piece}`;
+        if (line !== '' && measureDisplayWidth(longer) > (lines.length === 0 ? firstWidth : width)) {
+            lines.push(line);
+            line = piece;
+        } else line = longer;
+    }
+    return [...lines, line];
+}
+
 /** Counts the terminal columns a line of escaped text takes. */
-function measureDisplayWidth(text: string): number {
+export function measureDisplayWidth(text: string): number {
     if (/^[ -~]*$/u.test(text)) return text.length;
     let width = 0;
     for (const { segment } of GRAPHEMES.segment(text)) width += measureGraphemeWidth(segment);

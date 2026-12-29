@@ -32,8 +32,14 @@ export type SkillInstallMethod = 'copy' | 'link';
 
 interface SkillInstallOptions extends CommandOutputOptions {
     readonly scope: SkillInstallScope;
-    readonly host: SkillHost;
+    /** One host, or several from a comma-separated `--host`, each named once. */
+    readonly host: readonly SkillHost[];
     readonly link?: boolean;
+}
+
+interface SkillUninstallOptions extends CommandOutputOptions {
+    readonly scope: SkillInstallScope;
+    readonly host: SkillHost;
 }
 
 /** Registers canonical skill path, installation status, and safe copy or link installation commands. */
@@ -74,7 +80,9 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
             .command('install')
             .description('Copy the bundled skill into a standard agent skill directory; run it again after a CLI upgrade')
             .requiredOption('--scope <scope>', 'project or user', parseSkillScope)
-            .option('--host <host>', 'agents, claude, codex, cursor, or gemini', parseSkillHost, DEFAULT_SKILL_HOST)
+            .option('--host <hosts>', 'agents, claude, codex, cursor, or gemini; several with commas', parseSkillHosts, [
+                DEFAULT_SKILL_HOST,
+            ])
             .option('--link', 'link to the bundled skill instead of copying it; the link breaks when the package moves'),
     ).action(async (options: SkillInstallOptions) => {
         await runSkillInstallCommand(options, dependencies);
@@ -86,7 +94,7 @@ export function registerSkillCommand(program: Command, dependencies: CliCommandD
             .description('Remove the copy or link `skill install` created; anything else at that path is left alone')
             .requiredOption('--scope <scope>', 'project or user', parseSkillScope)
             .option('--host <host>', 'agents, claude, codex, cursor, or gemini', parseSkillHost, DEFAULT_SKILL_HOST),
-    ).action(async (options: Omit<SkillInstallOptions, 'link'>) => {
+    ).action(async (options: SkillUninstallOptions) => {
         const payload = await uninstallBundledSkill(options.scope, options.host, dependencies);
         try {
             await writeCommandPayload(dependencies.io, {
@@ -196,7 +204,13 @@ async function createSkillStatusReport(dependencies: CliCommandDependencies) {
 
 /** Runs `skill install` and writes its result; a result that cannot be written still reports what changed. */
 async function runSkillInstallCommand(options: SkillInstallOptions, dependencies: CliCommandDependencies): Promise<void> {
-    const payload = await installBundledSkill(options.scope, options.host, options.link === true ? 'link' : 'copy', dependencies);
+    const results: SkillInstallResult[] = [];
+    for (const host of options.host) {
+        results.push(await installBundledSkill(options.scope, host, options.link === true ? 'link' : 'copy', dependencies));
+    }
+    const [first] = results;
+    // One host keeps the result it always had. Several are listed, in the order they were named.
+    const payload = results.length === 1 && first !== undefined ? first : { installations: results };
     try {
         await writeCommandPayload(dependencies.io, {
             payload,
@@ -205,11 +219,12 @@ async function runSkillInstallCommand(options: SkillInstallOptions, dependencies
             jq: options.jq,
         });
     } catch (cause) {
-        if (!payload.installed) throw cause;
+        const applied = results.find((result) => result.installed);
+        if (applied === undefined) throw cause;
         throw createAppliedLocalStateOutputFailure(cause, {
             local_state_outcome: 'applied',
-            skill_state: payload.status,
-            path: payload.path,
+            skill_state: applied.status,
+            path: applied.path,
         });
     }
 }
@@ -415,6 +430,11 @@ function createSkillInstallPath(root: string, host: SkillHost): string {
 function parseSkillScope(value: string): SkillInstallScope {
     if (value === 'project' || value === 'user') return value;
     throw new InvalidArgumentError('scope must be project or user');
+}
+
+/** Reads `--host` for install: one host, or several separated by commas, each kept once. */
+function parseSkillHosts(value: string): readonly SkillHost[] {
+    return [...new Set(value.split(',').map((host) => parseSkillHost(host.trim())))];
 }
 
 /** Validates common agent hosts that discover filesystem-installed skills. */

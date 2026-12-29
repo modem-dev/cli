@@ -68,7 +68,7 @@ export type ClaimCompletion =
 export function parseLoginEmail(value: string): string {
     const email = value.trim();
     if (email.length > MAX_EMAIL_LENGTH || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(email)) {
-        throw new CliExit('That is not an email address; pass the one you sign in to Modem with', 3, {
+        throw new CliExit('That is not an email address; pass the one you use for Modem, or want to sign up with', 3, {
             code: 'CLI_LOGIN_EMAIL_INVALID',
             nextStep: createAuthenticationNextStep(['--email', '<email>']),
         });
@@ -229,7 +229,7 @@ export function announcePendingSignIn(io: CliIo, pending: PendingSignIn): void {
     const step =
         pending.waiting_for === 'organization_selection'
             ? 'Open this link again and pick the organization the CLI should act in:'
-            : 'To sign in to Modem, open this link, sign in, pick an organization and approve:';
+            : 'Open this link to sign in to Modem or create an account, then pick an organization and approve:';
     io.writeStderr(
         `${step}\n  ${renderTerminalSafeText(pending.verification_url)}\n` +
             `The page then shows a code; enter it here, or give it to your agent. The link expires at ${pending.expires_at}.\n`,

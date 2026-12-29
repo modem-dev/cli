@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { readBoundedBytes, readBoundedUtf8Chunks } from '../safety/bounded-text-input.ts';
-import type { CliCommandResult, CliInterruptSignal, CliIo, CliPathState, CliReadTextOptions } from './cli-io.ts';
+import type { CliCommandResult, CliInterruptSignal, CliIo, CliKey, CliPathState, CliReadTextOptions, CliStyledLine } from './cli-io.ts';
 
 /** `HOME` shared by tests that need a stored credential to already exist on disk. */
 export const TEST_CLI_HOME = '/home/test';
@@ -11,6 +11,15 @@ export const TEST_CLI_HOSTNAME = 'test-host';
 export const TEST_CLI_API_KEY = 'modem_test_key';
 /** Where production resolves the credential file for {@link TEST_CLI_HOME}: `~/.modem/credentials.json`. */
 export const TEST_CLI_CREDENTIAL_PATH = `${TEST_CLI_HOME}/.modem/credentials.json`;
+
+const NAMED_KEYS: readonly CliKey[] = [
+    { kind: 'up' },
+    { kind: 'down' },
+    { kind: 'enter' },
+    { kind: 'space' },
+    { kind: 'backspace' },
+    { kind: 'escape' },
+];
 
 /** One recorded child-process invocation, so tests can assert secrets never reached `argv`. */
 export interface TestCliCommandCall {
@@ -38,6 +47,8 @@ export interface TestCliIo extends CliIo {
     readonly commands: TestCliCommandCall[];
     /** Questions `promptLine` asked, in order. */
     readonly prompts: string[];
+    /** Every frame a key-driven prompt drew, in order, as the lines of text it showed. */
+    readonly frames: string[][];
     /** Delivers a signal (Ctrl-C by default) to every subscribed interrupt handler. */
     interrupt(signal?: CliInterruptSignal): void;
 }
@@ -61,6 +72,15 @@ export function createTestCliIo(
         runCommand?: TestCliCommandHandler;
         /** Answers returned by successive `promptLine` calls; once exhausted, stdin has ended. */
         answers?: readonly string[];
+        /**
+         * Makes the IO a terminal that prompts can redraw, and scripts the keys pressed there: `up`, `down`, `enter`,
+         * `space`, `backspace`, `escape`, or any other string as typed text. `ctrl-c` interrupts as a terminal
+         * does: the frame is closed, the signal is raised, and no key arrives. Once exhausted, input has ended.
+         */
+        keys?: readonly string[];
+        /** Size of that terminal; 80 columns by 24 rows unless given. */
+        terminalColumns?: number;
+        terminalRows?: number;
     } = {},
 ): TestCliIo {
     const stdout: string[] = [];
@@ -70,6 +90,9 @@ export function createTestCliIo(
     const commands: TestCliCommandCall[] = [];
     const prompts: string[] = [];
     const pendingAnswers = [...(options.answers ?? [])];
+    const frames: string[][] = [];
+    const pendingKeys = [...(options.keys ?? [])];
+    const toText = (lines: readonly CliStyledLine[]): string[] => lines.map((line) => line.map((span) => span.text).join(''));
     const interruptHandlers = new Set<(signal: CliInterruptSignal) => void>();
     const currentDirectory = options.cwd ?? '/workspace';
     const files = new Map(
@@ -92,6 +115,41 @@ export function createTestCliIo(
         stdinIsTTY: options.stdinIsTTY ?? false,
         platform: options.platform ?? 'linux',
         hostname: TEST_CLI_HOSTNAME,
+        terminal:
+            options.keys === undefined
+                ? undefined
+                : {
+                      columns: options.terminalColumns ?? 80,
+                      rows: options.terminalRows ?? 24,
+                      print: (lines) => {
+                          stderr.push(...toText(lines).map((line) => `${line}\n`));
+                      },
+                      openFrame: () => {
+                          let shown: string[] = [];
+                          // What a closed frame leaves on screen is part of what the person read.
+                          const close = (): void => {
+                              stderr.push(...shown.map((line) => `${line}\n`));
+                              shown = [];
+                          };
+                          return {
+                              draw: (lines) => {
+                                  shown = toText(lines);
+                                  frames.push(shown);
+                              },
+                              readKey: () => {
+                                  const key = pendingKeys.shift();
+                                  if (key !== 'ctrl-c') {
+                                      const named = NAMED_KEYS.find((candidate) => candidate.kind === key);
+                                      return Promise.resolve(key === undefined ? undefined : (named ?? { kind: 'text', text: key }));
+                                  }
+                                  close();
+                                  for (const handler of interruptHandlers) handler('SIGINT');
+                                  return new Promise<never>(() => undefined);
+                              },
+                              close,
+                          };
+                      },
+                  },
         accountHomeDirectory: () => options.accountHome,
         isProcessRunning: (processId) => options.endedProcesses?.includes(processId) !== true,
         stdout,
@@ -102,6 +160,7 @@ export function createTestCliIo(
         links,
         commands,
         prompts,
+        frames,
         interrupt: (signal = 'SIGINT') => {
             for (const handler of interruptHandlers) handler(signal);
         },

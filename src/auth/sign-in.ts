@@ -219,9 +219,11 @@ function canPromptFor(io: CliIo, request: SignInRequest): boolean {
 
 /** Asks a person at the terminal for their email; anywhere else the email has to be passed. */
 async function promptForEmail(io: CliIo, request: SignInRequest): Promise<string> {
-    const email = canPromptFor(io, request) ? (await io.promptLine('Email you sign in to Modem with: '))?.trim() : undefined;
+    const email = canPromptFor(io, request)
+        ? (await io.promptLine('Your email (your Modem account, or the one to sign up with): '))?.trim()
+        : undefined;
     if (email) return email;
-    throw new CliExit('Pass the email you sign in to Modem with: `modem auth login --email <email>`', 3, {
+    throw new CliExit('Pass your email, whether or not it has a Modem account yet: `modem auth login --email <email>`', 3, {
         code: 'CLI_LOGIN_EMAIL_REQUIRED',
         nextStep: createAuthenticationNextStep(['--email', '<email>']),
     });
