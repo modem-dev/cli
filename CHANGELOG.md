@@ -2,7 +2,7 @@
 
 Notable changes to `@modem-dev/cli`. Before 1.0, a breaking change bumps the minor version.
 
-## Unreleased
+## 0.3.3 - 2026-12-29
 
 - On a terminal, three commands ask instead of failing when you leave out what to act on: `modem integrations
   connect` lists the integrations you can connect, and `modem skill install` and `modem mcp install` list the
